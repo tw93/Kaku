@@ -67,6 +67,37 @@ fn tab_slide_ease(duration_ms: u64, start: std::time::Instant) -> crate::colorea
     )
 }
 
+/// How much of a neighbor the dragged tab's leading edge covers before they
+/// swap (maintainer 2026-11-29: at one half the vacated slot sat empty for
+/// too long).
+const TAB_SWAP_OVERLAP: f32 = 0.4;
+/// Pointer travel that counts as a change of heading, so a hand that
+/// trembles over a neighbor does not swap it back and forth.
+const TAB_DRAG_HEADING_SLOP: f32 = 2.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TabDragHeading {
+    Left,
+    Right,
+}
+
+/// Which way the dragged tab is heading: the side `left` moved to from
+/// `anchor` once it has gone past the slop, otherwise the last heading.
+/// Returns the heading and the anchor to measure the next motion from.
+pub(crate) fn tab_drag_heading(
+    anchor: f32,
+    left: f32,
+    last: Option<TabDragHeading>,
+) -> (Option<TabDragHeading>, f32) {
+    if left - anchor >= TAB_DRAG_HEADING_SLOP {
+        (Some(TabDragHeading::Right), left)
+    } else if anchor - left >= TAB_DRAG_HEADING_SLOP {
+        (Some(TabDragHeading::Left), left)
+    } else {
+        (last, anchor)
+    }
+}
+
 /// Each tab's (left x, width) in window pixels, in tab order, captured at the
 /// press and kept in step with the swaps the drag makes. Motion reads it
 /// instead of `ui_items`, which only refresh on the next paint and so still
@@ -94,24 +125,29 @@ impl TabDragSlots {
         Some((pointer_x - grab_dx).clamp(min, max))
     }
 
-    /// The neighbor to swap with once the dragged tab's leading edge passes
-    /// that neighbor's middle. Measured with the dragged tab's edges rather
-    /// than the pointer, so tabs of different widths do not swap back and
-    /// forth.
-    pub(crate) fn swap_target(&self, idx: usize, left: f32) -> Option<usize> {
+    /// The neighbor to swap with once the dragged tab's leading edge covers
+    /// `TAB_SWAP_OVERLAP` of it, looking only the way the tab is heading.
+    /// Below one half a swap would at once qualify to swap back, so the
+    /// heading is what stops the pair trading places while the pointer
+    /// holds still; moving back the other way swaps them back.
+    pub(crate) fn swap_target(
+        &self,
+        idx: usize,
+        left: f32,
+        heading: Option<TabDragHeading>,
+    ) -> Option<usize> {
         let &(_, width) = self.0.get(idx)?;
-        if let Some(prev) = idx.checked_sub(1) {
-            let (x, w) = self.0[prev];
-            if left < x + w / 2.0 {
-                return Some(prev);
+        match heading? {
+            TabDragHeading::Left => {
+                let prev = idx.checked_sub(1)?;
+                let (x, w) = self.0[prev];
+                (left < x + w * (1.0 - TAB_SWAP_OVERLAP)).then_some(prev)
+            }
+            TabDragHeading::Right => {
+                let &(x, w) = self.0.get(idx + 1)?;
+                (left + width > x + w * TAB_SWAP_OVERLAP).then_some(idx + 1)
             }
         }
-        if let Some(&(x, w)) = self.0.get(idx + 1) {
-            if left + width > x + w / 2.0 {
-                return Some(idx + 1);
-            }
-        }
-        None
     }
 
     /// Swaps two adjacent tabs, keeping the gap between them, and returns
@@ -666,10 +702,11 @@ impl super::TermWindow {
                     .map(|item| (item.x, item.y, item.width, item.height))
             );
         }
-        let grab_dx = self
+        let tab_x = self
             .tab_ui_item(tab_idx)
-            .map(|item| (start_event.coords.x - item.x as isize) as f32)
-            .unwrap_or(0.0);
+            .map(|item| item.x as f32)
+            .unwrap_or(start_event.coords.x as f32);
+        let grab_dx = start_event.coords.x as f32 - tab_x;
         let slots = TabDragSlots(
             (0..=self.last_tab_index().unwrap_or(0))
                 .map_while(|idx| {
@@ -685,6 +722,8 @@ impl super::TermWindow {
             drag_offset_x: 0.0,
             grab_dx,
             slots,
+            heading: None,
+            heading_anchor: tab_x,
         });
     }
 
@@ -799,10 +838,14 @@ impl super::TermWindow {
             return true;
         };
 
+        let (heading, anchor) = tab_drag_heading(state.heading_anchor, left, state.heading);
+        state.heading = heading;
+        state.heading_anchor = anchor;
+
         let mut moved = false;
         // A fast flick can cross several tabs between two motion events.
         for _ in 0..state.slots.len() {
-            let Some(target_idx) = state.slots.swap_target(state.tab_idx, left) else {
+            let Some(target_idx) = state.slots.swap_target(state.tab_idx, left, heading) else {
                 break;
             };
             if self.config.debug_key_events {
@@ -2791,6 +2834,8 @@ mod tests {
             drag_offset_x: 12.0,
             grab_dx: 4.0,
             slots: super::TabDragSlots::default(),
+            heading: None,
+            heading_anchor: 0.0,
         })
     }
 
@@ -2820,23 +2865,29 @@ mod tests {
     }
 
     #[test]
-    fn tab_drag_swaps_at_the_neighbor_middle_and_does_not_swap_back() {
+    fn tab_drag_swaps_at_two_fifths_of_the_neighbor_and_holds_still() {
+        use super::TabDragHeading::{Left, Right};
         for gap in [0.0, 2.0] {
             let mut s = slots(&[100.0, 40.0, 80.0], gap);
-            // Dragging the wide tab right: its right edge must pass the
-            // narrow neighbor's middle (110 + gap + 20).
-            let mid = 110.0 + gap + 20.0;
-            assert_eq!(s.swap_target(0, mid - 100.0 - 1.0), None);
-            assert_eq!(s.swap_target(0, mid - 100.0 + 1.0), Some(1));
-            let left = mid - 100.0 + 1.0;
+            // Dragging the wide tab right: its right edge must cover two
+            // fifths of the narrow neighbor (110 + gap + 16).
+            let edge = 110.0 + gap + 16.0;
+            assert_eq!(s.swap_target(0, edge - 100.0 - 1.0, Some(Right)), None);
+            assert_eq!(s.swap_target(0, edge - 100.0 + 1.0, Some(Right)), Some(1));
+            // Not without a heading, nor heading the other way.
+            assert_eq!(s.swap_target(0, edge - 100.0 + 1.0, None), None);
+            assert_eq!(s.swap_target(0, edge - 100.0 + 1.0, Some(Left)), None);
+            let left = edge - 100.0 + 1.0;
             let neighbor_start = s.swap(0, 1);
             // The neighbor was drawn one dragged width plus gap to the right.
             assert_eq!(neighbor_start, 100.0 + gap);
             assert_eq!(s.0[0], (10.0, 40.0));
             assert_eq!(s.0[1], (50.0 + gap, 100.0));
             assert_eq!(s.0[2].0, 10.0 + 140.0 + 2.0 * gap);
-            // Holding still right after the swap stays put.
-            assert_eq!(s.swap_target(1, left), None);
+            // Below one half the same spot qualifies to swap back, so only
+            // the heading keeps a still pointer from trading them again.
+            assert_eq!(s.swap_target(1, left, Some(Right)), None);
+            assert_eq!(s.swap_target(1, left, Some(Left)), Some(0));
             // Swapping back left: the neighbor came from the left.
             let neighbor_start = s.swap(1, 0);
             assert_eq!(neighbor_start, -(100.0 + gap));
@@ -2847,6 +2898,26 @@ mod tests {
         assert_eq!(s.swap(0, 2), 0.0);
         assert_eq!(s.swap(2, 3), 0.0);
         assert_eq!(s, slots(&[50.0, 50.0, 50.0], 0.0));
+    }
+
+    #[test]
+    fn tab_drag_heading_ignores_a_trembling_hand() {
+        use super::tab_drag_heading;
+        use super::TabDragHeading::{Left, Right};
+        assert_eq!(tab_drag_heading(100.0, 101.0, None), (None, 100.0));
+        assert_eq!(tab_drag_heading(100.0, 103.0, None), (Some(Right), 103.0));
+        // A pixel back after heading right keeps heading right.
+        assert_eq!(
+            tab_drag_heading(103.0, 102.0, Some(Right)),
+            (Some(Right), 103.0)
+        );
+        assert_eq!(
+            tab_drag_heading(103.0, 100.0, Some(Right)),
+            (Some(Left), 100.0)
+        );
+        // Slow motion accumulates against the anchor until it counts.
+        let (h, a) = tab_drag_heading(100.0, 101.0, None);
+        assert_eq!(tab_drag_heading(a, 102.0, h), (Some(Right), 102.0));
     }
 
     #[test]

@@ -1055,6 +1055,10 @@ struct TabDragState {
     /// under the point that was grabbed instead of snapping to the pointer.
     grab_dx: f32,
     slots: mouseevent::TabDragSlots,
+    /// Which way the tab is heading and the left edge that was measured
+    /// from; swaps only look that way (`mouseevent::tab_drag_heading`).
+    heading: Option<mouseevent::TabDragHeading>,
+    heading_anchor: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
