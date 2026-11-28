@@ -208,7 +208,13 @@ impl TermWindow {
 
     /// Draws Touch Mode's close buttons over the cells the retro bar kept
     /// for them, centered in each slot.
-    pub(super) fn paint_tab_close_buttons(&mut self, y: f32, height: f32) -> anyhow::Result<()> {
+    /// `offsets` are a tab drag's pixel offsets, so each icon moves with its tab.
+    pub(super) fn paint_tab_close_buttons(
+        &mut self,
+        y: f32,
+        height: f32,
+        offsets: &std::collections::HashMap<usize, f32>,
+    ) -> anyhow::Result<()> {
         let slots = self.tab_bar.close_slots().to_vec();
         if slots.is_empty() {
             return Ok(());
@@ -225,7 +231,7 @@ impl TermWindow {
         let icon = (metrics.cell_size.height as f32 * 0.32).round();
         let line_width = (self.touch_scale() * 1.25).ceil() as isize;
         let gl = self.render_state.as_ref().unwrap();
-        for (_, active, cell, cells) in slots {
+        for (tab_idx, active, cell, cells) in slots {
             let style = if active {
                 colors.active_tab()
             } else {
@@ -248,7 +254,7 @@ impl TermWindow {
                 text: style.fg_color.to_linear().into(),
             });
             let rect = euclid::rect(
-                cell as f32 * cell_width,
+                cell as f32 * cell_width + offsets.get(&tab_idx).copied().unwrap_or(0.0),
                 y,
                 cells as f32 * cell_width,
                 height,

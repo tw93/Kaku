@@ -1049,7 +1049,12 @@ struct TabDragState {
     tab_idx: usize,
     start_event: MouseEvent,
     has_dragged: bool,
+    /// Where the dragged tab is drawn, relative to its current slot.
     drag_offset_x: f32,
+    /// Pointer distance from the tab's left edge at press, so the tab stays
+    /// under the point that was grabbed instead of snapping to the pointer.
+    grab_dx: f32,
+    slots: mouseevent::TabDragSlots,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

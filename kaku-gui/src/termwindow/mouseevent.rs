@@ -47,6 +47,90 @@ fn clear_stale_tab_drag(state: &mut Option<super::TabDragState>, event: &MouseEv
     false
 }
 
+/// How long a displaced neighbor takes to slide into its new slot.
+const TAB_SWAP_SLIDE_MS: u64 = 180;
+/// How long a released tab takes to slide from the pointer into its slot.
+const TAB_SETTLE_SLIDE_MS: u64 = 200;
+
+/// The ease behind every tab slide. `compute_tab_render_offsets` draws
+/// `start_offset * intensity`, so intensity must fall from 1 to 0: all of the
+/// time goes to the out phase (an in phase rises from 0 and played the slide
+/// backwards). With `1 - (1 - t)^3` as the out curve the intensity is
+/// `(1 - t)^3`, quick to leave and soft to land.
+fn tab_slide_ease(duration_ms: u64, start: std::time::Instant) -> crate::colorease::ColorEase {
+    crate::colorease::ColorEase::new(
+        0,
+        config::EasingFunction::Linear,
+        duration_ms,
+        config::EasingFunction::CubicBezier(0.0, 1.0, 1.0, 1.0),
+        Some(start),
+    )
+}
+
+/// Each tab's (left x, width) in window pixels, in tab order, captured at the
+/// press and kept in step with the swaps the drag makes. Motion reads it
+/// instead of `ui_items`, which only refresh on the next paint and so still
+/// describe the old order right after a swap.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct TabDragSlots(pub(crate) Vec<(f32, f32)>);
+
+impl TabDragSlots {
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(crate) fn x(&self, idx: usize) -> f32 {
+        self.0.get(idx).map(|&(x, _)| x).unwrap_or(0.0)
+    }
+
+    /// Left edge for the dragged tab: the pointer minus the grab point, kept
+    /// inside the run of tabs so it never slides over the status or the
+    /// new-tab button.
+    pub(crate) fn left_for_pointer(&self, idx: usize, pointer_x: f32, grab_dx: f32) -> Option<f32> {
+        let &(_, width) = self.0.get(idx)?;
+        let &(min, _) = self.0.first()?;
+        let &(last_x, last_width) = self.0.last()?;
+        let max = (last_x + last_width - width).max(min);
+        Some((pointer_x - grab_dx).clamp(min, max))
+    }
+
+    /// The neighbor to swap with once the dragged tab's leading edge passes
+    /// that neighbor's middle. Measured with the dragged tab's edges rather
+    /// than the pointer, so tabs of different widths do not swap back and
+    /// forth.
+    pub(crate) fn swap_target(&self, idx: usize, left: f32) -> Option<usize> {
+        let &(_, width) = self.0.get(idx)?;
+        if let Some(prev) = idx.checked_sub(1) {
+            let (x, w) = self.0[prev];
+            if left < x + w / 2.0 {
+                return Some(prev);
+            }
+        }
+        if let Some(&(x, w)) = self.0.get(idx + 1) {
+            if left + width > x + w / 2.0 {
+                return Some(idx + 1);
+            }
+        }
+        None
+    }
+
+    /// Swaps two adjacent tabs, keeping the gap between them, and returns
+    /// where the displaced neighbor was relative to its new slot (`from`).
+    pub(crate) fn swap(&mut self, from: usize, to: usize) -> f32 {
+        let (a, b) = (from.min(to), from.max(to));
+        if b >= self.0.len() || b != a + 1 {
+            return 0.0;
+        }
+        let neighbor_old_x = self.0[to].0;
+        let gap = self.0[b].0 - (self.0[a].0 + self.0[a].1);
+        let (wa, wb) = (self.0[a].1, self.0[b].1);
+        self.0[a].1 = wb;
+        self.0[b].1 = wa;
+        self.0[b].0 = self.0[a].0 + wb + gap;
+        neighbor_old_x - self.0[from].0
+    }
+}
+
 fn should_show_terminal_context_menu(
     event_kind: &WMEK,
     modifiers: window::Modifiers,
@@ -582,11 +666,25 @@ impl super::TermWindow {
                     .map(|item| (item.x, item.y, item.width, item.height))
             );
         }
+        let grab_dx = self
+            .tab_ui_item(tab_idx)
+            .map(|item| (start_event.coords.x - item.x as isize) as f32)
+            .unwrap_or(0.0);
+        let slots = TabDragSlots(
+            (0..=self.last_tab_index().unwrap_or(0))
+                .map_while(|idx| {
+                    self.tab_ui_item(idx)
+                        .map(|item| (item.x as f32, item.width as f32))
+                })
+                .collect(),
+        );
         self.tab_drag_state = Some(super::TabDragState {
             tab_idx,
             start_event,
             has_dragged: false,
             drag_offset_x: 0.0,
+            grab_dx,
+            slots,
         });
     }
 
@@ -605,28 +703,6 @@ impl super::TermWindow {
             }) if item_tab_idx == tab_idx => Some(item.clone()),
             _ => None,
         })
-    }
-
-    fn drag_tab_target_idx(&self, current_tab_idx: usize, cursor_x: isize) -> Option<usize> {
-        if let Some(prev_idx) = current_tab_idx.checked_sub(1) {
-            if let Some(prev) = self.tab_ui_item(prev_idx) {
-                let prev_mid_x = prev.x as isize + prev.width as isize / 2;
-                if cursor_x < prev_mid_x {
-                    return Some(prev_idx);
-                }
-            }
-        }
-
-        if current_tab_idx < self.last_tab_index()? {
-            if let Some(next) = self.tab_ui_item(current_tab_idx + 1) {
-                let next_mid_x = next.x as isize + next.width as isize / 2;
-                if cursor_x > next_mid_x {
-                    return Some(current_tab_idx + 1);
-                }
-            }
-        }
-
-        None
     }
 
     fn begin_tab_rename(&mut self, tab_idx: usize, item: UIItem) -> anyhow::Result<()> {
@@ -710,109 +786,93 @@ impl super::TermWindow {
         state.has_dragged = true;
         context.set_cursor(Some(MouseCursor::Grabbing));
 
-        // Update drag offset for real-time visual feedback
-        state.drag_offset_x = (event.coords.x - state.start_event.coords.x) as f32;
+        // The tab's left edge follows the pointer minus the grab point, kept
+        // inside the run of tabs. Positions come from the drag's own slot
+        // model: ui_items only refresh on the next paint, so after a swap
+        // they still describe the old order.
+        let Some(left) =
+            state
+                .slots
+                .left_for_pointer(state.tab_idx, event.coords.x as f32, state.grab_dx)
+        else {
+            self.tab_drag_state = Some(state);
+            return true;
+        };
 
-        let target_idx = self.drag_tab_target_idx(state.tab_idx, event.coords.x);
-
-        if let Some(target_idx) = target_idx {
-            if target_idx != state.tab_idx {
-                if self.config.debug_key_events {
-                    log::info!(
-                        "tab_drag reorder from={} to={} coords={:?}",
-                        state.tab_idx,
-                        target_idx,
-                        event.coords
-                    );
-                }
-                if let Err(err) = self.move_tab(target_idx) {
-                    log::debug!("move_tab({target_idx}) failed while dragging tab: {err:#}");
-                } else {
-                    // Trigger neighbor animation
-                    self.start_tab_swap_animation(state.tab_idx, target_idx);
-
-                    state.tab_idx = target_idx;
-                    // Adjust start_event.coords.x so drag_offset_x is relative to new position
-                    if let Some(new_item) = self.tab_ui_item(target_idx) {
-                        state.start_event.coords.x = new_item.x as isize;
-                    }
-                    context.invalidate();
-                }
+        let mut moved = false;
+        // A fast flick can cross several tabs between two motion events.
+        for _ in 0..state.slots.len() {
+            let Some(target_idx) = state.slots.swap_target(state.tab_idx, left) else {
+                break;
+            };
+            if self.config.debug_key_events {
+                log::info!(
+                    "tab_drag reorder from={} to={} coords={:?}",
+                    state.tab_idx,
+                    target_idx,
+                    event.coords
+                );
             }
+            if let Err(err) = self.move_tab(target_idx) {
+                log::debug!("move_tab({target_idx}) failed while dragging tab: {err:#}");
+                break;
+            }
+            // The displaced neighbor now lives at the dragged tab's old index.
+            let drawn = self.tab_slide_offset(target_idx);
+            let neighbor_start = state.slots.swap(state.tab_idx, target_idx) + drawn;
+            self.start_tab_swap_animation(state.tab_idx, neighbor_start);
+            state.tab_idx = target_idx;
+            moved = true;
+        }
+        if moved {
+            // Rebuild the bar now so the next paint draws the new order; the
+            // offsets below are keyed by the new indices.
+            self.update_title_impl();
         }
 
-        // Invalidate even without swap to update dragged tab position
+        state.drag_offset_x = (left - state.slots.x(state.tab_idx)).round();
         context.invalidate();
 
         self.tab_drag_state = Some(state);
         true
     }
 
-    fn start_tab_swap_animation(&mut self, old_idx: usize, new_idx: usize) {
-        use crate::colorease::ColorEase;
-        use config::EasingFunction;
-        use std::cell::RefCell;
-        use std::rc::Rc;
-        use std::time::Instant;
-
-        let Some(old_item) = self.tab_ui_item(old_idx) else {
-            return;
-        };
-        let Some(new_item) = self.tab_ui_item(new_idx) else {
-            return;
-        };
-
-        let swap_distance = (new_item.x as f32 - old_item.x as f32).abs();
-
-        // After move_tab(), the displaced neighbor sits at old_idx. To make it
-        // appear to slide from its old position (new_idx) toward old_idx:
-        // - dragged right (new_idx > old_idx): neighbor came from the right, so
-        //   initial offset is positive (starts to the right of its new slot).
-        // - dragged left (new_idx < old_idx): neighbor came from the left, so
-        //   initial offset is negative (starts to the left of its new slot).
-        let start_offset = if new_idx > old_idx {
-            swap_distance
-        } else {
-            -swap_distance
-        };
-
-        let ease = Rc::new(RefCell::new(ColorEase::new(
-            150,
-            EasingFunction::EaseOut,
-            0,
-            EasingFunction::Linear,
-            Some(Instant::now()),
-        )));
-
-        // Animate the neighbor, which now lives at old_idx.
-        self.tab_position_animations
-            .insert(old_idx, (start_offset, ease));
+    /// Slides the neighbor that a swap displaced from where it was drawn
+    /// (`start_offset` from its new slot) into that slot.
+    fn start_tab_swap_animation(&mut self, neighbor_idx: usize, start_offset: f32) {
+        self.start_tab_slide(neighbor_idx, start_offset, TAB_SWAP_SLIDE_MS);
     }
 
+    /// Slides a released tab from where the drag left it into its slot.
     fn start_tab_settle_animation(&mut self, tab_idx: usize, current_offset: f32) {
-        use crate::colorease::ColorEase;
-        use config::EasingFunction;
+        self.start_tab_slide(tab_idx, current_offset, TAB_SETTLE_SLIDE_MS);
+    }
+
+    fn start_tab_slide(&mut self, tab_idx: usize, start_offset: f32, duration_ms: u64) {
         use std::cell::RefCell;
-        use std::rc::Rc;
         use std::time::Instant;
 
-        if current_offset.abs() < 1.0 {
+        if start_offset.abs() < 1.0 {
+            self.tab_position_animations.remove(&tab_idx);
             return;
         }
-
-        let ease = Rc::new(RefCell::new(ColorEase::new(
-            120,
-            EasingFunction::EaseOut,
-            0,
-            EasingFunction::Linear,
-            Some(Instant::now()),
-        )));
-
-        // Animate from current_offset back to 0.
-        // start_offset is the actual drag position; the animation interpolates
-        // start_offset * intensity → 0, so the tab springs back from where it is.
+        let ease = Rc::new(RefCell::new(tab_slide_ease(duration_ms, Instant::now())));
         self.tab_position_animations
-            .insert(tab_idx, (current_offset, ease));
+            .insert(tab_idx, (start_offset, ease));
+    }
+
+    /// Where the tab at `tab_idx` is drawn now relative to its slot, while a
+    /// slide is running; a swap that catches a sliding neighbor starts its
+    /// next slide from there instead of jumping.
+    fn tab_slide_offset(&self, tab_idx: usize) -> f32 {
+        self.tab_position_animations
+            .get(&tab_idx)
+            .and_then(|(start, ease)| {
+                ease.borrow_mut()
+                    .intensity_one_shot()
+                    .map(|(intensity, _)| start * intensity)
+            })
+            .unwrap_or(0.0)
     }
 
     pub(super) fn resolve_ui_item(&self, event: &MouseEvent) -> Option<UIItem> {
@@ -2729,7 +2789,92 @@ mod tests {
             start_event: drag_event((20, 10), (20, 10), (0, 0)),
             has_dragged: true,
             drag_offset_x: 12.0,
+            grab_dx: 4.0,
+            slots: super::TabDragSlots::default(),
         })
+    }
+
+    fn slots(widths: &[f32], gap: f32) -> super::TabDragSlots {
+        let mut x = 10.0;
+        super::TabDragSlots(
+            widths
+                .iter()
+                .map(|&w| {
+                    let slot = (x, w);
+                    x += w + gap;
+                    slot
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn tab_drag_keeps_the_grab_point_under_the_pointer_and_inside_the_tabs() {
+        let s = slots(&[100.0, 60.0, 80.0], 0.0);
+        // Grabbed 30px into the first tab: moving 25px moves its edge 25px.
+        assert_eq!(s.left_for_pointer(0, 65.0, 30.0), Some(35.0));
+        // Never past the first tab's left edge or the last tab's right edge.
+        assert_eq!(s.left_for_pointer(0, -500.0, 30.0), Some(10.0));
+        assert_eq!(s.left_for_pointer(0, 900.0, 30.0), Some(150.0));
+        assert_eq!(s.left_for_pointer(7, 65.0, 30.0), None);
+    }
+
+    #[test]
+    fn tab_drag_swaps_at_the_neighbor_middle_and_does_not_swap_back() {
+        for gap in [0.0, 2.0] {
+            let mut s = slots(&[100.0, 40.0, 80.0], gap);
+            // Dragging the wide tab right: its right edge must pass the
+            // narrow neighbor's middle (110 + gap + 20).
+            let mid = 110.0 + gap + 20.0;
+            assert_eq!(s.swap_target(0, mid - 100.0 - 1.0), None);
+            assert_eq!(s.swap_target(0, mid - 100.0 + 1.0), Some(1));
+            let left = mid - 100.0 + 1.0;
+            let neighbor_start = s.swap(0, 1);
+            // The neighbor was drawn one dragged width plus gap to the right.
+            assert_eq!(neighbor_start, 100.0 + gap);
+            assert_eq!(s.0[0], (10.0, 40.0));
+            assert_eq!(s.0[1], (50.0 + gap, 100.0));
+            assert_eq!(s.0[2].0, 10.0 + 140.0 + 2.0 * gap);
+            // Holding still right after the swap stays put.
+            assert_eq!(s.swap_target(1, left), None);
+            // Swapping back left: the neighbor came from the left.
+            let neighbor_start = s.swap(1, 0);
+            assert_eq!(neighbor_start, -(100.0 + gap));
+            assert_eq!(s, slots(&[100.0, 40.0, 80.0], gap));
+        }
+        // Non-adjacent or out-of-range swaps change nothing.
+        let mut s = slots(&[50.0, 50.0, 50.0], 0.0);
+        assert_eq!(s.swap(0, 2), 0.0);
+        assert_eq!(s.swap(2, 3), 0.0);
+        assert_eq!(s, slots(&[50.0, 50.0, 50.0], 0.0));
+    }
+
+    #[test]
+    fn tab_slide_starts_at_its_offset_and_lands_in_the_slot() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let intensity = |elapsed_ms: u64| {
+            super::tab_slide_ease(200, now - Duration::from_millis(elapsed_ms))
+                .intensity_one_shot()
+                .map(|(i, _)| i)
+        };
+        // Drawn offset is start * intensity: it must begin near the full
+        // offset, fall steadily, front-loaded, and finish at the slot.
+        let start = intensity(0).unwrap();
+        assert!(
+            start > 0.95,
+            "slide must start where the tab was: {}",
+            start
+        );
+        let quarter = intensity(50).unwrap();
+        let half = intensity(100).unwrap();
+        assert!(quarter < start && half < quarter);
+        assert!(
+            half < 0.25,
+            "ease-out covers most of the way early: {}",
+            half
+        );
+        assert_eq!(intensity(250), None);
     }
 
     #[test]

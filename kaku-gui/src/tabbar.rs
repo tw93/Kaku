@@ -23,6 +23,8 @@ pub struct TabBarState {
     /// Touch Mode close buttons: (tab index, active, first cell, cells),
     /// drawn over blank cells kept at the end of each tab.
     close_slots: Vec<(usize, bool, usize, usize)>,
+    /// The bar's own background, which fills the cells a dragged tab leaves.
+    background: CellAttributes,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -924,6 +926,7 @@ impl TabBarState {
                 width: 1,
             }],
             close_slots: vec![],
+            background: CellAttributes::blank(),
         }
     }
 
@@ -1395,6 +1398,7 @@ impl TabBarState {
             line,
             items,
             close_slots,
+            background: black_cell.attrs().clone(),
         }
     }
 
@@ -1423,6 +1427,31 @@ impl TabBarState {
         }
 
         items
+    }
+
+    /// Splits the bar for a tab drag: the bar with each lifted tab's cells
+    /// filled with the bar background, and each lifted tab as (tab index,
+    /// first cell, its cells), so those tabs can be drawn at pixel offsets
+    /// above the bar instead of on its cell grid.
+    pub fn lift_tabs(&self, lifted: impl Fn(usize) -> bool) -> (Line, Vec<(usize, usize, Line)>) {
+        let mut base = self.line.clone();
+        let blank = Cell::blank_with_attrs(self.background.clone());
+        let mut tabs = vec![];
+        for entry in self.items.iter() {
+            let TabBarItem::Tab { tab_idx, .. } = entry.item else {
+                continue;
+            };
+            let end = (entry.x + entry.width).min(base.len());
+            if !lifted(tab_idx) || entry.x >= end {
+                continue;
+            }
+            tabs.push((tab_idx, entry.x, self.line.columns_as_line(entry.x..end)));
+            // Not fill_range: it prunes trailing blanks, shortening the bar.
+            for col in entry.x..end {
+                base.set_cell(col, blank.clone(), SEQ_ZERO);
+            }
+        }
+        (base, tabs)
     }
 
     /// Touch Mode close buttons as (tab index, active, first cell, cells).
@@ -1545,6 +1574,45 @@ pub(crate) mod test {
     /// swap one test's config out in the middle of another (a reload here
     /// turned the tab index off under the SSH title test).
     pub(crate) static CONFIG_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+    #[test]
+    fn lifting_a_dragged_tab_leaves_bar_background_and_keeps_its_cells() {
+        let background = CellAttributes::default()
+            .set_background(ColorSpec::PaletteIndex(4))
+            .clone();
+        let tab = |tab_idx, x, width| TabEntry {
+            item: TabBarItem::Tab {
+                tab_idx,
+                active: tab_idx == 1,
+            },
+            title: Line::from_text(" ", &CellAttributes::blank(), SEQ_ZERO, None),
+            progress: Progress::None,
+            x,
+            width,
+        };
+        let bar = TabBarState {
+            line: Line::from_text("[aa][bbb][c] ", &CellAttributes::blank(), SEQ_ZERO, None),
+            items: vec![tab(0, 0, 4), tab(1, 4, 5), tab(2, 9, 3)],
+            close_slots: vec![],
+            background: background.clone(),
+        };
+
+        let (base, lifted) = bar.lift_tabs(|idx| idx == 1);
+        assert_eq!(base.len(), bar.line().len());
+        assert_eq!(base.as_str(), "[aa]     [c] ");
+        for col in 4..9 {
+            assert_eq!(base.get_cell(col).unwrap().attrs(), &background);
+        }
+        assert_eq!(lifted.len(), 1);
+        let (tab_idx, x, cells) = &lifted[0];
+        assert_eq!((*tab_idx, *x), (1, 4));
+        assert_eq!(cells.as_str(), "[bbb]");
+
+        // Nothing lifted: the bar is drawn exactly as built.
+        let (base, lifted) = bar.lift_tabs(|_| false);
+        assert_eq!(&base, bar.line());
+        assert!(lifted.is_empty());
+    }
 
     #[test]
     fn ssh_pane_titles_keep_the_formatter_on_hover() -> anyhow::Result<()> {

@@ -6,6 +6,11 @@ use mux::renderable::RenderableDimensions;
 use wezterm_term::color::ColorAttribute;
 use window::color::LinearRgba;
 
+/// Layers for a retro tab drag, above the bar (the fancy bar, which never
+/// shares a window with it, uses 10) and below overlays and the agent title.
+const SLIDING_TAB_ZINDEX: i8 = 10;
+const DRAGGED_TAB_ZINDEX: i8 = 11;
+
 impl crate::TermWindow {
     /// Top edge of the tab bar row. Also valid while the bar is hidden, so
     /// the keyboard tab rename editor can open where the bar would sit.
@@ -71,10 +76,21 @@ impl crate::TermWindow {
 
         let palette = self.palette().clone();
 
+        // A tab drag draws the dragged tab, and the neighbors sliding out of
+        // its way, at pixel offsets: the bar itself is a row of cells.
+        self.cleanup_tab_animations();
+        let tab_offsets = self.compute_tab_render_offsets();
+        let dragged_idx = self
+            .tab_drag_state
+            .as_ref()
+            .filter(|state| state.has_dragged)
+            .map(|state| state.tab_idx);
+
         // A terminal row with line_height, top or bottom: titles sit centered
         // with room around them, and top tabs don't clip against the macOS
         // titlebar mask. The rename field sizes itself from this row (#382).
         let tab_metrics = self.render_metrics;
+        let cell_width = tab_metrics.cell_size.width as f32;
 
         self.ui_items.append(&mut self.tab_bar.compute_ui_items(
             tab_bar_y as usize,
@@ -97,20 +113,20 @@ impl crate::TermWindow {
             } else {
                 self.config.text_background_opacity
             });
+        let tab_bar_bg = if let Some(active) = self.get_active_pane_or_overlay() {
+            active
+                .palette()
+                .background
+                .to_linear()
+                .mul_alpha(self.config.window_background_opacity)
+        } else {
+            palette
+                .background
+                .to_linear()
+                .mul_alpha(self.config.window_background_opacity)
+        };
 
         if effective_window_is_transparent {
-            let tab_bar_bg = if let Some(active) = self.get_active_pane_or_overlay() {
-                active
-                    .palette()
-                    .background
-                    .to_linear()
-                    .mul_alpha(self.config.window_background_opacity)
-            } else {
-                palette
-                    .background
-                    .to_linear()
-                    .mul_alpha(self.config.window_background_opacity)
-            };
             self.filled_rectangle(
                 layers,
                 0,
@@ -124,53 +140,102 @@ impl crate::TermWindow {
             )?;
         }
 
+        let cursor = Default::default();
+        let dims = |cols: usize| RenderableDimensions {
+            cols,
+            physical_top: 0,
+            scrollback_rows: 0,
+            scrollback_top: 0,
+            viewport_rows: 1,
+            dpi: self.terminal_size.dpi,
+            pixel_height: tab_metrics.cell_size.height as usize,
+            pixel_width: self.terminal_size.pixel_width,
+            reverse_video: false,
+        };
+        let params = |line, left_pixel_x, pixel_width, dims| RenderScreenLineParams {
+            top_pixel_y: tab_bar_y,
+            left_pixel_x,
+            pixel_width,
+            stable_line_idx: None,
+            line,
+            selection: 0..0,
+            cursor: &cursor,
+            palette: &palette,
+            dims,
+            config: &self.config,
+            cursor_border_color: LinearRgba::default(),
+            foreground: palette.foreground.to_linear(),
+            pane: None,
+            is_active: true,
+            selection_fg: LinearRgba::default(),
+            selection_bg: LinearRgba::default(),
+            cursor_fg: LinearRgba::default(),
+            cursor_bg: LinearRgba::default(),
+            cursor_is_default_color: true,
+            white_space,
+            filled_box,
+            window_is_transparent: effective_window_is_transparent,
+            default_bg,
+            style: None,
+            font: None,
+            use_pixel_positioning: self.config.experimental_pixel_positioning,
+            render_metrics: tab_metrics,
+            shape_key: None,
+            password_input: false,
+        };
+
+        let (base_line, mut lifted) = if tab_offsets.is_empty() {
+            (None, vec![])
+        } else {
+            let (base, lifted) = self
+                .tab_bar
+                .lift_tabs(|tab_idx| tab_offsets.contains_key(&tab_idx));
+            (Some(base), lifted)
+        };
+        let bar_dims = dims(self.dimensions.pixel_width / tab_metrics.cell_size.width as usize);
         self.render_screen_line(
-            RenderScreenLineParams {
-                top_pixel_y: tab_bar_y,
-                left_pixel_x: 0.,
-                pixel_width: self.dimensions.pixel_width as f32,
-                stable_line_idx: None,
-                line: self.tab_bar.line(),
-                selection: 0..0,
-                cursor: &Default::default(),
-                palette: &palette,
-                dims: &RenderableDimensions {
-                    cols: self.dimensions.pixel_width / tab_metrics.cell_size.width as usize,
-                    physical_top: 0,
-                    scrollback_rows: 0,
-                    scrollback_top: 0,
-                    viewport_rows: 1,
-                    dpi: self.terminal_size.dpi,
-                    pixel_height: tab_metrics.cell_size.height as usize,
-                    pixel_width: self.terminal_size.pixel_width,
-                    reverse_video: false,
-                },
-                config: &self.config,
-                cursor_border_color: LinearRgba::default(),
-                foreground: palette.foreground.to_linear(),
-                pane: None,
-                is_active: true,
-                selection_fg: LinearRgba::default(),
-                selection_bg: LinearRgba::default(),
-                cursor_fg: LinearRgba::default(),
-                cursor_bg: LinearRgba::default(),
-                cursor_is_default_color: true,
-                white_space,
-                filled_box,
-                window_is_transparent: effective_window_is_transparent,
-                default_bg,
-                style: None,
-                font: None,
-                use_pixel_positioning: self.config.experimental_pixel_positioning,
-                render_metrics: tab_metrics,
-                shape_key: None,
-                password_input: false,
-            },
+            params(
+                base_line.as_ref().unwrap_or_else(|| self.tab_bar.line()),
+                0.,
+                self.dimensions.pixel_width as f32,
+                &bar_dims,
+            ),
             layers,
         )?;
 
+        // Neighbors slide above the bar, and the dragged tab is drawn last on
+        // its own layer, so it covers whatever it passes over.
+        lifted.sort_by_key(|(tab_idx, _, _)| Some(*tab_idx) == dragged_idx);
+        let lifted_dims: Vec<_> = lifted.iter().map(|(_, _, line)| dims(line.len())).collect();
+        for ((tab_idx, first_cell, line), tab_dims) in lifted.iter().zip(lifted_dims.iter()) {
+            let zindex = if Some(*tab_idx) == dragged_idx {
+                DRAGGED_TAB_ZINDEX
+            } else {
+                SLIDING_TAB_ZINDEX
+            };
+            let layer = gl_state.layer_for_zindex(zindex)?;
+            let mut lifted_layers = layer.quad_allocator();
+            let left = *first_cell as f32 * cell_width + tab_offsets[tab_idx];
+            let width = line.len() as f32 * cell_width;
+            if effective_window_is_transparent {
+                // Tab cells sit on the window background here, so give the
+                // lifted tab the bar's own fill to hide what it passes over.
+                self.filled_rectangle(
+                    &mut lifted_layers,
+                    0,
+                    euclid::rect(left, tab_bar_y, width, tab_bar_height),
+                    tab_bar_bg,
+                )?;
+            }
+            self.render_screen_line(params(line, left, width, tab_dims), &mut lifted_layers)?;
+        }
+
         if self.touch_mode {
-            self.paint_tab_close_buttons(tab_bar_y, tab_metrics.cell_size.height as f32)?;
+            self.paint_tab_close_buttons(
+                tab_bar_y,
+                tab_metrics.cell_size.height as f32,
+                &tab_offsets,
+            )?;
         }
         Ok(())
     }
