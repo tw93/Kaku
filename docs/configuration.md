@@ -58,6 +58,7 @@ New installs start in Kaku Dark, because the generated `kaku.lua` sets `config.c
 
 ```lua
 config.color_scheme = "Kaku Dark"   -- always dark
+config.color_scheme = "Kaku Black"  -- always dark, on a pure black background
 config.color_scheme = "Kaku Light"  -- always light
 ```
 

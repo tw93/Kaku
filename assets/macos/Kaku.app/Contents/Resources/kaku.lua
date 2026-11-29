@@ -77,7 +77,8 @@ local user_has_custom_window_frame = false
 -- First explicit color_scheme selection found in the user config, recorded
 -- here so the theme probe below (is_user_light_theme) does not have to
 -- re-read the same file. Values: nil = user config not scanned,
--- 'none' = scanned with no explicit selection, or 'light' | 'dark' | 'auto'.
+-- 'none' = scanned with no explicit selection, or 'light' | 'dark' | 'black'
+-- | 'auto'.
 local user_theme_selection = nil
 
 -- Single scan of the user config (runs once at load time).
@@ -107,6 +108,8 @@ do
             user_theme_selection = 'light'
           elseif trimmed:match("^config%.color_scheme%s*=%s*['\"]Kaku Dark['\"]") then
             user_theme_selection = 'dark'
+          elseif trimmed:match("^config%.color_scheme%s*=%s*['\"]Kaku Black['\"]") then
+            user_theme_selection = 'black'
           elseif trimmed:match('get_appearance') then
             user_theme_selection = 'auto'
           end
@@ -3184,6 +3187,11 @@ local KAKU = {
   PURPLE_FADING = 'rgba(142,106,217,0.55)',
   SURFACE = '#1f1d28',
   SURFACE_ACTIVE = '#29263c',
+  -- Kaku Black: a pure black ground, its raised surfaces kept at Kaku
+  -- Dark's lightness steps above the ground (about 5 and 10 L*).
+  PURE_BLACK = '#000000',
+  PURE_SURFACE = '#111017',
+  PURE_SURFACE_ACTIVE = '#1c1a24',
   GREEN = '#58d8ad',
   ORANGE = '#daae76',
   PINK = '#d383da',
@@ -3994,7 +4002,7 @@ local function is_user_light_theme()
   if user_theme_selection == 'light' then
     return true
   end
-  if user_theme_selection == 'dark' then
+  if user_theme_selection == 'dark' or user_theme_selection == 'black' then
     return false
   end
   -- 'auto' or no explicit theme selection means the bundled default
@@ -4344,6 +4352,36 @@ config.color_schemes['Kaku Dark'] = {
   },
 }
 
+-- ===== Kaku Black Theme =====
+-- Kaku Dark on a pure black ground, for displays where black should read as
+-- the panel itself. Only the ground and the surfaces raised from it change.
+config.color_schemes['Kaku Black'] = (function()
+  local function copy(value)
+    if type(value) ~= 'table' then
+      return value
+    end
+    local out = {}
+    for key, item in pairs(value) do
+      out[key] = copy(item)
+    end
+    return out
+  end
+  local scheme = copy(config.color_schemes['Kaku Dark'])
+  scheme.background = KAKU.PURE_BLACK
+  scheme.cursor_fg = KAKU.PURE_BLACK
+  scheme.split = KAKU.PURE_SURFACE_ACTIVE
+  scheme.color_overrides[KAKU.ANSI_BLACK] = KAKU.PURE_BLACK
+  local tab_bar = scheme.tab_bar
+  tab_bar.background = KAKU.PURE_BLACK
+  tab_bar.inactive_tab_edge = KAKU.PURE_BLACK
+  tab_bar.active_tab.bg_color = KAKU.PURE_SURFACE_ACTIVE
+  tab_bar.inactive_tab.bg_color = KAKU.PURE_BLACK
+  tab_bar.inactive_tab_hover.bg_color = KAKU.PURE_SURFACE
+  tab_bar.new_tab.bg_color = KAKU.PURE_BLACK
+  tab_bar.new_tab_hover.bg_color = KAKU.PURE_SURFACE
+  return scheme
+end)()
+
 -- ===== Kaku Light Theme =====
 config.color_schemes['Kaku Light'] = {
   foreground = '#100F0F',
@@ -4467,13 +4505,14 @@ get_window_frame_colors = function(scheme)
       border_bottom_color = '#E8E1D0',
     }
   else
+    local ground = scheme == 'Kaku Black' and KAKU.PURE_BLACK or KAKU.BLACK
     return {
-      active_titlebar_bg = KAKU.BLACK,
-      inactive_titlebar_bg = KAKU.BLACK,
+      active_titlebar_bg = ground,
+      inactive_titlebar_bg = ground,
       active_titlebar_fg = KAKU.WHITE,
       inactive_titlebar_fg = KAKU.GRAY,
-      active_titlebar_border_bottom = KAKU.BLACK,
-      inactive_titlebar_border_bottom = KAKU.BLACK,
+      active_titlebar_border_bottom = ground,
+      inactive_titlebar_border_bottom = ground,
       border_left_width = 0,
       border_right_width = 0,
       border_top_height = 0,
@@ -4495,7 +4534,8 @@ do
     -- colors painted on the first frame, producing a visible light strip at the
     -- top until window-config-reloaded re-runs build_managed_window_frame.
     config.window_frame = (function()
-      local initial_scheme = initial_is_light_theme and 'Kaku Light' or 'Kaku Dark'
+      local initial_scheme = initial_is_light_theme and 'Kaku Light'
+        or (user_theme_selection == 'black' and 'Kaku Black' or 'Kaku Dark')
       local window_frame_colors = get_window_frame_colors(initial_scheme)
       return {
         font = wezterm.font({ family = 'JetBrains Mono', weight = 'Regular' }),

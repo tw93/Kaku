@@ -330,7 +330,7 @@ fn theme_choices() -> Vec<String> {
 /// Appends discovered scheme names after the fixed labels, dropping duplicates
 /// so a scheme that shares a label cannot appear twice.
 fn merge_theme_choices(discovered: Vec<String>) -> Vec<String> {
-    let mut labels = choices(&["Auto", "Kaku Dark", "Kaku Light"]);
+    let mut labels = choices(&["Auto", "Kaku Dark", "Kaku Black", "Kaku Light"]);
     for name in discovered {
         if !labels.iter().any(|existing| existing == &name) {
             labels.push(name);
@@ -1788,7 +1788,13 @@ mod tests {
 
         assert_eq!(
             labels,
-            choices(&["Auto", "Kaku Dark", "Kaku Light", "Example Dark"])
+            choices(&[
+                "Auto",
+                "Kaku Dark",
+                "Kaku Black",
+                "Kaku Light",
+                "Example Dark"
+            ])
         );
     }
 
@@ -1796,7 +1802,13 @@ mod tests {
     fn selecting_a_user_scheme_writes_its_name() {
         let mut app = App::with_theme_choices(
             PathBuf::from("/tmp/kaku-config-tui-test.lua"),
-            choices(&["Auto", "Kaku Dark", "Kaku Light", "Example Dark"]),
+            choices(&[
+                "Auto",
+                "Kaku Dark",
+                "Kaku Black",
+                "Kaku Light",
+                "Example Dark",
+            ]),
         );
         app.selected = app
             .fields
@@ -1804,7 +1816,7 @@ mod tests {
             .position(|f| f.lua_key == "color_scheme")
             .expect("color_scheme field to exist");
         app.mode = Mode::Selecting;
-        app.select_index = 3;
+        app.select_index = 4;
         app.confirm_select();
 
         assert_eq!(theme_field(&app).value, "Example Dark");
@@ -1841,7 +1853,7 @@ mod tests {
                 .expect("write config");
             let mut app = App::with_theme_choices(
                 config_path.clone(),
-                choices(&["Auto", "Kaku Dark", "Kaku Light", name]),
+                choices(&["Auto", "Kaku Dark", "Kaku Black", "Kaku Light", name]),
             );
             app.load_config();
             let idx = app
