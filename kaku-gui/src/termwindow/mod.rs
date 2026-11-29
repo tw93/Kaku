@@ -1334,6 +1334,23 @@ impl TermWindow {
         }
     }
 
+    pub(super) fn sync_window_menu_states(&self) {
+        if self.focused.is_none() {
+            return;
+        }
+        let zoom_pane = Mux::try_get()
+            .and_then(|mux| mux.get_active_tab_for_window(self.mux_window_id))
+            .is_some_and(|tab| tab.get_zoomed_pane().is_some());
+        crate::commands::CommandDef::sync_window_menu_states(
+            crate::commands::WindowMenuToggleStates {
+                full_screen: self.window_state.contains(WindowState::FULL_SCREEN),
+                always_on_top: self.window_state.as_window_level() == WindowLevel::AlwaysOnTop,
+                touch_mode: self.touch_mode,
+                zoom_pane,
+            },
+        );
+    }
+
     fn focus_changed(&mut self, focused: bool, window: &Window) {
         log::trace!("Setting focus to {:?}", focused);
         if focused {
@@ -1354,6 +1371,7 @@ impl TermWindow {
         }
         self.focused = if focused { Some(Instant::now()) } else { None };
         if focused {
+            self.sync_window_menu_states();
             if let Some(bounced) = DOCK_BOUNCED_PANES.lock().unwrap().as_mut() {
                 bounced.clear();
             }
@@ -3970,6 +3988,7 @@ impl TermWindow {
             return;
         }
         drop(window);
+        self.sync_window_menu_states();
 
         let title = match config::run_immediate_with_lua_config(|lua| {
             if let Some(lua) = lua {
@@ -5465,6 +5484,7 @@ impl TermWindow {
                     None => return Ok(PerformAssignmentResult::Handled),
                 };
                 tab.toggle_zoom();
+                self.sync_window_menu_states();
             }
             SetPaneZoomState(zoomed) => {
                 let mux = Mux::get();
@@ -5473,6 +5493,7 @@ impl TermWindow {
                     None => return Ok(PerformAssignmentResult::Handled),
                 };
                 tab.set_zoomed(*zoomed);
+                self.sync_window_menu_states();
             }
             SwitchWorkspaceRelative(delta) => {
                 let mux = Mux::get();

@@ -1,10 +1,11 @@
 //! Remote touch support. Remote desktop clients such as UU deliver a finger
 //! as a plain left button: a tap is a click and a long press arrives as a
-//! left press held for seconds, never as a right click. Kaku therefore turns
-//! a held, still left press into the right click the native menus answer
-//! to, in every mode. Touch Mode itself only adds a drawn close button to
-//! every tab of the retro bar, which has no hover to reveal one; the bar
-//! keeps its normal height and look.
+//! left press held for seconds, never as a right click. When Touch Mode is
+//! enabled for a window, Kaku turns a held, still left press into the right
+//! click the native menus answer to (with taller rows for fingers), adds a
+//! drawn close button to every tab of the retro bar, and extends the bottom
+//! tab bar's hit area into the last terminal row. The bar keeps its normal
+//! height and look.
 
 use super::box_model::*;
 use super::{TermWindow, UIItem, UIItemType};
@@ -63,12 +64,13 @@ impl LongPress {
 
 /// Whether a left press held still for `held` turns into a right click.
 fn long_press_as_right_click(
+    touch_mode: bool,
     held: Duration,
     on_tab: bool,
     on_other_ui: bool,
     grabbed: bool,
 ) -> bool {
-    held >= LONG_PRESS && (on_tab || (!on_other_ui && !grabbed))
+    touch_mode && held >= LONG_PRESS && (on_tab || (!on_other_ui && !grabbed))
 }
 
 impl TermWindow {
@@ -78,6 +80,11 @@ impl TermWindow {
 
     pub(super) fn toggle_touch_mode(&mut self) {
         self.touch_mode = !self.touch_mode;
+        if !self.touch_mode {
+            self.mouse.long_press = None;
+            self.mouse.long_press_replay = None;
+        }
+        self.sync_window_menu_states();
         self.sync_tab_bar_visibility_for_window_state("touch-mode");
         self.invalidate_fancy_tab_bar();
         if let Some(window) = self.window.clone() {
@@ -87,11 +94,16 @@ impl TermWindow {
         }
     }
 
-    /// Follows plain left presses and, when one is released after being held
-    /// still, queues it as a right click for `replay_long_press`. The press
-    /// and release themselves are handled as usual. Panes that grab the mouse
-    /// (vim, htop) get no synthetic right click.
+    /// Follows plain left presses while Touch Mode is active and, when one is
+    /// released after being held still, queues it as a right click for
+    /// `replay_long_press`. The press and release themselves are handled as
+    /// usual. Panes that grab the mouse (vim, htop) get no synthetic right
+    /// click.
     pub(super) fn track_long_press(&mut self, event: &MouseEvent) {
+        if !self.touch_mode {
+            self.mouse.long_press = None;
+            return;
+        }
         match event.kind {
             MouseEventKind::Press(MousePress::Left) if event.modifiers.is_empty() => {
                 self.mouse.long_press = Some(LongPress {
@@ -141,6 +153,7 @@ impl TermWindow {
                     .get_active_pane_or_overlay()
                     .is_some_and(|pane| pane.is_mouse_grabbed());
                 let replay = long_press_as_right_click(
+                    self.touch_mode,
                     press.started.elapsed(),
                     on_tab,
                     item.is_some(),
@@ -295,40 +308,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_held_press_off_grabbing_panes_becomes_a_right_click() {
+    fn only_a_held_press_in_touch_mode_off_grabbing_panes_becomes_a_right_click() {
         let click = Duration::from_millis(130);
         let hold = Duration::from_millis(2900);
+        // Outside Touch Mode, a long press never turns into a right click.
+        assert!(!long_press_as_right_click(false, hold, false, false, false));
+        assert!(!long_press_as_right_click(false, hold, true, true, false));
         // A hesitant desktop click is not a long press, a 0.9s hold over UU is.
         assert!(long_press_as_right_click(
+            true,
             Duration::from_millis(900),
             false,
             false,
             false
         ));
         assert!(long_press_as_right_click(
+            true,
             Duration::from_millis(450),
             false,
             false,
             false
         ));
         assert!(!long_press_as_right_click(
+            true,
             Duration::from_millis(300),
             false,
             false,
             false
         ));
         // UU clicks stay clicks everywhere.
-        assert!(!long_press_as_right_click(click, true, true, false));
-        assert!(!long_press_as_right_click(click, false, false, false));
+        assert!(!long_press_as_right_click(true, click, true, true, false));
+        assert!(!long_press_as_right_click(true, click, false, false, false));
         // A held press opens the tab menu, even over a TUI.
-        assert!(long_press_as_right_click(hold, true, true, true));
+        assert!(long_press_as_right_click(true, hold, true, true, true));
         // On the terminal it opens the terminal menu unless the pane grabs
         // the mouse, where a right click would reach the program instead.
-        assert!(long_press_as_right_click(hold, false, false, false));
-        assert!(!long_press_as_right_click(hold, false, false, true));
+        assert!(long_press_as_right_click(true, hold, false, false, false));
+        assert!(!long_press_as_right_click(true, hold, false, false, true));
         // Other bar items (new tab button, close buttons, scrollbar) keep
         // their own click.
-        assert!(!long_press_as_right_click(hold, false, true, false));
+        assert!(!long_press_as_right_click(true, hold, false, true, false));
     }
 
     #[test]

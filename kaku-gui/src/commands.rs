@@ -766,6 +766,7 @@ impl CommandDef {
                     CenterWindow => 13,
                     MaximizeWindow => 14,
                     ToggleAlwaysOnTop => 15,
+                    ToggleTouchMode => 16,
                     ActivateWindowRelative(-1) => 20,
                     ActivateWindowRelative(1) => 21,
                     ActivateWindow(_) => 22,
@@ -821,8 +822,8 @@ impl CommandDef {
                     _ => 3,       // Scroll
                 },
                 "Window" => match rank {
-                    0..=15 => 1,  // Hide, FullScreen
-                    16..=25 => 2, // Window nav
+                    0..=16 => 1,  // Hide, FullScreen, AlwaysOnTop, TouchMode
+                    17..=25 => 2, // Window nav
                     26..=35 => 3, // Tab nav
                     36..=45 => 4, // Move tab
                     46..=55 => 5, // Pane select
@@ -1059,10 +1060,108 @@ impl CommandDef {
                 }
 
                 item.set_represented_item(RepresentedItem::KeyAssignment(cmd.action.clone()));
+                if let Some(checked) = WindowMenuToggleStates::load().state_for(&cmd.action) {
+                    item.set_state(checked);
+                }
             }
         }
     }
+
+    pub fn sync_window_menu_states(states: WindowMenuToggleStates) {
+        #[cfg(target_os = "macos")]
+        {
+            use window::os::macos::menu::{Menu, RepresentedItem};
+            let bits = states.to_bits();
+            let prev = WINDOW_MENU_STATES.swap(bits, std::sync::atomic::Ordering::Relaxed);
+            if prev == bits {
+                return;
+            }
+            if let Some(main_menu) = Menu::get_main_menu() {
+                if let Some(window_item) = main_menu.item_with_title("Window") {
+                    if let Some(window_menu) = window_item.get_sub_menu() {
+                        for (action, checked) in [
+                            (KeyAssignment::ToggleFullScreen, states.full_screen),
+                            (KeyAssignment::ToggleAlwaysOnTop, states.always_on_top),
+                            (KeyAssignment::ToggleTouchMode, states.touch_mode),
+                            (KeyAssignment::TogglePaneZoomState, states.zoom_pane),
+                        ] {
+                            if let Some(item) = window_menu.get_item_with_represented_item(
+                                &RepresentedItem::KeyAssignment(action),
+                            ) {
+                                item.set_state(checked);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = states;
+        }
+    }
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowMenuToggleStates {
+    pub full_screen: bool,
+    pub always_on_top: bool,
+    pub touch_mode: bool,
+    pub zoom_pane: bool,
+}
+
+impl WindowMenuToggleStates {
+    const FULL_SCREEN: u8 = 1 << 0;
+    const ALWAYS_ON_TOP: u8 = 1 << 1;
+    const TOUCH_MODE: u8 = 1 << 2;
+    const ZOOM_PANE: u8 = 1 << 3;
+
+    fn to_bits(self) -> u8 {
+        let mut bits = 0;
+        if self.full_screen {
+            bits |= Self::FULL_SCREEN;
+        }
+        if self.always_on_top {
+            bits |= Self::ALWAYS_ON_TOP;
+        }
+        if self.touch_mode {
+            bits |= Self::TOUCH_MODE;
+        }
+        if self.zoom_pane {
+            bits |= Self::ZOOM_PANE;
+        }
+        bits
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn from_bits(bits: u8) -> Self {
+        Self {
+            full_screen: bits & Self::FULL_SCREEN != 0,
+            always_on_top: bits & Self::ALWAYS_ON_TOP != 0,
+            touch_mode: bits & Self::TOUCH_MODE != 0,
+            zoom_pane: bits & Self::ZOOM_PANE != 0,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn load() -> Self {
+        Self::from_bits(WINDOW_MENU_STATES.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn state_for(self, action: &KeyAssignment) -> Option<bool> {
+        match action {
+            KeyAssignment::ToggleFullScreen => Some(self.full_screen),
+            KeyAssignment::ToggleAlwaysOnTop => Some(self.always_on_top),
+            KeyAssignment::ToggleTouchMode => Some(self.touch_mode),
+            KeyAssignment::TogglePaneZoomState => Some(self.zoom_pane),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+static WINDOW_MENU_STATES: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Given "1" return "1st", "2" -> "2nd" and so on
 fn english_ordinal(n: isize) -> String {
@@ -2185,7 +2284,7 @@ pub fn derive_command_from_key_assignment(action: &KeyAssignment) -> Option<Comm
         },
         ToggleTouchMode => CommandDef {
             brief: "Touch Mode".into(),
-            doc: "Show a close button on every tab for remote touch input in this window".into(),
+            doc: "Enable remote touch controls (tab close buttons and long-press menus) in this window".into(),
             keys: vec![],
             args: &[ArgType::ActiveWindow],
             menubar: &["Window"],
@@ -2712,6 +2811,7 @@ fn compute_default_actions() -> Vec<KeyAssignment> {
         ActivateNextAttentionTab,
         ShowTabNavigator,
         RenameCurrentTab,
+        ToggleTouchMode,
         // ----------------- Help
         OpenUri("https://github.com/tw93/Kaku".to_string()),
         OpenUri("https://github.com/tw93/Kaku/issues/".to_string()),
@@ -3000,5 +3100,46 @@ mod tests {
         assert!(CommandDef::actions_for_palette_only(&config)
             .iter()
             .any(|cmd| cmd.action == KeyAssignment::RestorePreviousWindow));
+    }
+
+    #[test]
+    fn touch_mode_is_reachable_from_palette_and_window_menubar() {
+        let config = ConfigHandle::default_config();
+
+        assert!(CommandDef::actions_for_palette_only(&config)
+            .iter()
+            .any(|cmd| cmd.action == KeyAssignment::ToggleTouchMode));
+        assert!(CommandDef::actions_for_palette_and_menubar(&config)
+            .iter()
+            .any(|cmd| cmd.action == KeyAssignment::ToggleTouchMode && cmd.menubar == ["Window"]));
+    }
+
+    #[test]
+    fn window_menu_toggle_states_round_trip_and_map_actions() {
+        let states = super::WindowMenuToggleStates {
+            full_screen: true,
+            always_on_top: false,
+            touch_mode: true,
+            zoom_pane: true,
+        };
+        let restored = super::WindowMenuToggleStates::from_bits(states.to_bits());
+        assert_eq!(restored, states);
+        assert_eq!(
+            restored.state_for(&KeyAssignment::ToggleFullScreen),
+            Some(true)
+        );
+        assert_eq!(
+            restored.state_for(&KeyAssignment::ToggleAlwaysOnTop),
+            Some(false)
+        );
+        assert_eq!(
+            restored.state_for(&KeyAssignment::ToggleTouchMode),
+            Some(true)
+        );
+        assert_eq!(
+            restored.state_for(&KeyAssignment::TogglePaneZoomState),
+            Some(true)
+        );
+        assert_eq!(restored.state_for(&KeyAssignment::Hide), None);
     }
 }
