@@ -155,7 +155,7 @@ fn dark_palette() -> ThemePalette {
     }
 }
 
-/// Kaku Dark's accents on Kaku Pure Black's pure black ground.
+/// Kaku Dark's accents on the Pure Black theme's black ground.
 fn black_palette() -> ThemePalette {
     ThemePalette {
         bg: rgb("#000000"),
@@ -231,7 +231,7 @@ fn builtin_kaku_theme(config: &Config) -> Option<CachedTheme> {
             return Some(cached_theme(dark));
         }
         Some("Kaku Light") => return Some(cached_theme(light)),
-        Some("Kaku Pure Black") => return Some(cached_theme(black_palette())),
+        Some("Pure Black") => return Some(cached_theme(black_palette())),
         _ => {}
     }
 
@@ -456,10 +456,8 @@ mod tests {
     #[test]
     fn kaku_pure_black_settings_sit_on_pure_black_with_dark_accents() {
         let mut config = config::Config::default_config();
-        config.color_scheme = Some("Kaku Pure Black".to_string());
-        let palette = builtin_kaku_theme(&config)
-            .expect("Kaku Pure Black")
-            .palette;
+        config.color_scheme = Some("Pure Black".to_string());
+        let palette = builtin_kaku_theme(&config).expect("Pure Black").palette;
         assert_eq!(palette.bg, rgb("#000000"));
         assert!(!palette.is_light);
         assert_eq!(palette.primary, dark_palette().primary);

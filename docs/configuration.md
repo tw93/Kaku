@@ -57,9 +57,9 @@ Manage Kaku Assistant settings with `kaku ai`. That command writes `~/.config/ka
 New installs start in Kaku Dark, because the generated `kaku.lua` sets `config.color_scheme = "Kaku Dark"`. Installs whose config has no `color_scheme` line keep following macOS appearance, switching between Kaku Dark and Kaku Light automatically. To follow macOS appearance, choose **Auto** in `kaku config` or remove the `config.color_scheme` line. To force one theme:
 
 ```lua
-config.color_scheme = "Kaku Dark"        -- always dark
-config.color_scheme = "Kaku Pure Black"  -- always dark, on a pure black background
-config.color_scheme = "Kaku Light"       -- always light
+config.color_scheme = "Kaku Dark"   -- always dark
+config.color_scheme = "Pure Black"  -- always dark, on a pure black background
+config.color_scheme = "Kaku Light"  -- always light
 ```
 
 **Custom themes**
