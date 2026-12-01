@@ -8,7 +8,10 @@
       { "path": "~/.config/kaku/kaku.lua", "kind": "user" },
       { "path": "~/.config/kaku/zsh", "kind": "component" },
       { "path": "~/.config/kaku/fish", "kind": "component" },
+      { "path": "~/.config/kaku/tmux", "kind": "component" },
       { "path": "~/.config/fish/conf.d/kaku.fish", "kind": "component" },
+      { "path": "~/.zshrc.kaku-backup-*", "kind": "user" },
+      { "path": "~/.tmux.conf.kaku-backup-*", "kind": "user" },
       { "path": "~/.config/starship.toml", "kind": "user", "shared_with": ["starship"] },
       { "path": "~/.config/yazi/flavors/kaku-dark.yazi", "kind": "config", "shared_with": ["yazi"] },
       { "path": "~/.config/yazi/flavors/kaku-light.yazi", "kind": "config", "shared_with": ["yazi"] },
@@ -21,7 +24,9 @@
       { "path": "~/Library/Caches/kaku", "kind": "cache" },
       { "path": "~/Library/Caches/fun.tw93.kaku", "kind": "cache" },
       { "path": "~/Library/Preferences/fun.tw93.kaku.plist", "kind": "config" },
-      { "path": "~/Library/Saved Application State/fun.tw93.kaku.savedState", "kind": "state" }
+      { "path": "~/Library/Saved Application State/fun.tw93.kaku.savedState", "kind": "state" },
+      { "path": "~/Library/Application Support/CrashReporter/kaku-gui_*.plist", "kind": "log" },
+      { "path": "~/Library/Logs/DiagnosticReports/kaku-gui*", "kind": "log" }
     ]
   }
 }
