@@ -19,6 +19,10 @@
 <style>
   @font-face { font-family: "Kaku Mono"; src: url("assets/font-regular.woff2") format("woff2"); font-weight: 400; }
   @font-face { font-family: "Kaku Mono"; src: url("assets/font-medium.woff2") format("woff2"); font-weight: 700; }
+  /* Inner scroll boxes (the terminal's viewport, menus, the phone tab list): with a mouse attached,
+     browsers draw a thick bar on a standing track; a thin thumb on no track instead. Overlay scroll
+     bars stay as they are. Zero specificity, so a box that hides its bar keeps it hidden. */
+  :where(body *) { scrollbar-width: thin; scrollbar-color: rgba(120, 113, 108, 0.45) transparent; }
   /* Kaku's bundled Symbols Nerd Font, for the icons prompts and file
      listers print. Limited to its private-use spans, the browser fetches it
      only once such an icon is on screen. */
