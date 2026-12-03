@@ -50,7 +50,7 @@ User-facing docs are public. Do not copy feature claims from a subagent summary 
    - Internal links resolve under `cleanUrls` (every `/docs/x` has `docs/x.html`); new/edited HTML is well-formed.
    - EN and ZH parity: same sections, same anchors, same tables.
    - Browser screenshot of each changed page at desktop and 375px (`DESIGN.md`). On a machine without Chromium, serve a temp root (`cp docs/<page>.html /tmp/prev/index.html`, symlink `styles.css`, `shots`, `img` into it, `python3 -m http.server <port> --directory /tmp/prev`), open it in the preview browser, and restart the preview between pages because it caches the loaded page.
-7. **Hand off**: show the diff. Do NOT commit or push the `vercel` branch unless the maintainer says so this turn. Pushing `vercel` deploys to production immediately.
+7. **Hand off**: for standalone doc edits, show the diff and do NOT commit or push `vercel` unless the maintainer says so this turn, because pushing `vercel` deploys to production immediately. Exception (maintainer 2026-12-03): when an explicit stable app release was authorized in the current session, finish the version-pointer, changelog, and release-feature doc sync, run all checks, and commit and push `vercel` automatically as part of closing out the release tails.
 
 ## Adding the next feature later
 
