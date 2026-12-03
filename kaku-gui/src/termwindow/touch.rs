@@ -62,6 +62,19 @@ impl LongPress {
     }
 }
 
+/// Z-index for a Touch Mode close button so it sits right above its own tab
+/// without bleeding through a sliding neighbor or dragged tab passing over it.
+fn tab_close_button_zindex(tab_idx: usize, has_offset: bool, dragged_idx: Option<usize>) -> i8 {
+    use super::render::tab_bar::{DRAGGED_TAB_ZINDEX, SLIDING_TAB_ZINDEX};
+    if Some(tab_idx) == dragged_idx {
+        DRAGGED_TAB_ZINDEX + 1
+    } else if has_offset {
+        SLIDING_TAB_ZINDEX + 1
+    } else {
+        1
+    }
+}
+
 /// Whether a left press held still for `held` turns into a right click.
 fn long_press_as_right_click(
     touch_mode: bool,
@@ -227,6 +240,7 @@ impl TermWindow {
         y: f32,
         height: f32,
         offsets: &std::collections::HashMap<usize, f32>,
+        dragged_idx: Option<usize>,
     ) -> anyhow::Result<()> {
         let slots = self.tab_bar.close_slots().to_vec();
         if slots.is_empty() {
@@ -266,12 +280,14 @@ impl TermWindow {
                 bg: style.bg_color.to_linear().into(),
                 text: style.fg_color.to_linear().into(),
             });
+            let offset = offsets.get(&tab_idx).copied();
             let rect = euclid::rect(
-                cell as f32 * cell_width + offsets.get(&tab_idx).copied().unwrap_or(0.0),
+                cell as f32 * cell_width + offset.unwrap_or(0.0),
                 y,
                 cells as f32 * cell_width,
                 height,
             );
+            let zindex = tab_close_button_zindex(tab_idx, offset.is_some(), dragged_idx);
             let mut computed = self.compute_element(
                 &LayoutContext {
                     height: DimensionContext {
@@ -287,7 +303,7 @@ impl TermWindow {
                     bounds: rect,
                     metrics: &metrics,
                     gl_state: gl,
-                    zindex: 30,
+                    zindex,
                 },
                 &element,
             )?;
@@ -361,5 +377,18 @@ mod tests {
         assert!(!press.moved_beyond(108, 92, 8.));
         assert!(press.moved_beyond(109, 100, 8.));
         assert!(press.moved_beyond(100, 91, 8.));
+    }
+
+    #[test]
+    fn close_buttons_layer_with_their_tabs_during_drag() {
+        use super::super::render::tab_bar::{DRAGGED_TAB_ZINDEX, SLIDING_TAB_ZINDEX};
+        let stationary = tab_close_button_zindex(0, false, Some(2));
+        let sliding = tab_close_button_zindex(1, true, Some(2));
+        let dragged = tab_close_button_zindex(2, true, Some(2));
+
+        // Each close button sits above its own tab and below any higher tab tier.
+        assert!(stationary > 0 && stationary < SLIDING_TAB_ZINDEX);
+        assert!(sliding > SLIDING_TAB_ZINDEX && sliding < DRAGGED_TAB_ZINDEX);
+        assert!(dragged > DRAGGED_TAB_ZINDEX && dragged < 30);
     }
 }

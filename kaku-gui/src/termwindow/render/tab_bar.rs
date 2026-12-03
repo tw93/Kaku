@@ -6,10 +6,11 @@ use mux::renderable::RenderableDimensions;
 use wezterm_term::color::ColorAttribute;
 use window::color::LinearRgba;
 
-/// Layers for a retro tab drag, above the bar (the fancy bar, which never
-/// shares a window with it, uses 10) and below overlays and the agent title.
-const SLIDING_TAB_ZINDEX: i8 = 10;
-const DRAGGED_TAB_ZINDEX: i8 = 11;
+/// Layers for a retro tab drag, above the bar and stationary Touch Mode close
+/// buttons (z 1), and below overlays and the agent title (z 30). Each tier
+/// leaves the next z-index for that tab's Touch Mode close button.
+pub(crate) const SLIDING_TAB_ZINDEX: i8 = 10;
+pub(crate) const DRAGGED_TAB_ZINDEX: i8 = 12;
 
 impl crate::TermWindow {
     /// Top edge of the tab bar row. Also valid while the bar is hidden, so
@@ -235,6 +236,7 @@ impl crate::TermWindow {
                 tab_bar_y,
                 tab_metrics.cell_size.height as f32,
                 &tab_offsets,
+                dragged_idx,
             )?;
         }
         Ok(())
