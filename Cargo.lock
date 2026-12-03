@@ -3328,7 +3328,7 @@ dependencies = [
 
 [[package]]
 name = "kaku"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3377,7 +3377,7 @@ version = "0.1.0"
 
 [[package]]
 name = "kaku-gui"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

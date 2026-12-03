@@ -1,35 +1,33 @@
-# V0.31.0 Bridge
+# V0.32.0 Obsidian
 
 <div align="center">
   <img src="https://raw.githubusercontent.com/tw93/Kaku/main/assets/logo.png" alt="Kaku Logo" width="120" height="120" />
-  <h1 style="margin: 12px 0 6px;">Kaku V0.31.0</h1>
+  <h1 style="margin: 12px 0 6px;">Kaku V0.32.0</h1>
   <p><em>A fast, out-of-the-box terminal built for AI coding.</em></p>
 </div>
 
 ### Changelog
-1. **Images Over SSH**: When `ssh` runs in the pane, Cmd+V with a screenshot copies it to the remote host and pastes its path, so Claude Code and Codex there attach it as an image.
-2. **Reopening Sessions**: After reopening Kaku, the restored history shows above the new prompt with no second copy of the old one, including two-line zsh prompts and the last line of a command still running at quit.
-3. **Font Size and Screen Edges**: Increasing the font size in an unmaximized window keeps it inside the screen, and a window reopens where it fits.
-4. **Dock Bounce on Bell**: Set `config.bell_dock_bounce` to bounce the Dock icon when a bell rings while Kaku is in the background, once per pane or until you come back.
-5. **Notifications While Focused**: With `notification_handling = "AlwaysShow"`, OSC 9 and OSC 777 notifications show again while the window is focused.
-6. **Cursor After Full Screen Apps**: The cursor an app shows before leaving its full screen view stays visible, such as after connecting through sshs.
-7. **Paths and Links**: Double-click selects a path with dashes in full, Cmd-hover links file paths that contain spaces and paths a TUI wraps on the first rows of a window, and plain text such as `3/4` or `and/or` no longer shows a link.
-8. **Nerd Font Icons**: The bundled Symbols Nerd Font is updated to 3.5.1, so newer CLI icons render without a font warning.
-9. **Narrow Windows**: With the tab bar at the top, a narrow window keeps every tab and the + button inside it, and a long notice wraps instead of running off its left edge.
-10. **Auto Theme**: Writing `config.color_scheme = 'Auto'` in kaku.lua now follows the macOS appearance instead of falling back to the plain default colors.
+1. **Pure Black Theme**: Pick `Pure Black` in `kaku config` or set `config.color_scheme = 'Pure Black'` for Kaku Dark's palette on a true black background, while `Auto` continues switching between Kaku Dark and Kaku Light.
+2. **Smooth Tab Dragging**: Dragging a tab now moves it smoothly with the pointer while the tabs it passes slide out of its way.
+3. **Running Processes on Close**: Closing a pane or tab, quitting Kaku, or restarting to update now lists the foreground programs that are still running in the confirmation prompt.
+4. **Two-Line Prompts on Resize**: Two-line zsh prompts such as Powerlevel10k stay intact instead of stacking into extra copies when the window width changes.
+5. **Quieter Inline Error Fixes**: Kaku Assistant skips expected exit-1 queries (`grep`, `rg`, `diff`), local shell scripts, build or test runs, and routine git workflows, staying silent unless it has a safe command to suggest.
+6. **Touch Mode and Window Menu**: Long-press context menus now require `Window > Touch Mode`, and the `Window` menu displays checkmarks for Full Screen, Always on Top, Touch Mode, and Zoom Pane.
+7. **Drag and Drop Crash Fix**: Dragging items with an empty filename pasteboard onto a Kaku window no longer causes a crash.
+8. **Shell Aliases and Cursor Reset**: Shell setup keeps any existing `g` command, function, or alias instead of overriding it with `git`, and leaving editors such as Neovim or Helix restores your configured cursor style.
+9. **Input Methods, Audio, and Remote Polish**: Ending an IME composition with an arrow or function key keeps the committed text, hosted CLI tools can request macOS system audio recording permission, branch-drawing glyphs use lighter lines, and the remote web terminal uses thin scrollbars when a mouse is connected.
 
 ### 更新日志
-1. **SSH 里粘贴图片**：在 ssh 会话里按 Cmd+V 粘贴截图，Kaku 会把图片传到远端并贴上路径，远端的 Claude Code 和 Codex 会把它当成图片附件。
-2. **重新打开会话**：重开 Kaku 后，恢复的内容显示在新提示符上方，不会多出一份旧提示符，两行的 zsh 提示符和退出时还在运行的命令最后一行也都正常保留。
-3. **字号与屏幕边缘**：未最大化的窗口放大字号时不会超出屏幕，重新打开时窗口也会落在屏幕内。
-4. **响铃时 Dock 跳动**：设置 `config.bell_dock_bounce` 后，Kaku 在后台时有面板响铃，Dock 图标会跳动一次或一直跳到你回来。
-5. **前台时的通知**：`notification_handling` 设为 `"AlwaysShow"` 时，窗口在前台也会显示 OSC 9 和 OSC 777 通知。
-6. **全屏程序退出后的光标**：程序退出全屏界面前显示的光标会保留下来，比如通过 sshs 连接后光标不再消失。
-7. **路径与链接**：双击能选中带短横线的完整路径，Cmd 悬停能识别带空格的文件路径和窗口顶部几行里被 TUI 折开的路径，`3/4`、`and/or` 这类普通文字也不再显示成链接。
-8. **Nerd Font 图标**：内置的 Symbols Nerd Font 升级到 3.5.1，较新的 CLI 图标能正常显示，不再弹出字体提示。
-9. **窄窗口**：标签栏放在顶部时，窄窗口里的所有标签和 + 按钮都能完整显示，较长的提示也会换行，不再超出窗口左边。
-10. **自动主题**：在 kaku.lua 里手写 `config.color_scheme = 'Auto'` 现在会跟随系统深浅色，不再退回到没有主题的默认配色。
+1. **Pure Black 纯黑主题**：在 `kaku config` 中选择 `Pure Black` 或设置 `config.color_scheme = 'Pure Black'` 即可在纯黑背景上使用 Kaku Dark 配色，`Auto` 仍保持在 Kaku Dark 和 Kaku Light 之间自动切换。
+2. **顺滑拖拽标签页**：拖动标签页时标签会跟随鼠标平滑移动，经过的相邻标签也会自动让位。
+3. **关闭与退出显示运行进程**：关闭分屏、关闭标签页、退出 Kaku 或重启更新时，确认弹窗会直接列出当前仍在运行的前台程序。
+4. **双行提示符缩放不重影**：调整窗口宽度时，Powerlevel10k 等双行 zsh 提示符不会再叠出多份副本。
+5. **更克制的行内报错建议**：Kaku Assistant 会跳过 `grep`、`rg`、`diff` 等正常返回 1 的查询、本地脚本、构建测试命令以及常规 git 流程，只在有安全可用的修复命令时才提示。
+6. **触控模式与窗口菜单状态**：长按呼出右键菜单改为仅在开启 `Window > Touch Mode` 时生效，`Window` 菜单也会同步显示全屏、置顶、触控模式和分屏放大的勾选状态。
+7. **拖入窗口崩溃修复**：向 Kaku 窗口拖入文件列表为空的粘贴板内容时不再触发闪退。
+8. **保留已有 `g` 命令与恢复光标样式**：系统中已有 `g` 命令、函数或别名时不会被覆盖成 `git`，退出 Neovim、Helix 等全屏编辑器后也会恢复你原本配置的光标样式。
+9. **输入法、系统录音权限与远程细节**：输入法组词时按方向键或功能键上屏不再丢字，在 Kaku 中运行的命令行工具可以正常申请 macOS 系统音频录制权限，分支图线条更纤细，远程网页端外接鼠标时也会使用细滚动条。
 
-Special thanks to @nuyhman and @Erchoc for their contributions to this release.
+Special thanks to @qyangcv for their contribution to this release.
 
 > https://github.com/tw93/Kaku
