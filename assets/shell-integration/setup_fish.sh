@@ -1073,7 +1073,10 @@ function egrep --wraps grep; command grep -E --color=auto $argv; end
 function fgrep --wraps grep; command grep -F --color=auto $argv; end
 
 # Git abbreviations
-abbr -a g git
+# Only abbreviate 'g' to 'git' when 'g' is not already an installed command, function, or abbr.
+if not type -q g; and not abbr -q g
+    abbr -a g git
+end
 abbr -a ga 'git add'
 abbr -a gaa 'git add --all'
 abbr -a gb 'git branch'

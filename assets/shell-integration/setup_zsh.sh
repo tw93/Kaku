@@ -1282,7 +1282,11 @@ alias egrep='grep -E --color=auto'
 alias fgrep='grep -F --color=auto'
 
 # Common Git Aliases (The Essentials)
-alias g='git'
+# Only alias 'g' to 'git' when 'g' is not already an installed command, function, or alias
+# (e.g. the Go version manager 'g').
+if ! (( \$+commands[g] || \$+functions[g] || \$+aliases[g] )); then
+    alias g='git'
+fi
 alias ga='git add'
 alias gaa='git add --all'
 alias gb='git branch'

@@ -460,4 +460,40 @@ if [[ "$link_failures" != 0 ]]; then
   fail "$link_failures linked dotfile check(s) failed"
 fi
 
+# Issue #639: alias g='git' must not shadow an existing `g` binary/function/alias
+# (such as the Go version manager `g`), while still defining it when `g` is free.
+g_stub_bin="$tmp_home/g-stub-bin"
+mkdir -p "$g_stub_bin"
+printf '#!/bin/sh\necho go-version-manager\n' > "$g_stub_bin/g"
+chmod +x "$g_stub_bin/g"
+
+g_with_cmd="$(
+  PATH="$g_stub_bin:$PATH" HOME="$tmp_home" zsh -f -c '
+    source "$HOME/.config/kaku/zsh/kaku.zsh" >/dev/null 2>&1 || true
+    whence -w g
+  '
+)"
+[[ "$g_with_cmd" == *"command"* ]] || fail "expected external 'g' command to win, got: $g_with_cmd"
+
+g_with_fn="$(
+  HOME="$tmp_home" zsh -f -c '
+    g() { echo custom-fn; }
+    source "$HOME/.config/kaku/zsh/kaku.zsh" >/dev/null 2>&1 || true
+    whence -w g
+  '
+)"
+[[ "$g_with_fn" == *"function"* ]] || fail "expected existing 'g' function to win, got: $g_with_fn"
+
+g_free="$(
+  PATH="/usr/bin:/bin" HOME="$tmp_home" zsh -f -c '
+    source "$HOME/.config/kaku/zsh/kaku.zsh" >/dev/null 2>&1 || true
+    alias g
+  '
+)"
+[[ "$g_free" == "g=git" || "$g_free" == "g='git'" ]] || fail "expected alias g=git when g is free, got: $g_free"
+
+if ! grep -Fq "if not type -q g; and not abbr -q g" "$SHELL_DIR/setup_fish.sh"; then
+  fail "setup_fish.sh did not guard 'abbr -a g git' against existing 'g' commands"
+fi
+
 echo "setup_zsh update-only smoke test passed"
