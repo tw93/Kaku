@@ -3084,3 +3084,20 @@ impl TerminalState {
         self.last_prompt_start
     }
 }
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn embedded_terminfo_resets_cursor_to_configured_default() {
+        assert!(DB.raw("Tc").is_some());
+        assert_eq!(
+            DB.raw("Se").and_then(|v| match v {
+                terminfo::Value::String(bytes) => Some(bytes.as_slice()),
+                _ => None,
+            }),
+            Some(&b"\x1b[0 q"[..])
+        );
+    }
+}

@@ -581,23 +581,29 @@ install_kaku_terminfo() {
 		return
 	fi
 
-	# If available in system/user databases already, no-op.
-	if infocmp kaku >/dev/null 2>&1; then
-		return
-	fi
-
 	local target_dir="$HOME/.terminfo"
 	local compiled_entry="$RESOURCES_DIR/terminfo/6b/kaku"
 	local source_entry=""
 
+	# Skip when kaku terminfo is already present and up to date.
+	if infocmp kaku >/dev/null 2>&1; then
+		if [[ -f "$compiled_entry" && -f "$target_dir/6b/kaku" ]]; then
+			cmp -s "$compiled_entry" "$target_dir/6b/kaku" && return
+		elif [[ ! -f "$target_dir/6b/kaku" ]] || [[ "$(infocmp kaku 2>/dev/null)" == *'Se=\E[0 q'* ]]; then
+			return
+		fi
+	fi
+
 	# App bundles include compiled terminfo entries under Resources/terminfo.
 	if [[ -f "$compiled_entry" ]]; then
-		if mkdir -p "$target_dir/6b" 2>/dev/null && cp "$compiled_entry" "$target_dir/6b/kaku" 2>/dev/null; then
+		local tmp_entry="$target_dir/6b/.kaku.$$"
+		if mkdir -p "$target_dir/6b" 2>/dev/null && cp "$compiled_entry" "$tmp_entry" 2>/dev/null && mv -f "$tmp_entry" "$target_dir/6b/kaku" 2>/dev/null; then
 			if infocmp kaku >/dev/null 2>&1; then
 				echo -e "  ${GREEN}✓${NC} ${BOLD}Config${NC}      Installed kaku terminfo ${NC}(~/.terminfo)${NC}"
 				return
 			fi
 		else
+			rm -f "$tmp_entry" 2>/dev/null || true
 			echo -e "${YELLOW}Warning: could not copy compiled terminfo entry to ~/.terminfo, continuing.${NC}"
 		fi
 	fi
