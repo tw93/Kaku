@@ -23,8 +23,8 @@ use cocoa::appkit::{
 };
 use cocoa::base::*;
 use cocoa::foundation::{
-    NSArray, NSAutoreleasePool, NSFastEnumeration, NSInteger, NSNotFound, NSPoint, NSRect, NSSize,
-    NSString, NSUInteger,
+    NSArray, NSAutoreleasePool, NSInteger, NSNotFound, NSPoint, NSRect, NSSize, NSString,
+    NSUInteger,
 };
 use config::window::WindowLevel;
 use config::{is_light_color, ConfigHandle, RgbaColor, SrgbaTuple};
@@ -6118,11 +6118,23 @@ mod tests {
         let drawer = NSRect::new(NSPoint::new(0., 655.), NSSize::new(1512., 327.));
         // A monitor above the laptop, as in the report: the slide crosses it.
         let above = NSRect::new(NSPoint::new(-200., 982.), NSSize::new(2560., 1440.));
-        assert!(hotkey_slide_crosses_another_screen(drawer, laptop, &[laptop, above]));
+        assert!(hotkey_slide_crosses_another_screen(
+            drawer,
+            laptop,
+            &[laptop, above]
+        ));
         // Side by side, or alone: keep sliding.
         let beside = NSRect::new(NSPoint::new(1512., 0.), NSSize::new(2560., 1440.));
-        assert!(!hotkey_slide_crosses_another_screen(drawer, laptop, &[laptop, beside]));
-        assert!(!hotkey_slide_crosses_another_screen(drawer, laptop, &[laptop]));
+        assert!(!hotkey_slide_crosses_another_screen(
+            drawer,
+            laptop,
+            &[laptop, beside]
+        ));
+        assert!(!hotkey_slide_crosses_another_screen(
+            drawer,
+            laptop,
+            &[laptop]
+        ));
 
         assert_eq!(hotkey_height_percent_from(491., 982.), Some(50.));
         assert_eq!(hotkey_height_percent_from(20., 982.), Some(10.));
@@ -7683,9 +7695,16 @@ mod tests {
         // off screen; an explicit --position is left where it was asked to be.
         let create = production_method(source, "pub async fn new_window<");
         let center = create.find("window.center();").unwrap();
-        let fit = create.find("fit_new_window_to_visible_frame(*window);").unwrap();
+        let fit = create
+            .find("fit_new_window_to_visible_frame(*window);")
+            .unwrap();
         assert!(center < fit);
-        assert!(create[..fit].rfind("if explicit_initial_pos.is_none() {").unwrap() > center);
+        assert!(
+            create[..fit]
+                .rfind("if explicit_initial_pos.is_none() {")
+                .unwrap()
+                > center
+        );
     }
 
     #[test]
@@ -7696,6 +7715,38 @@ mod tests {
         );
 
         assert_eq!(mask, NSWindowStyleMask::NSBorderlessWindowMask);
+    }
+
+    #[test]
+    fn drag_plist_handles_empty_and_non_string_arrays_without_crashing() {
+        unsafe {
+            let pool = NSAutoreleasePool::new(nil);
+
+            // Empty NSArray: cocoa::foundation::NSFastEnumeration::iter()
+            // dereferenced null state.mutations_ptr and SIGSEGV'd (#640).
+            let empty_array: id = NSArray::array(nil);
+            assert!(WindowView::extract_dragged_file_paths_from_plist(empty_array).is_empty());
+
+            // Null plist and non-array plist return empty safely.
+            assert!(WindowView::extract_dragged_file_paths_from_plist(nil).is_empty());
+            let non_array: id = msg_send![class!(NSNumber), numberWithInt: 42i32];
+            assert!(WindowView::extract_dragged_file_paths_from_plist(non_array).is_empty());
+
+            // Mixed array keeps valid NSString paths and skips non-string items.
+            let first = nsstring("/tmp/alpha.txt");
+            let second = nsstring("/tmp/beta.txt");
+            let objects = [*first, non_array, *second];
+            let mixed = NSArray::arrayWithObjects(nil, &objects);
+            assert_eq!(
+                WindowView::extract_dragged_file_paths_from_plist(mixed),
+                vec![
+                    PathBuf::from("/tmp/alpha.txt"),
+                    PathBuf::from("/tmp/beta.txt"),
+                ]
+            );
+
+            let () = msg_send![pool, drain];
+        }
     }
 }
 
@@ -8469,7 +8520,11 @@ impl WindowView {
         0
     }
 
-    extern "C" fn accessibility_frame_for_range(this: &Object, _sel: Sel, range: NSRange) -> NSRect {
+    extern "C" fn accessibility_frame_for_range(
+        this: &Object,
+        _sel: Sel,
+        range: NSRange,
+    ) -> NSRect {
         let rect = Self::caret_screen_rect(this);
         log::trace!(
             "ax: accessibilityFrameForRange {:?} -> ({}, {}) {}x{}",
@@ -8488,7 +8543,10 @@ impl WindowView {
     fn post_focused_element_changed(view: id) {
         log::trace!("ax: post AXFocusedUIElementChanged");
         unsafe {
-            NSAccessibilityPostNotification(view, NSAccessibilityFocusedUIElementChangedNotification);
+            NSAccessibilityPostNotification(
+                view,
+                NSAccessibilityFocusedUIElementChangedNotification,
+            );
         }
     }
 
@@ -9669,10 +9727,9 @@ impl WindowView {
                     let window = window.load();
                     let frame = unsafe { NSWindow::frame(*window) };
                     if let Some(screen) = screen_geometry_for_window(*window) {
-                        if let Some(percent) = hotkey_height_percent_from(
-                            frame.size.height,
-                            screen.frame.size.height,
-                        ) {
+                        if let Some(percent) =
+                            hotkey_height_percent_from(frame.size.height, screen.frame.size.height)
+                        {
                             this.hotkey_height_percent.set(Some(percent));
                         }
                     }
@@ -10074,52 +10131,77 @@ impl WindowView {
         }
     }
 
-    extern "C" fn dragging_entered(this: &mut Object, _: Sel, sender: id) -> BOOL {
-        if let Some(this) = Self::get_this(this) {
-            let pb: id = unsafe { msg_send![sender, draggingPasteboard] };
-            if pb.is_null() {
-                return NO;
-            }
-
-            let filenames =
-                unsafe { NSPasteboard::propertyListForType(pb, appkit::NSFilenamesPboardType) };
-            if filenames.is_null() {
-                return NO;
-            }
-
-            let paths = unsafe { filenames.iter() }
-                .map(|file| unsafe {
-                    let path = nsstring_to_str(file);
-                    PathBuf::from(path)
-                })
-                .collect::<Vec<_>>();
-            this.dispatch_event(WindowEvent::DraggedFile(paths));
+    /// Safely extract file paths from an `NSFilenamesPboardType` property list.
+    /// Avoids `cocoa::foundation::NSFastEnumeration::iter()`, which dereferences
+    /// a null `mutations_ptr` (SIGSEGV) when enumerating an empty `NSArray`.
+    unsafe fn extract_dragged_file_paths_from_plist(filenames: id) -> Vec<PathBuf> {
+        if filenames.is_null() {
+            return Vec::new();
         }
-        YES
+        let is_array: BOOL = msg_send![filenames, isKindOfClass: class!(NSArray)];
+        if is_array == NO {
+            return Vec::new();
+        }
+        let count = filenames.count();
+        let mut paths = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let file: id = filenames.objectAtIndex(i);
+            if file.is_null() {
+                continue;
+            }
+            let is_str: BOOL = msg_send![file, isKindOfClass: class!(NSString)];
+            let is_attr_str: BOOL = if is_str == YES {
+                NO
+            } else {
+                msg_send![file, isKindOfClass: class!(NSAttributedString)]
+            };
+            if is_str == NO && is_attr_str == NO {
+                continue;
+            }
+            let path = nsstring_to_str(file);
+            if !path.is_empty() {
+                paths.push(PathBuf::from(path));
+            }
+        }
+        paths
+    }
+
+    unsafe fn extract_dragged_file_paths(sender: id) -> Vec<PathBuf> {
+        if sender.is_null() {
+            return Vec::new();
+        }
+        let pb: id = msg_send![sender, draggingPasteboard];
+        if pb.is_null() {
+            return Vec::new();
+        }
+        let filenames = NSPasteboard::propertyListForType(pb, appkit::NSFilenamesPboardType);
+        Self::extract_dragged_file_paths_from_plist(filenames)
+    }
+
+    extern "C" fn dragging_entered(this: &mut Object, _: Sel, sender: id) -> NSUInteger {
+        const NS_DRAG_OPERATION_NONE: NSUInteger = 0;
+        const NS_DRAG_OPERATION_COPY: NSUInteger = 1;
+        if let Some(this) = Self::get_this(this) {
+            let paths = unsafe { Self::extract_dragged_file_paths(sender) };
+            if paths.is_empty() {
+                return NS_DRAG_OPERATION_NONE;
+            }
+            this.dispatch_event(WindowEvent::DraggedFile(paths));
+            return NS_DRAG_OPERATION_COPY;
+        }
+        NS_DRAG_OPERATION_NONE
     }
 
     extern "C" fn perform_drag_operation(this: &mut Object, _: Sel, sender: id) -> BOOL {
         if let Some(this) = Self::get_this(this) {
-            let pb: id = unsafe { msg_send![sender, draggingPasteboard] };
-            if pb.is_null() {
+            let paths = unsafe { Self::extract_dragged_file_paths(sender) };
+            if paths.is_empty() {
                 return NO;
             }
-
-            let filenames =
-                unsafe { NSPasteboard::propertyListForType(pb, appkit::NSFilenamesPboardType) };
-            if filenames.is_null() {
-                return NO;
-            }
-
-            let paths = unsafe { filenames.iter() }
-                .map(|file| unsafe {
-                    let path = nsstring_to_str(file);
-                    PathBuf::from(path)
-                })
-                .collect::<Vec<_>>();
             this.dispatch_event(WindowEvent::DroppedFile(paths));
+            return YES;
         }
-        YES
+        NO
     }
 
     fn get_this(this: &Object) -> Option<&mut Self> {
@@ -10473,7 +10555,7 @@ impl WindowView {
             );
             cls.add_method(
                 sel!(draggingEntered:),
-                Self::dragging_entered as extern "C" fn(&mut Object, Sel, id) -> BOOL,
+                Self::dragging_entered as extern "C" fn(&mut Object, Sel, id) -> NSUInteger,
             );
             cls.add_method(
                 sel!(performDragOperation:),
@@ -10503,7 +10585,8 @@ impl WindowView {
             );
             cls.add_method(
                 sel!(accessibilityNumberOfCharacters),
-                Self::accessibility_number_of_characters as extern "C" fn(&Object, Sel) -> NSInteger,
+                Self::accessibility_number_of_characters
+                    as extern "C" fn(&Object, Sel) -> NSInteger,
             );
             cls.add_method(
                 sel!(accessibilitySelectedTextRange),
@@ -10521,7 +10604,8 @@ impl WindowView {
             );
             cls.add_method(
                 sel!(accessibilityFrameForRange:),
-                Self::accessibility_frame_for_range as extern "C" fn(&Object, Sel, NSRange) -> NSRect,
+                Self::accessibility_frame_for_range
+                    as extern "C" fn(&Object, Sel, NSRange) -> NSRect,
             );
         }
 
