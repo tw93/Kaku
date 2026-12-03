@@ -29,7 +29,7 @@ promise.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 # The direct path beside the relay, in pure Rust crypto.
-str0m = { version = "0.24.1", default-features = false, features = ["rust-crypto"] }
+str0m = { version = "0.26.0", default-features = false, features = ["rust-crypto"] }
 termwiz.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "sync", "macros", "time"] }
 tokio-tungstenite.workspace = true
@@ -46,4 +46,4 @@ objc2-foundation.workspace = true
 [dev-dependencies]
 # A stranger's DTLS ClientHello for the direct path's tests; the same
 # version and features str0m already builds.
-dimpl = { version = "0.7.1", default-features = false, features = ["rust-crypto", "rcgen"] }
+dimpl = { version = "0.9.0", default-features = false, features = ["rust-crypto", "rcgen"] }
