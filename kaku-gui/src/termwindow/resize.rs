@@ -266,6 +266,7 @@ impl super::TermWindow {
         }
         let last_state = self.window_state;
         self.window_state = normalized_window_state;
+        self.sync_window_menu_states();
         self.resize_state.live_resizing = live_resizing;
         self.quad_generation += 1;
         // Refresh per-screen OS parameters (eg: safe-area/border metrics)
