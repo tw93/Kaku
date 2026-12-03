@@ -7748,6 +7748,22 @@ mod tests {
             let () = msg_send![pool, drain];
         }
     }
+
+    #[test]
+    fn key_common_keeps_ime_text_until_ime_callbacks_update_it() {
+        // Clearing ime_text before interpretKeyEvents: made hasMarkedText
+        // return NO while a composition was active, dropping Korean/CJK
+        // syllables committed when an arrow or function key ended composition.
+        let source = include_str!("window.rs");
+        let key_common = production_method(source, "fn key_common(");
+        let interpret = key_common
+            .find("interpretKeyEvents:")
+            .expect("interpretKeyEvents call");
+        assert!(
+            !key_common[..interpret].contains("ime_text.clear()"),
+            "ime_text must stay intact across interpretKeyEvents so hasMarkedText remains true"
+        );
+    }
 }
 
 /// We register our own subclass of NSWindow so that we can override
@@ -9175,7 +9191,6 @@ impl WindowView {
                 let mut inner = myself.inner.borrow_mut();
                 inner.key_is_down.replace(key_is_down);
                 inner.ime_state = ImeDisposition::None;
-                inner.ime_text.clear();
             }
 
             unsafe {
