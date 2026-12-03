@@ -5,8 +5,35 @@
 <link>https://kaku.fun/changelog</link>
 <description>Stable Kaku releases. Nightly builds are not included.</description>
 <language>en</language>
-<lastBuildDate>Fri, 27 Nov 2026 11:33:35 +0000</lastBuildDate>
+<lastBuildDate>Thu, 03 Dec 2026 15:17:31 +0000</lastBuildDate>
 <atom:link href="https://kaku.fun/feed.xml" rel="self" type="application/rss+xml"/>
+<item>
+<title>V0.32.0 Obsidian</title>
+<link>https://kaku.fun/changelog#v0.32.0</link>
+<guid isPermaLink="true">https://kaku.fun/changelog#v0.32.0</guid>
+<pubDate>Thu, 03 Dec 2026 15:17:31 +0000</pubDate>
+<description><![CDATA[<h2>Changelog</h2><ol>
+<li><b>Pure Black Theme</b>: Pick <code>Pure Black</code> in <code>kaku config</code> or set <code>config.color_scheme = 'Pure Black'</code> for Kaku Dark's palette on a true black background, while <code>Auto</code> continues switching between Kaku Dark and Kaku Light.</li>
+<li><b>Smooth Tab Dragging</b>: Dragging a tab now moves it smoothly with the pointer while the tabs it passes slide out of its way.</li>
+<li><b>Running Processes on Close</b>: Closing a pane or tab, quitting Kaku, or restarting to update now lists the foreground programs that are still running in the confirmation prompt.</li>
+<li><b>Two-Line Prompts on Resize</b>: Two-line zsh prompts such as Powerlevel10k stay intact instead of stacking into extra copies when the window width changes.</li>
+<li><b>Quieter Inline Error Fixes</b>: Kaku Assistant skips expected exit-1 queries (<code>grep</code>, <code>rg</code>, <code>diff</code>), local shell scripts, build or test runs, and routine git workflows, staying silent unless it has a safe command to suggest.</li>
+<li><b>Touch Mode and Window Menu</b>: Long-press context menus now require <code>Window &gt; Touch Mode</code>, and the <code>Window</code> menu displays checkmarks for Full Screen, Always on Top, Touch Mode, and Zoom Pane.</li>
+<li><b>Drag and Drop Crash Fix</b>: Dragging items with an empty filename pasteboard onto a Kaku window no longer causes a crash.</li>
+<li><b>Shell Aliases and Cursor Reset</b>: Shell setup keeps any existing <code>g</code> command, function, or alias instead of overriding it with <code>git</code>, and leaving editors such as Neovim or Helix restores your configured cursor style.</li>
+<li><b>Input Methods, Audio, and Remote Polish</b>: Ending an IME composition with an arrow or function key keeps the committed text, hosted CLI tools can request macOS system audio recording permission, branch-drawing glyphs use lighter lines, and the remote web terminal uses thin scrollbars when a mouse is connected.</li>
+</ol><h2>更新日志</h2><ol>
+<li><b>Pure Black 纯黑主题</b>：在 <code>kaku config</code> 中选择 <code>Pure Black</code> 或设置 <code>config.color_scheme = 'Pure Black'</code> 即可在纯黑背景上使用 Kaku Dark 配色，<code>Auto</code> 仍保持在 Kaku Dark 和 Kaku Light 之间自动切换。</li>
+<li><b>顺滑拖拽标签页</b>：拖动标签页时标签会跟随鼠标平滑移动，经过的相邻标签也会自动让位。</li>
+<li><b>关闭与退出显示运行进程</b>：关闭分屏、关闭标签页、退出 Kaku 或重启更新时，确认弹窗会直接列出当前仍在运行的前台程序。</li>
+<li><b>双行提示符缩放不重影</b>：调整窗口宽度时，Powerlevel10k 等双行 zsh 提示符不会再叠出多份副本。</li>
+<li><b>更克制的行内报错建议</b>：Kaku Assistant 会跳过 <code>grep</code>、<code>rg</code>、<code>diff</code> 等正常返回 1 的查询、本地脚本、构建测试命令以及常规 git 流程，只在有安全可用的修复命令时才提示。</li>
+<li><b>触控模式与窗口菜单状态</b>：长按呼出右键菜单改为仅在开启 <code>Window &gt; Touch Mode</code> 时生效，<code>Window</code> 菜单也会同步显示全屏、置顶、触控模式和分屏放大的勾选状态。</li>
+<li><b>拖入窗口崩溃修复</b>：向 Kaku 窗口拖入文件列表为空的粘贴板内容时不再触发闪退。</li>
+<li><b>保留已有 <code>g</code> 命令与恢复光标样式</b>：系统中已有 <code>g</code> 命令、函数或别名时不会被覆盖成 <code>git</code>，退出 Neovim、Helix 等全屏编辑器后也会恢复你原本配置的光标样式。</li>
+<li><b>输入法、系统录音权限与远程细节</b>：输入法组词时按方向键或功能键上屏不再丢字，在 Kaku 中运行的命令行工具可以正常申请 macOS 系统音频录制权限，分支图线条更纤细，远程网页端外接鼠标时也会使用细滚动条。</li>
+</ol><p>Special thanks to @qyangcv for their contribution to this release.</p>]]></description>
+</item>
 <item>
 <title>V0.31.0 Bridge</title>
 <link>https://kaku.fun/changelog#v0.31.0</link>

@@ -53,7 +53,7 @@ shell 里的版本比面板简单，只输出纯文本，支持 `/new`、`/resum
 
 命令以非零状态退出时，Kaku Assistant 会将失败命令、退出码、工作目录和当前 git 分支发送给模型，并在终端行内给出修复建议。按 `Cmd + Shift + E` 会直接运行这条修复命令，像 `rm -rf`、`git reset --hard` 这类高危命令只会填进命令行，确认后再自己回车。
 
-`Ctrl+C` 退出、help 参数、单独调用包管理器、git pull 冲突，以及前台不是 shell 的进程，都不会触发。
+只有在能给出具体且安全的修复命令时它才会提示：`Ctrl+C` 或信号退出、help 参数、单独输入命令看用法、本地脚本、正常返回 1 的查询对比命令（`grep`、`rg`、`diff`、`test`、`which`）、构建测试检查（`cargo test`、`pytest`、`npm test`、`tsc`）、常规 git 流程（`pull`、`merge`、`rebase`、`commit`）、交互式或远程会话（`ssh`、`vim`、`man`、`fzf`），以及前台不是 shell 的进程，都不会触发。
 
 **自然语言生成命令**
 

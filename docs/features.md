@@ -53,7 +53,7 @@ The shell version is simpler than the panel. It streams plain text and supports 
 
 When a command exits with a non-zero status, Kaku Assistant sends the command, exit code, working directory, and git branch to the model and shows a suggested fix inline. Press `Cmd + Shift + E` to run it. Dangerous commands such as `rm -rf` or `git reset --hard` are only pasted, so you review them before pressing Return.
 
-It stays quiet for `Ctrl+C` exits, help flags, bare package manager calls, git pull conflicts, and non-shell foreground processes.
+It stays quiet unless it has a concrete, safe command to suggest: it skips `Ctrl+C` or signal exits, help flags, bare CLI usage calls, local shell scripts, exit-1 queries (`grep`, `rg`, `diff`, `test`, `which`), build/test/lint runs (`cargo test`, `pytest`, `npm test`, `tsc`), expected git workflow states (`pull`, `merge`, `rebase`, `commit`), interactive or remote sessions (`ssh`, `vim`, `man`, `fzf`), and non-shell foreground processes.
 
 **Natural language to command**
 

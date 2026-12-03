@@ -51,10 +51,11 @@ New installs start in Kaku Dark, because the generated `kaku.lua` sets `config.c
 
 ```lua
 config.color_scheme = "Kaku Dark"   -- always dark
+config.color_scheme = "Pure Black"  -- always dark, on a pure black background
 config.color_scheme = "Kaku Light"  -- always light
 ```
 
-Both names also work in a standalone config that does not load the bundled defaults. If your file sets `config.colors` or `config.window_frame`, those colors win over the theme, and the Theme row in `kaku config` names the key that is overriding it.
+All three names also work in a standalone config that does not load the bundled defaults. If your file sets `config.colors` or `config.window_frame`, those colors win over the theme, and the Theme row in `kaku config` names the key that is overriding it.
 
 **Color overrides**
 

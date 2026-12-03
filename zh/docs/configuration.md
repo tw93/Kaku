@@ -51,10 +51,11 @@ return config
 
 ```lua
 config.color_scheme = "Kaku Dark"   -- always dark
+config.color_scheme = "Pure Black"  -- always dark, on a pure black background
 config.color_scheme = "Kaku Light"  -- always light
 ```
 
-不加载内置默认值的独立配置也能用这两个主题名。如果你的配置里写了 `config.colors` 或 `config.window_frame`，这些颜色会盖过主题，`kaku config` 的 Theme 一栏也会标出是哪一项在覆盖。
+不加载内置默认值的独立配置也能用这三个主题名。如果你的配置里写了 `config.colors` 或 `config.window_frame`，这些颜色会盖过主题，`kaku config` 的 Theme 一栏也会标出是哪一项在覆盖。
 
 **颜色覆盖**
 

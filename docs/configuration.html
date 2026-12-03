@@ -135,8 +135,9 @@ config.window_background_opacity = <span class="tok-n">0.95</span>
           <h2 id="configuration-appearance"><a class="anchor" href="#configuration-appearance" aria-label="Link to Appearance">#</a>Appearance</h2><p><strong>Theme</strong></p>
           <p>New installs start in Kaku Dark, because the generated <code>kaku.lua</code> sets <code>config.color_scheme = &quot;Kaku Dark&quot;</code>. A config without that line, including any created before V0.21.0, keeps following the macOS appearance and switches between Kaku Dark and Kaku Light. Pick Auto in <code>kaku config</code> to follow macOS. To pin one theme:</p>
           <pre><code class="language-lua">config.color_scheme = <span class="tok-s">"Kaku Dark"</span>   <span class="tok-c">-- always dark</span>
+config.color_scheme = <span class="tok-s">"Pure Black"</span>  <span class="tok-c">-- always dark, on a pure black background</span>
 config.color_scheme = <span class="tok-s">"Kaku Light"</span>  <span class="tok-c">-- always light</span></code></pre>
-          <p>Both names also work in a standalone config that does not load the bundled defaults. If your file sets <code>config.colors</code> or <code>config.window_frame</code>, those colors win over the theme, and the Theme row in <code>kaku config</code> names the key that is overriding it.</p>
+          <p>All three names also work in a standalone config that does not load the bundled defaults. If your file sets <code>config.colors</code> or <code>config.window_frame</code>, those colors win over the theme, and the Theme row in <code>kaku config</code> names the key that is overriding it.</p>
           <p><strong>Color overrides</strong></p>
           <p>When an app prints its own hex colors that clash with the theme, remap them. <code>color_overrides</code> covers rendered backgrounds, both ANSI palette and truecolor, while <code>foreground_color_overrides</code> covers truecolor text only:</p>
           <pre><code class="language-lua">config.color_overrides = {

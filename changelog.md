@@ -2,6 +2,24 @@
 
 Stable Kaku releases, newest first. Nightly builds stay on GitHub. Subscribe with [RSS](https://kaku.fun/feed.xml).
 
+## V0.32.0 Obsidian 2026-12-03
+
+1. **Pure Black Theme**: Pick `Pure Black` in `kaku config` or set `config.color_scheme = 'Pure Black'` for Kaku Dark's palette on a true black background, while `Auto` continues switching between Kaku Dark and Kaku Light.
+2. **Smooth Tab Dragging**: Dragging a tab now moves it smoothly with the pointer while the tabs it passes slide out of its way.
+3. **Running Processes on Close**: Closing a pane or tab, quitting Kaku, or restarting to update now lists the foreground programs that are still running in the confirmation prompt.
+4. **Two-Line Prompts on Resize**: Two-line zsh prompts such as Powerlevel10k stay intact instead of stacking into extra copies when the window width changes.
+5. **Quieter Inline Error Fixes**: Kaku Assistant skips expected exit-1 queries (`grep`, `rg`, `diff`), local shell scripts, build or test runs, and routine git workflows, staying silent unless it has a safe command to suggest.
+6. **Touch Mode and Window Menu**: Long-press context menus now require `Window > Touch Mode`, and the `Window` menu displays checkmarks for Full Screen, Always on Top, Touch Mode, and Zoom Pane.
+7. **Drag and Drop Crash Fix**: Dragging items with an empty filename pasteboard onto a Kaku window no longer causes a crash.
+8. **Shell Aliases and Cursor Reset**: Shell setup keeps any existing `g` command, function, or alias instead of overriding it with `git`, and leaving editors such as Neovim or Helix restores your configured cursor style.
+9. **Input Methods, Audio, and Remote Polish**: Ending an IME composition with an arrow or function key keeps the committed text, hosted CLI tools can request macOS system audio recording permission, branch-drawing glyphs use lighter lines, and the remote web terminal uses thin scrollbars when a mouse is connected.
+
+[GitHub](https://github.com/tw93/Kaku/releases/tag/V0.32.0) · [DMG](https://github.com/tw93/Kaku/releases/download/V0.32.0/Kaku.dmg)
+
+Special thanks to @qyangcv for their contribution to this release.
+
+---
+
 ## V0.31.0 Bridge 2026-11-27
 
 1. **Images Over SSH**: When `ssh` runs in the pane, Cmd+V with a screenshot copies it to the remote host and pastes its path, so Claude Code and Codex there attach it as an image.

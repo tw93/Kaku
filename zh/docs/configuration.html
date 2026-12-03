@@ -22,8 +22,8 @@
   <link rel="alternate" hreflang="zh-CN" href="https://kaku.fun/zh/docs/configuration">
   <link rel="alternate" hreflang="zh-Hans" href="https://kaku.fun/zh/docs/configuration">
   <link rel="alternate" hreflang="x-default" href="https://kaku.fun/docs/configuration">
-  <link rel="preload" as="font" type="font/woff2" href="/fonts/kaku-serif-sc-regular.woff2?v=67ba20e2d263" crossorigin fetchpriority="high">
-  <link rel="preload" as="font" type="font/woff2" href="/fonts/kaku-serif-sc-semibold.woff2?v=35ed4f490d79" crossorigin fetchpriority="high">
+  <link rel="preload" as="font" type="font/woff2" href="/fonts/kaku-serif-sc-regular.woff2?v=9a3c8fea6037" crossorigin fetchpriority="high">
+  <link rel="preload" as="font" type="font/woff2" href="/fonts/kaku-serif-sc-semibold.woff2?v=9021fa96c28b" crossorigin fetchpriority="high">
   <link rel="stylesheet" href="/styles.css">
   <script type="application/ld+json">
   {
@@ -137,8 +137,9 @@ config.window_background_opacity = <span class="tok-n">0.95</span>
           <h2 id="configuration-appearance"><a class="anchor" href="#configuration-appearance" aria-label="链接到「外观」">#</a>外观</h2><p><strong>主题</strong></p>
           <p>新安装默认使用 Kaku Dark 主题（首次生成的 <code>kaku.lua</code> 包含 <code>config.color_scheme = &quot;Kaku Dark&quot;</code>）。若配置中未指定该项（包括 V0.21.0 之前生成的配置），则仍会跟随 macOS 系统外观在 Dark 与 Light 间切换。若需跟随系统，可在 <code>kaku config</code> 中选择 Auto。若需固定单一主题：</p>
           <pre><code class="language-lua">config.color_scheme = <span class="tok-s">"Kaku Dark"</span>   <span class="tok-c">-- always dark</span>
+config.color_scheme = <span class="tok-s">"Pure Black"</span>  <span class="tok-c">-- always dark, on a pure black background</span>
 config.color_scheme = <span class="tok-s">"Kaku Light"</span>  <span class="tok-c">-- always light</span></code></pre>
-          <p>不加载内置默认值的独立配置也能用这两个主题名。如果你的配置里写了 <code>config.colors</code> 或 <code>config.window_frame</code>，这些颜色会盖过主题，<code>kaku config</code> 的 Theme 一栏也会标出是哪一项在覆盖。</p>
+          <p>不加载内置默认值的独立配置也能用这三个主题名。如果你的配置里写了 <code>config.colors</code> 或 <code>config.window_frame</code>，这些颜色会盖过主题，<code>kaku config</code> 的 Theme 一栏也会标出是哪一项在覆盖。</p>
           <p><strong>颜色覆盖</strong></p>
           <p>部分命令行程序会直接输出特定十六进制颜色，可能与主题风格不协调。可通过颜色覆盖规则予以替换：<code>color_overrides</code> 映射背景色（包含调色板 ANSI 背景与 24 位真彩色背景），<code>foreground_color_overrides</code> 仅映射真彩色文字：</p>
           <pre><code class="language-lua">config.color_overrides = {

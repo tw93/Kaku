@@ -2,6 +2,24 @@
 
 Kaku 正式版更新，从新到旧。Nightly 仍在 GitHub，可以用 [RSS](https://kaku.fun/feed.xml) 订阅。
 
+## V0.32.0 Obsidian 2026-12-03
+
+1. **Pure Black 纯黑主题**：在 `kaku config` 中选择 `Pure Black` 或设置 `config.color_scheme = 'Pure Black'` 即可在纯黑背景上使用 Kaku Dark 配色，`Auto` 仍保持在 Kaku Dark 和 Kaku Light 之间自动切换。
+2. **顺滑拖拽标签页**：拖动标签页时标签会跟随鼠标平滑移动，经过的相邻标签也会自动让位。
+3. **关闭与退出显示运行进程**：关闭分屏、关闭标签页、退出 Kaku 或重启更新时，确认弹窗会直接列出当前仍在运行的前台程序。
+4. **双行提示符缩放不重影**：调整窗口宽度时，Powerlevel10k 等双行 zsh 提示符不会再叠出多份副本。
+5. **更克制的行内报错建议**：Kaku Assistant 会跳过 `grep`、`rg`、`diff` 等正常返回 1 的查询、本地脚本、构建测试命令以及常规 git 流程，只在有安全可用的修复命令时才提示。
+6. **触控模式与窗口菜单状态**：长按呼出右键菜单改为仅在开启 `Window > Touch Mode` 时生效，`Window` 菜单也会同步显示全屏、置顶、触控模式和分屏放大的勾选状态。
+7. **拖入窗口崩溃修复**：向 Kaku 窗口拖入文件列表为空的粘贴板内容时不再触发闪退。
+8. **保留已有 `g` 命令与恢复光标样式**：系统中已有 `g` 命令、函数或别名时不会被覆盖成 `git`，退出 Neovim、Helix 等全屏编辑器后也会恢复你原本配置的光标样式。
+9. **输入法、系统录音权限与远程细节**：输入法组词时按方向键或功能键上屏不再丢字，在 Kaku 中运行的命令行工具可以正常申请 macOS 系统音频录制权限，分支图线条更纤细，远程网页端外接鼠标时也会使用细滚动条。
+
+[GitHub](https://github.com/tw93/Kaku/releases/tag/V0.32.0) · [DMG](https://github.com/tw93/Kaku/releases/download/V0.32.0/Kaku.dmg)
+
+Special thanks to @qyangcv for their contribution to this release.
+
+---
+
 ## V0.31.0 Bridge 2026-11-27
 
 1. **SSH 里粘贴图片**：在 ssh 会话里按 Cmd+V 粘贴截图，Kaku 会把图片传到远端并贴上路径，远端的 Claude Code 和 Codex 会把它当成图片附件。
