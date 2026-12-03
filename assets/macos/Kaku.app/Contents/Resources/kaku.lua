@@ -1277,6 +1277,333 @@ local function is_non_actionable_ai_command(command)
   return false
 end
 
+local function split_last_pipe_segment(command)
+  local in_single = false
+  local in_double = false
+  local escaped = false
+  local last_pipe = nil
+  local i = 1
+  local len = #command
+  while i <= len do
+    local ch = command:sub(i, i)
+    if escaped then
+      escaped = false
+    elseif ch == "\\" and not in_single then
+      escaped = true
+    elseif ch == "'" and not in_double then
+      in_single = not in_single
+    elseif ch == '"' and not in_single then
+      in_double = not in_double
+    elseif ch == "|" and not in_single and not in_double then
+      if command:sub(i + 1, i + 1) == "|" then
+        i = i + 1
+      else
+        last_pipe = i
+      end
+    end
+    i = i + 1
+  end
+  if last_pipe then
+    return trim_surrounding_whitespace(command:sub(last_pipe + 1))
+  end
+  return command
+end
+
+local function parse_command_head(segment)
+  local s = trim_surrounding_whitespace(segment or "")
+  local is_command_lookup = false
+
+  -- Strip leading env assignments and transparent shell wrappers.
+  while s ~= "" do
+    local next_s = s:gsub("^[%a_][%w_]*='[^']*'%s+", "", 1)
+    if next_s ~= s then
+      s = trim_surrounding_whitespace(next_s)
+    else
+      next_s = s:gsub('^[%a_][%w_]*="[^"]*"%s+', "", 1)
+      if next_s ~= s then
+        s = trim_surrounding_whitespace(next_s)
+      else
+        next_s = s:gsub("^[%a_][%w_]*=%S*%s+", "", 1)
+        if next_s ~= s then
+          s = trim_surrounding_whitespace(next_s)
+        else
+          local lower_s = s:lower()
+          if lower_s:match("^command%s+%-[vV]%s") or lower_s:match("^command%s+%-[vV]$") then
+            is_command_lookup = true
+            break
+          end
+          local wrapper, after = s:match("^([%w_%-]+)%s+(.+)$")
+          local lower_wrapper = wrapper and wrapper:lower() or nil
+          if lower_wrapper == "env" then
+            local env_rest = trim_surrounding_whitespace(after)
+            while env_rest:match("^%-u%s+%S+%s+") do
+              env_rest = trim_surrounding_whitespace(env_rest:gsub("^%-u%s+%S+%s+", "", 1))
+            end
+            while env_rest:match("^%-[i0]%s+") do
+              env_rest = trim_surrounding_whitespace(env_rest:gsub("^%-[i0]%s+", "", 1))
+            end
+            s = env_rest
+          elseif lower_wrapper == "command"
+            or lower_wrapper == "builtin"
+            or lower_wrapper == "noglob"
+            or lower_wrapper == "nocorrect"
+            or lower_wrapper == "time"
+            or lower_wrapper == "exec"
+          then
+            s = trim_surrounding_whitespace(after)
+          else
+            break
+          end
+        end
+      end
+    end
+  end
+
+  local raw_cmd, rest = s:match("^(%S+)%s*(.*)$")
+  if not raw_cmd then
+    return "", "", "", is_command_lookup
+  end
+  local cmd = basename(raw_cmd:lower())
+  return raw_cmd, cmd, trim_surrounding_whitespace(rest or ""), is_command_lookup
+end
+
+local function first_non_flag_arg(rest)
+  local s = trim_surrounding_whitespace(rest or "")
+  local stop_flags = false
+  for token in s:gmatch("%S+") do
+    if stop_flags then
+      return token
+    end
+    if token == "--" then
+      stop_flags = true
+    elseif not token:match("^%-") then
+      return token
+    end
+  end
+  return nil
+end
+
+local function is_shell_script_invocation(raw_cmd, cmd, rest)
+  local shells = { sh = true, bash = true, zsh = true, fish = true, dash = true, ksh = true }
+  if shells[cmd] then
+    local tokens = {}
+    for token in (rest or ""):gmatch("%S+") do
+      tokens[#tokens + 1] = token
+    end
+    local i = 1
+    local stop_flags = false
+    while i <= #tokens do
+      local tok = tokens[i]
+      if stop_flags then
+        return true
+      elseif tok == "--" then
+        stop_flags = true
+      elseif tok == "-o" or tok == "+o" then
+        i = i + 1
+      elseif tok:match("^%-") then
+        -- Inline command (`bash -c "..."` or `bash -ec "..."`) is not a local script file.
+        if tok == "-c" or (not tok:match("^%-%-") and tok:find("c", 2, true)) then
+          return false
+        end
+      elseif not tok:match("^%+") then
+        return true
+      end
+      i = i + 1
+    end
+    return false
+  end
+
+  if raw_cmd:find("/", 1, true) then
+    local lower_raw = raw_cmd:lower()
+    if lower_raw:match("%.sh$")
+      or lower_raw:match("%.bash$")
+      or lower_raw:match("%.zsh$")
+      or lower_raw:match("%.fish$")
+    then
+      return true
+    end
+  end
+
+  return false
+end
+
+local function is_exit_one_expected_command(cmd, rest, is_command_lookup)
+  if is_command_lookup then
+    return true
+  end
+  local query_cmds = {
+    grep = true,
+    egrep = true,
+    fgrep = true,
+    rg = true,
+    ag = true,
+    ack = true,
+    ugrep = true,
+    zgrep = true,
+    bzgrep = true,
+    diff = true,
+    cmp = true,
+    colordiff = true,
+    sdiff = true,
+    test = true,
+    ["["] = true,
+    ["[["] = true,
+    which = true,
+    whereis = true,
+    type = true,
+    pgrep = true,
+    pidof = true,
+    ["false"] = true,
+  }
+  if query_cmds[cmd] then
+    return true
+  end
+  if cmd == "git" then
+    local sub = first_non_flag_arg(rest)
+    sub = sub and sub:lower() or ""
+    if sub == "grep"
+      or sub == "diff"
+      or sub == "check-ignore"
+      or sub == "check-attr"
+      or sub == "rev-parse"
+    then
+      return true
+    end
+  end
+  return false
+end
+
+local function is_dev_workflow_command(cmd, rest)
+  if cmd == "npx" or cmd == "pnpx" or cmd == "bunx" then
+    local inner = first_non_flag_arg(rest)
+    if inner then
+      local after = rest:gsub("^.-" .. inner:gsub("(%W)", "%%%1"), "", 1)
+      cmd = basename(inner:lower())
+      rest = trim_surrounding_whitespace(after)
+    end
+  elseif cmd == "uv" then
+    local sub = rest:match("^run%s+(.+)$")
+    if sub then
+      local _, inner_cmd, inner_rest = parse_command_head(sub)
+      cmd = inner_cmd
+      rest = inner_rest
+    end
+  end
+
+  local standalone_dev_tools = {
+    pytest = true,
+    jest = true,
+    vitest = true,
+    mocha = true,
+    ava = true,
+    phpunit = true,
+    rspec = true,
+    eslint = true,
+    biome = true,
+    oxlint = true,
+    tsc = true,
+    mypy = true,
+    pyright = true,
+    ruff = true,
+    flake8 = true,
+    pylint = true,
+    shellcheck = true,
+    hadolint = true,
+    ["golangci-lint"] = true,
+    swiftlint = true,
+    ktlint = true,
+    rubocop = true,
+    phpstan = true,
+    stylelint = true,
+    prettier = true,
+  }
+  if standalone_dev_tools[cmd] then
+    return true
+  end
+
+  local sub = first_non_flag_arg(rest)
+  sub = sub and sub:lower() or ""
+
+  if cmd == "cargo" then
+    return sub == "test"
+      or sub == "nextest"
+      or sub == "check"
+      or sub == "clippy"
+      or sub == "build"
+      or sub == "bench"
+      or sub == "doc"
+      or sub == "fmt"
+  end
+  if cmd == "go" then
+    return sub == "test" or sub == "vet" or sub == "build"
+  end
+  if cmd == "swift" or cmd == "xcodebuild" then
+    return sub == "test" or sub == "build"
+  end
+  if cmd == "make" then
+    return sub == "test"
+      or sub == "check"
+      or sub == "lint"
+      or sub == "fmt-check"
+      or sub == "build"
+  end
+  if cmd == "npm" or cmd == "pnpm" or cmd == "yarn" or cmd == "bun" then
+    if sub == "test" or sub == "t" or sub == "lint" or sub == "typecheck" or sub == "check" or sub == "build" then
+      return true
+    end
+    if sub == "run" then
+      local script_name = rest:lower():match("^run%s+(%S+)") or ""
+      if script_name:match("^test")
+        or script_name:match("^lint")
+        or script_name:match("^typecheck")
+        or script_name:match("^check")
+        or script_name:match("^build")
+      then
+        return true
+      end
+    end
+  end
+  if cmd == "python" or cmd == "python3" then
+    local mod = rest:lower():match("^%-m%s+(%S+)")
+    if mod == "pytest"
+      or mod == "unittest"
+      or mod == "mypy"
+      or mod == "ruff"
+      or mod == "flake8"
+      or mod == "pylint"
+    then
+      return true
+    end
+  end
+
+  return false
+end
+
+local function is_git_workflow_command(cmd, rest)
+  if cmd ~= "git" then
+    return false
+  end
+  local sub = first_non_flag_arg(rest)
+  sub = sub and sub:lower() or ""
+  if sub == "pull"
+    or sub == "merge"
+    or sub == "rebase"
+    or sub == "cherry-pick"
+    or sub == "bisect"
+    or sub == "am"
+    or sub == "commit"
+  then
+    return true
+  end
+  if sub == "stash" then
+    local stash_action = rest:lower():match("stash%s+(%S+)")
+    if stash_action == "pop" or stash_action == "apply" then
+      return true
+    end
+  end
+  return false
+end
+
 local function should_skip_ai_fix_for_failed_command(failed_command, exit_code)
   local normalized = trim_surrounding_whitespace(failed_command or "")
   if normalized == "" then
@@ -1290,27 +1617,93 @@ local function should_skip_ai_fix_for_failed_command(failed_command, exit_code)
   local lower = normalized:lower()
 
   -- Treat explicit help/usage intent as non-errors for AI suggestions.
-  if lower:match("%-%-help") or lower:match("%s%-h%s*$") or lower:match("%f[%w]help%f[%W]") then
+  if lower:match("%-%-help") or lower:match("%s%-h%s*$") or lower:match("%s%-h%s+") or lower:match("%f[%w]help%f[%W]") then
     return true
   end
 
-  -- Some package managers print usage and may return non-zero for bare invocation.
-  -- Avoid noisy suggestions for these common entry commands.
-  local bare_cmd = lower:match("^([%w%._%-%/]+)%s*$")
-  if bare_cmd and (
-      bare_cmd == "tnpm"
-      or bare_cmd == "npm"
-      or bare_cmd == "pnpm"
-      or bare_cmd == "yarn"
-      or bare_cmd == "pip"
-      or bare_cmd == "pip3"
-    ) then
-    return true
+  local raw_cmd, cmd, rest, is_command_lookup = parse_command_head(normalized)
+
+  -- Bare invocations of common CLIs print usage and often exit non-zero.
+  if rest == "" and not is_command_lookup then
+    local bare_usage_cmds = {
+      tnpm = true,
+      npm = true,
+      pnpm = true,
+      yarn = true,
+      pip = true,
+      pip3 = true,
+      uv = true,
+      bun = true,
+      cargo = true,
+      git = true,
+      brew = true,
+      docker = true,
+      kubectl = true,
+      gh = true,
+      make = true,
+    }
+    if bare_usage_cmds[cmd] then
+      return true
+    end
   end
 
-  -- git pull conflicts are an expected workflow state; avoid auto-fix noise.
-  if lower:match("^git%s+pull(%s|$)") and exit_code ~= 0 then
-    return true
+  -- Commands where exit code 1 means "no match / difference / false", not an error.
+  if exit_code == 1 then
+    if is_exit_one_expected_command(cmd, rest, is_command_lookup) then
+      return true
+    end
+    local last_seg = split_last_pipe_segment(normalized)
+    if last_seg ~= normalized then
+      local _, pipe_cmd, pipe_rest, pipe_lookup = parse_command_head(last_seg)
+      if is_exit_one_expected_command(pipe_cmd, pipe_rest, pipe_lookup) then
+        return true
+      end
+    end
+  end
+
+  -- Keep 126 (permission denied) and 127 (command not found) eligible for auto-fix,
+  -- since those are shell-level issues the assistant can actually fix.
+  if exit_code ~= 126 and exit_code ~= 127 then
+    -- Local shell scripts print their own domain errors and may contain sensitive output.
+    if is_shell_script_invocation(raw_cmd, cmd, rest) then
+      return true
+    end
+
+    -- Build, test, lint, and type-check failures are normal development feedback.
+    if is_dev_workflow_command(cmd, rest) then
+      return true
+    end
+
+    -- Expected git workflow states (conflicts, aborted commits, bisect).
+    if is_git_workflow_command(cmd, rest) then
+      return true
+    end
+
+    -- Interactive, pager, manual, and remote sessions report their own or remote exit codes.
+    local interactive_or_remote = {
+      ssh = true,
+      mosh = true,
+      man = true,
+      vim = true,
+      nvim = true,
+      vi = true,
+      nano = true,
+      less = true,
+      more = true,
+      tmux = true,
+      screen = true,
+      fzf = true,
+      htop = true,
+      top = true,
+      btop = true,
+      yazi = true,
+      lazygit = true,
+      claude = true,
+      codex = true,
+    }
+    if interactive_or_remote[cmd] then
+      return true
+    end
   end
 
   return false
@@ -1472,6 +1865,12 @@ local function clear_ai_fix_suggestion_state(pane_state)
   pane_state.generated_at = nil
 end
 
+local function clear_ai_progress_toast(window, pane)
+  pcall(function()
+    window:perform_action(wezterm.action.EmitEvent("kaku-toast-ai-clear-progress"), pane)
+  end)
+end
+
 local function poll_ai_fix_job(window, pane, pane_id, job, failed_command, exit_code)
   local pane_state = ai_fix_state_by_pane[pane_id]
   if not pane_state or pane_state.pending_job_id ~= job.id then
@@ -1488,7 +1887,7 @@ local function poll_ai_fix_job(window, pane, pane_id, job, failed_command, exit_
       clear_ai_fix_suggestion_state(pane_state)
       cleanup_ai_fix_job_files(job)
       ai_debug_log("ai_fix_job timeout pane_id=" .. pane_id)
-      inject_ai_status_and_finalize(pane, "Could not analyze this error right now.")
+      clear_ai_progress_toast(window, pane)
       return
     end
 
@@ -1509,16 +1908,14 @@ local function poll_ai_fix_job(window, pane, pane_id, job, failed_command, exit_
   if status_code == ai_inline_not_configured_status then
     clear_ai_fix_suggestion_state(pane_state)
     ai_debug_log("ai_fix_job skipped because assistant is not configured")
-    pcall(function()
-      window:perform_action(wezterm.action.EmitEvent("kaku-toast-ai-clear-progress"), pane)
-    end)
+    clear_ai_progress_toast(window, pane)
     return
   end
 
   if status_code ~= 0 then
     clear_ai_fix_suggestion_state(pane_state)
     ai_debug_log("ai_fix_job failed pane_id=" .. pane_id .. " status=" .. tostring(status_code) .. " err=" .. tostring(stderr))
-    inject_ai_status_and_finalize(pane, "Could not analyze this error right now.")
+    clear_ai_progress_toast(window, pane)
     return
   end
 
@@ -1526,7 +1923,17 @@ local function poll_ai_fix_job(window, pane, pane_id, job, failed_command, exit_
   if not result then
     clear_ai_fix_suggestion_state(pane_state)
     ai_debug_log("ai_fix_job invalid_response pane_id=" .. pane_id .. " err=" .. tostring(parse_err))
-    inject_ai_status_and_finalize(pane, "Could not analyze this error right now.")
+    clear_ai_progress_toast(window, pane)
+    return
+  end
+
+  local command = sanitize_suggested_command(result.command or "")
+  if command == "" or ai_command_injection_risk(command) then
+    -- Auto-fix runs unprompted after non-zero exits; stay silent unless there is
+    -- a concrete, safe command the user can apply with Cmd+Shift+E.
+    clear_ai_fix_suggestion_state(pane_state)
+    ai_debug_log("ai_fix_job skipped non-actionable suggestion pane_id=" .. pane_id)
+    clear_ai_progress_toast(window, pane)
     return
   end
 
@@ -1534,13 +1941,6 @@ local function poll_ai_fix_job(window, pane, pane_id, job, failed_command, exit_
   pane_state.failed_command = failed_command
   pane_state.exit_code = exit_code
   pane_state.generated_at = now_secs()
-
-  local command = sanitize_suggested_command(result.command or "")
-  if command == "" then
-    local summary = normalize_ai_summary(result.summary or "", "No quick fix command found.")
-    inject_ai_status_and_finalize(pane, summary)
-    return
-  end
 
   inject_ai_notice(
     pane,
@@ -3822,7 +4222,7 @@ wezterm.on('user-var-changed', function(window, pane, name, value)
     pane_state.pending_job_id = nil
     clear_ai_fix_suggestion_state(pane_state)
     ai_debug_log("user-var-changed ai request start failed err=" .. tostring(err))
-    inject_ai_status_and_finalize(pane, "Could not analyze this error right now.")
+    clear_ai_progress_toast(window, pane)
   end
 end)
 
