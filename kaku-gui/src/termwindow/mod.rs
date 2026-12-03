@@ -113,6 +113,18 @@ fn window_configuration(window_state: WindowState, overrides: &Value) -> ConfigH
     })
 }
 
+fn collect_running_processes_across_windows(mux: &Mux) -> Vec<String> {
+    let mut names = std::collections::BTreeSet::new();
+    for id in mux.iter_windows() {
+        if let Some(win) = mux.get_window(id) {
+            for name in win.running_stateful_process_names() {
+                names.insert(name);
+            }
+        }
+    }
+    names.into_iter().collect()
+}
+
 fn scrollback_erase_mode_for_pane(
     requested: ScrollbackEraseMode,
     alternate_screen_active: bool,
@@ -4568,9 +4580,10 @@ impl TermWindow {
         };
 
         if let Some(window) = self.window.clone() {
+            let running_processes = collect_running_processes_across_windows(&mux);
             let frame = self.confirm_frame_color();
             let (overlay, future) = start_overlay(self, &tab, move |tab_id, term| {
-                crate::overlay::confirm_apply_update(frame, term, window, tab_id)
+                crate::overlay::confirm_apply_update(frame, term, window, tab_id, running_processes)
             });
             self.assign_overlay(tab.tab_id(), overlay);
             promise::spawn::spawn(future).detach();
@@ -5225,9 +5238,10 @@ impl TermWindow {
                     };
 
                     if let Some(window) = self.window.clone() {
+                        let running_processes = collect_running_processes_across_windows(&mux);
                         let frame = self.confirm_frame_color();
                         let (overlay, future) = start_overlay(self, &tab, move |tab_id, term| {
-                            confirm_quit_program(frame, term, window, tab_id)
+                            confirm_quit_program(frame, term, window, tab_id, running_processes)
                         });
                         self.assign_overlay(tab.tab_id(), overlay);
                         promise::spawn::spawn(future).detach();
@@ -6336,9 +6350,17 @@ impl TermWindow {
             });
         if should_confirm {
             if let Some(window) = self.window.clone() {
+                let running_processes = pane.running_stateful_process_names();
                 let frame = self.confirm_frame_color();
                 let (overlay, future) = start_overlay_pane(self, &pane, move |pane_id, term| {
-                    confirm_close_pane(pane_id, frame, term, mux_window_id, window)
+                    confirm_close_pane(
+                        pane_id,
+                        frame,
+                        term,
+                        mux_window_id,
+                        window,
+                        running_processes,
+                    )
                 });
                 self.assign_overlay_for_pane(pane_id, overlay);
                 promise::spawn::spawn(future).detach();
@@ -6476,9 +6498,17 @@ impl TermWindow {
             }
 
             if let Some(window) = self.window.clone() {
+                let running_processes = tab.running_stateful_process_names();
                 let frame = self.confirm_frame_color();
                 let (overlay, future) = start_overlay(self, &tab, move |tab_id, term| {
-                    confirm_close_tab(tab_id, frame, term, mux_window_id, window)
+                    confirm_close_tab(
+                        tab_id,
+                        frame,
+                        term,
+                        mux_window_id,
+                        window,
+                        running_processes,
+                    )
                 });
                 self.assign_overlay(tab_id, overlay);
                 promise::spawn::spawn(future).detach();
@@ -6512,9 +6542,17 @@ impl TermWindow {
             // recorded from the confirmed branch of confirm_close_tab, which is
             // the only place that knows the user did not cancel.
             if let Some(window) = self.window.clone() {
+                let running_processes = tab.running_stateful_process_names();
                 let frame = self.confirm_frame_color();
                 let (overlay, future) = start_overlay(self, &tab, move |tab_id, term| {
-                    confirm_close_tab(tab_id, frame, term, mux_window_id, window)
+                    confirm_close_tab(
+                        tab_id,
+                        frame,
+                        term,
+                        mux_window_id,
+                        window,
+                        running_processes,
+                    )
                 });
                 self.assign_overlay(tab_id, overlay);
                 promise::spawn::spawn(future).detach();

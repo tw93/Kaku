@@ -693,39 +693,7 @@ impl Pane for LocalPane {
             });
 
             fn default_stateful_check(proc_list: &LocalProcessInfo, fg_pgid: Option<u32>) -> bool {
-                // Restrict to the foreground process group when we know it, so
-                // background jobs in the same process tree are ignored. When the
-                // foreground group is unknown (no tty, e.g. ssh/serial), fall
-                // back to the whole tree.
-                let exe_names = match fg_pgid {
-                    Some(pgid) => proc_list.flatten_to_exe_names_in_group(pgid),
-                    None => proc_list.flatten_to_exe_names(),
-                };
-
-                // Fig uses `figterm` a pseudo terminal for a lot of functionality, it runs between
-                // the shell and terminal. Unfortunately it is typically named `<shell> (figterm)`,
-                // which prevents the statuful check from passing. This strips the suffix from the
-                // process name to allow the check to pass.
-                let names = exe_names
-                    .into_iter()
-                    .map(|s| match s.strip_suffix(" (figterm)") {
-                        Some(s) => s.into(),
-                        None => s,
-                    })
-                    .collect::<HashSet<_>>();
-
-                let skip = configuration()
-                    .skip_close_confirmation_for_processes_named
-                    .iter()
-                    .cloned()
-                    .collect::<HashSet<_>>();
-
-                if !names.is_subset(&skip) {
-                    // There are other processes running than are listed,
-                    // so we consider this to be stateful
-                    return true;
-                }
-                false
+                !stateful_process_names(proc_list, fg_pgid).is_empty()
             }
 
             let is_stateful = match hook_result {
@@ -755,6 +723,17 @@ impl Pane for LocalPane {
 
             false
         }
+    }
+
+    fn running_stateful_process_names(&self) -> Vec<String> {
+        let fg_pgid = self.pty.lock().process_group_leader().map(|p| p as u32);
+        let Some(root) = self
+            .divine_process_list(CachePolicy::FetchImmediate)
+            .map(|info| info.root.clone())
+        else {
+            return Vec::new();
+        };
+        stateful_process_names(&root, fg_pgid)
     }
 
     fn get_semantic_zones(&self) -> anyhow::Result<Vec<SemanticZone>> {
@@ -1304,6 +1283,39 @@ impl Drop for LocalPane {
             let _ = signaller.kill();
         }
     }
+}
+
+/// Collects sorted, deduplicated executable names of stateful (non-skipped)
+/// foreground processes from `proc_list`.
+fn stateful_process_names(proc_list: &LocalProcessInfo, fg_pgid: Option<u32>) -> Vec<String> {
+    // Restrict to the foreground process group when we know it, so
+    // background jobs in the same process tree are ignored. When the
+    // foreground group is unknown (no tty, e.g. ssh/serial), fall
+    // back to the whole tree.
+    let exe_names = match fg_pgid {
+        Some(pgid) => proc_list.flatten_to_exe_names_in_group(pgid),
+        None => proc_list.flatten_to_exe_names(),
+    };
+
+    let skip = configuration()
+        .skip_close_confirmation_for_processes_named
+        .iter()
+        .cloned()
+        .collect::<HashSet<_>>();
+
+    // Fig uses `figterm` as a pseudo terminal between the shell and terminal,
+    // naming it `<shell> (figterm)`. Strip that suffix so shells still match `skip`.
+    let mut names = std::collections::BTreeSet::new();
+    for name in exe_names {
+        let normalized = match name.strip_suffix(" (figterm)") {
+            Some(s) => s.to_string(),
+            None => name,
+        };
+        if !normalized.is_empty() && !skip.contains(&normalized) {
+            names.insert(normalized);
+        }
+    }
+    names.into_iter().collect()
 }
 
 #[cfg(test)]

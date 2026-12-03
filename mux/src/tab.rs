@@ -869,6 +869,10 @@ impl Tab {
         self.inner.lock().can_close_without_prompting(reason)
     }
 
+    pub fn running_stateful_process_names(&self) -> Vec<String> {
+        self.inner.lock().running_stateful_process_names()
+    }
+
     pub fn is_dead(&self) -> bool {
         self.inner.lock().is_dead()
     }
@@ -2190,6 +2194,16 @@ impl TabInner {
             }
         }
         true
+    }
+
+    fn running_stateful_process_names(&mut self) -> Vec<String> {
+        let mut names = std::collections::BTreeSet::new();
+        for pos in self.iter_panes_ignoring_zoom() {
+            for name in pos.pane.running_stateful_process_names() {
+                names.insert(name);
+            }
+        }
+        names.into_iter().collect()
     }
 
     fn is_dead(&mut self) -> bool {

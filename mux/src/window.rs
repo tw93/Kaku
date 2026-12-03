@@ -109,6 +109,16 @@ impl Window {
         true
     }
 
+    pub fn running_stateful_process_names(&self) -> Vec<String> {
+        let mut names = std::collections::BTreeSet::new();
+        for tab in &self.tabs {
+            for name in tab.running_stateful_process_names() {
+                names.insert(name);
+            }
+        }
+        names.into_iter().collect()
+    }
+
     pub fn idx_by_id(&self, id: TabId) -> Option<usize> {
         for (idx, t) in self.tabs.iter().enumerate() {
             if t.tab_id() == id {

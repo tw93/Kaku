@@ -391,6 +391,12 @@ pub trait Pane: Downcast + Send + Sync {
         false
     }
 
+    /// Names of active stateful (non-skipped) foreground processes currently
+    /// running in this pane, deduplicated and sorted.
+    fn running_stateful_process_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Performs a search bounded to the specified range.
     /// If the result is empty then there are no matches.
     /// Otherwise, if limit.is_none(), the result shall contain all possible
