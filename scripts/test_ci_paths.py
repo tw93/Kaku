@@ -19,6 +19,24 @@ WORKFLOW = ROOT / ".github/workflows/checks.yml"
 READS = {
     "docs/incidents.md": "scripts/check_incidents.py",
     ".github/RELEASE_NOTES.md": "scripts/check_release_notes.sh",
+    ".agents/skills/bugs/SKILL.md": "scripts/check_guidance_budget.py, scripts/check_source_bans.py",
+    ".agents/skills/release/SKILL.md": "scripts/check_guidance_budget.py, scripts/check_source_bans.py",
+    ".claude/references/doctor-hang.md": "scripts/check_guidance_budget.py, scripts/check_source_bans.py",
+    ".claude/references/upstream-sync.md": "scripts/check_guidance_budget.py, scripts/check_source_bans.py",
+    ".claude/rules/bundle.md": "scripts/check_guidance_budget.py, scripts/check_source_bans.py",
+    ".claude/rules/ci.md": "scripts/check_guidance_budget.py, scripts/check_source_bans.py",
+    ".claude/rules/macos.md": "scripts/check_guidance_budget.py, scripts/check_source_bans.py",
+    ".claude/rules/remote.md": "scripts/check_guidance_budget.py, scripts/check_source_bans.py",
+    ".claude/rules/shell-integration.md": "scripts/check_guidance_budget.py, scripts/check_source_bans.py",
+    ".claude/rules/tab-bar.md": "scripts/check_guidance_budget.py, scripts/check_source_bans.py",
+    "AGENTS.md": "scripts/check_guidance_budget.py, scripts/check_source_bans.py",
+    "config/AGENTS.md": "scripts/check_source_bans.py",
+    "crates/AGENTS.md": "scripts/check_source_bans.py",
+    "kaku-gui/AGENTS.md": "scripts/check_guidance_budget.py, scripts/check_source_bans.py",
+    "lua-api-crates/AGENTS.md": "scripts/check_source_bans.py",
+    "mux/AGENTS.md": "scripts/check_source_bans.py",
+    "term/AGENTS.md": "scripts/check_source_bans.py",
+    "termwiz/AGENTS.md": "scripts/check_source_bans.py",
 }
 
 CODE_SUFFIXES = {

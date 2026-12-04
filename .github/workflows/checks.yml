@@ -17,6 +17,11 @@ on:
       - 'docs/incidents.md'
       - '.github/RELEASE_NOTES.md'
       - 'assets/logo.png'
+      - 'AGENTS.md'
+      - '**/AGENTS.md'
+      - '.claude/rules/**'
+      - '.claude/references/**'
+      - '.agents/skills/**/SKILL.md'
   pull_request:
     # paths, not paths-ignore: a later positive pattern brings a path back.
     # Each one is a skipped-class file a check reads or the build embeds;
@@ -31,6 +36,11 @@ on:
       - 'docs/incidents.md'
       - '.github/RELEASE_NOTES.md'
       - 'assets/logo.png'
+      - 'AGENTS.md'
+      - '**/AGENTS.md'
+      - '.claude/rules/**'
+      - '.claude/references/**'
+      - '.agents/skills/**/SKILL.md'
 
 permissions:
   contents: read
@@ -182,6 +192,12 @@ jobs:
 
       - name: Guard prompt metadata headers
         run: ./scripts/check_prompts.sh
+
+      - name: Guard guidance budget and source bans
+        run: |
+          python3 scripts/check_guidance_budget.py
+          python3 scripts/check_source_bans.py
+          python3 scripts/check_source_bans.py --self-test
 
       # Only the crates that opt in via `[lints] workspace = true` in their
       # own Cargo.toml are scoped here. Other crates (vendored, wezterm

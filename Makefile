@@ -17,6 +17,8 @@ check:
 	cargo check --locked -p wezterm-surface
 	cargo check --locked -p wezterm-ssh
 	./scripts/check_prompts.sh
+	python3 scripts/check_guidance_budget.py
+	python3 scripts/check_source_bans.py
 	python3 scripts/check_incidents.py
 	@python3 scripts/risk_tier.py
 
