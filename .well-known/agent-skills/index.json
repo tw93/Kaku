@@ -43,9 +43,15 @@
     },
     {
       "name": "script-kaku-panes",
-      "description": "Drive the Kaku multiplexer from scripts and external tools. `kaku cli split-pane` splits the current pane, `kaku cli split-pane -- bash -c \"...\"` splits and runs a command, and `kaku cli --help` lists every subcommand. Useful for wiring Kaku into AI tools and shell automation.",
+      "description": "Drive the Kaku multiplexer from scripts and external tools. `kaku cli split-pane` splits the current pane, `kaku cli handoff -- <cmd>` opens a tab for interactive logins or confirmations and returns the exit code and focus, `kaku cli get-text --last-command` reads the last OSC 133 command output, `kaku cli wait` and `events` track OSC 7501 agent state, and `kaku cli --help` lists every subcommand.",
       "command": "kaku cli --help",
       "documentation": "https://kaku.fun/docs/cli.md"
+    },
+    {
+      "name": "drive-kaku-from-coding-agent",
+      "description": "Install the official `kaku` skill so coding agents running inside Kaku (when `TERM_PROGRAM=Kaku` and `WEZTERM_PANE` is set) can split panes, hand off interactive commands with `kaku cli handoff`, read the last command's OSC 133 output with `kaku cli get-text --last-command`, and wait on other agents via OSC 7501.",
+      "command": "npx skills add tw93/Kaku --skill kaku",
+      "documentation": "https://raw.githubusercontent.com/tw93/Kaku/main/skills/kaku/SKILL.md"
     },
     {
       "name": "chat-from-shell",
