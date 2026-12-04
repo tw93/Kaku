@@ -61,7 +61,12 @@ UI = {
         "read": "{n} min read",
         "related": "Keep reading",
         "faq": "FAQ",
-        "cta": "Kaku is a free, open-source Mac terminal.",
+        "cta": "Kaku is a free, MIT open-source Mac terminal with no account required. Install with brew install --cask kaku.",
+        "cta_topics": {
+            "agents": "Run Claude Code and Codex in Kaku with zero-config notifications, multi-line prompts, clickable file:line paths, and split panes. Free, MIT open source, no account (brew install --cask kaku).",
+            "terminal": "Want a fast, GPU-accelerated Mac terminal ready on day one? Kaku ships JetBrains Mono, dark and light themes, splits, and session restore out of the box. Free, MIT open source (brew install --cask kaku).",
+            "shell": "Skip an afternoon of shell setup: Kaku wires zsh/fish completions, syntax highlighting, z, Lazygit, and Yazi out of the box. Free, MIT open source, no account (brew install --cask kaku).",
+        },
         "cta_btn": "Install Kaku",
         "skip": "Skip to content",
         "feed_title": "Kaku Blog",
@@ -82,7 +87,12 @@ UI = {
         "read": "约 {n} 分钟",
         "related": "继续阅读",
         "faq": "常见问题",
-        "cta": "Kaku 是一个免费开源的 Mac 终端。",
+        "cta": "Kaku 是免费开源（MIT）的 Mac 终端，无需账号，执行 brew install --cask kaku 即可安装。",
+        "cta_topics": {
+            "agents": "在 Kaku 里运行 Claude Code 和 Codex，开箱支持后台通知、多行输入、可点击的 file:line 路径与分屏恢复。MIT 免费开源，无需账号（brew install --cask kaku）。",
+            "terminal": "想要开箱即用的高性能 Mac 终端？Kaku 默认带 JetBrains Mono、深浅色主题、原生分屏与会话恢复，MIT 免费开源、无账号（brew install --cask kaku）。",
+            "shell": "省去一下午折腾 shell 的时间：Kaku 开箱配好补全、高亮、z、Lazygit 与 Yazi，MIT 免费开源、无账号（brew install --cask kaku）。",
+        },
         "cta_btn": "安装 Kaku",
         "skip": "跳到正文",
         "feed_title": "Kaku 博客",
@@ -368,7 +378,7 @@ def post_page(p: dict, lang: str, live: list[dict], queue: list[dict]) -> tuple[
         <article class="doc-content blog-article">
           <figure class="blog-cover" aria-hidden="true"><img src="/img/blog/cards/{slug}.webp" width="1600" height="900" alt="" fetchpriority="high"></figure>
 {body}
-          <aside class="blog-cta"><img class="blog-cta-icon" src="/img/kaku-mark.png" width="40" height="40" alt=""><p>{ui['cta']}</p><a class="btn btn-primary" href="{p_}/docs">{ui['cta_btn']}</a></aside>{rel_html}
+          <aside class="blog-cta"><img class="blog-cta-icon" src="/img/kaku-mark.png" width="40" height="40" alt=""><p>{ui.get('cta_topics', {}).get(p['category'], ui['cta'])}</p><a class="btn btn-primary" href="{p_}/docs">{ui['cta_btn']}</a></aside>{rel_html}
         </article>
       </div>
     </section>

@@ -8,7 +8,8 @@ This is the markdown twin of <https://kaku.fun>. Every page on this site has one
 - **Homepage:** <https://kaku.fun>
 - **Source:** <https://github.com/tw93/Kaku> (MIT)
 - **Platform:** macOS only. Windows and Linux are not supported.
-- **Price:** free, no account, no paid tier
+- **Price:** free, no account, no paid tier (<https://kaku.fun/pricing.md>)
+- **Latest version:** 0.32.0
 - **Author:** Tw93 (<https://tw93.fun>), who also built Pake and Mole
 
 - **Mouse actions:** Right-click to paste, search, open AI chat, or split and close panes; right-click a tab or click the + button to open a new tab; Cmd+Click opens URLs and file paths, including URLs automatically wrapped by the terminal.
@@ -70,11 +71,12 @@ Full reference: <https://kaku.fun/docs/cli.md>.
 - [Install](https://kaku.fun/docs/index.md): DMG, Homebrew, post-install verification, troubleshooting
 - [Guide](https://kaku.fun/docs/guide.md): plain-language walkthrough from first launch to daily use
 - [Features](https://kaku.fun/docs/features.md): assistant, AI chat, defaults, performance, shell suite, Lua config
+- [AI Coding Tools](https://kaku.fun/docs/ai-coding.md): Claude Code and Codex in Kaku, notifications, multi-line prompts, restore after restart
 - [CLI Reference](https://kaku.fun/docs/cli.md): every `kaku` subcommand
 - [Configuration](https://kaku.fun/docs/configuration.md): font, opacity, Smart Tab, shortcuts, Lua overrides
 - [Keybindings](https://kaku.fun/docs/keybindings.md): tab, pane, window, and tool shortcuts
 - [FAQ](https://kaku.fun/docs/faq.md): install, comparisons, platform support, licensing
-- [Compare](https://kaku.fun/compare.md): Kaku vs iTerm2, Warp, Ghostty, WezTerm, and Terminal.app
+- [Compare](https://kaku.fun/compare.md): Kaku vs iTerm2, Warp, Ghostty, cmux, WezTerm, and Terminal.app
 - [Contributing](https://kaku.fun/docs/contributing.md): build and pull request workflow
 - [Roadmap](https://kaku.fun/roadmap.md): current version and what is planned next
 - [About](https://kaku.fun/about.md) · [Contact](https://kaku.fun/contact.md) · [Privacy](https://kaku.fun/privacy.md)

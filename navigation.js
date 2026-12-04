@@ -47,6 +47,23 @@ gtag('consent', 'default', { analytics_storage: 'granted', ad_storage: 'denied',
   // A hover-prerendered page the reader never opens must not count as a visit.
   if (document.prerendering) document.addEventListener('prerenderingchange', arm, { once: true });
   else arm();
+
+  // Track install-intent interactions so GA4 measures real conversion beyond page views.
+  document.addEventListener('click', function (event) {
+    var link = event.target.closest && event.target.closest('a[href]');
+    if (link) {
+      var href = link.getAttribute('href') || '';
+      if (/github\.com\/tw93\/Kaku\/releases/i.test(href) || /\.dmg(?:$|\?)/i.test(href)) {
+        gtag('event', 'download_click', { link_url: href });
+      } else if (link.closest('.blog-cta')) {
+        gtag('event', 'blog_cta_click', { page_path: location.pathname });
+      }
+    }
+    var btn = event.target.closest && event.target.closest('button, [data-copy]');
+    if (btn && /brew\s+install\s+--cask\s+kaku/i.test((btn.dataset && btn.dataset.copy) || (btn.parentElement && btn.parentElement.textContent) || '')) {
+      gtag('event', 'install_copy', { command: 'brew install --cask kaku' });
+    }
+  });
 })();
 
 // GEOInflow counts page views without cookies and waits out a hover prerender

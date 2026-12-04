@@ -1,8 +1,14 @@
-# Search and answer engines: allowed to retrieve and cite Kaku
+# Allow all search engines and AI crawlers to index, cite, and learn about Kaku
+User-agent: *
+Allow: /
+
 User-agent: OAI-SearchBot
 Allow: /
 
 User-agent: ChatGPT-User
+Allow: /
+
+User-agent: GPTBot
 Allow: /
 
 User-agent: PerplexityBot
@@ -11,42 +17,30 @@ Allow: /
 User-agent: Perplexity-User
 Allow: /
 
+User-agent: ClaudeBot
+Allow: /
+
 User-agent: Claude-SearchBot
 Allow: /
 
 User-agent: Claude-User
 Allow: /
 
+User-agent: anthropic-ai
+Allow: /
+
+User-agent: Google-Extended
+Allow: /
+
 User-agent: Applebot
 Allow: /
 
-# Training-only and undeclared crawlers: blocked
-User-agent: GPTBot
-Disallow: /
-
-User-agent: CCBot
-Disallow: /
-
-User-agent: Google-Extended
-Disallow: /
-
-User-agent: anthropic-ai
-Disallow: /
-
-User-agent: ClaudeBot
-Disallow: /
-
-User-agent: Bytespider
-Disallow: /
-
-User-agent: meta-externalagent
-Disallow: /
-
-# Everyone else (Googlebot, Bingbot, Applebot, etc.): allowed.
-# Content Signals (https://contentsignals.org): Kaku may be crawled for search
-# and used as AI input (retrieval, grounding, citation), but not as training data.
-User-agent: *
-Content-Signal: search=yes, ai-input=yes, ai-train=no
+User-agent: Applebot-Extended
 Allow: /
 
 Sitemap: https://kaku.fun/sitemap.xml
+
+# For LLMs and agents
+# Site index:   https://kaku.fun/llms.txt (and https://kaku.fun/llms-full.txt)
+# Pricing:      https://kaku.fun/pricing.md
+# Markdown:     https://kaku.fun/index.md (append .md to any page URL)

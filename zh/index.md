@@ -8,7 +8,8 @@ Kaku 是现代的 Mac 终端，开箱即用，好看、高性能，对 AI 友好
 - **主页：**<https://kaku.fun/zh/>
 - **源码：**<https://github.com/tw93/Kaku>（MIT）
 - **平台：**仅 macOS，不支持 Windows 和 Linux
-- **价格：**免费，无账号，无付费档位
+- **价格：**免费，无账号，无付费档位（<https://kaku.fun/pricing.md>）
+- **最新版本：**0.32.0
 - **作者：**Tw93（<https://tw93.fun>），Pake 和 Mole 的作者
 
 - **鼠标操作：** 右键支持粘贴、搜索、打开 AI 对话与管理分屏；右键标签或点击 + 按钮可新建标签；Cmd+点击直接打开网址与文件路径，终端自动折行的长网址仍保留完整地址。
@@ -70,11 +71,12 @@ open -a Kaku
 - [安装](https://kaku.fun/zh/docs/index.md)：DMG、Homebrew、安装后检查、排障
 - [指南](https://kaku.fun/zh/docs/guide.md)：从首次启动到日常使用的白话走查
 - [功能特性](https://kaku.fun/zh/docs/features.md)：助手、AI 聊天、默认值、性能、shell 套件、Lua 配置
+- [AI 编程工具](https://kaku.fun/zh/docs/ai-coding.md)：在 Kaku 里用 Claude Code 和 Codex，通知、多行输入、重启后恢复
 - [命令参考](https://kaku.fun/zh/docs/cli.md)：每一个 `kaku` 子命令
 - [配置](https://kaku.fun/zh/docs/configuration.md)：字体、透明度、Smart Tab、快捷键、Lua 覆盖
 - [快捷键](https://kaku.fun/zh/docs/keybindings.md)：标签页、分屏、窗口和工具快捷键
 - [常见问题](https://kaku.fun/zh/docs/faq.md)：安装、对比、平台支持、许可
-- [对比](https://kaku.fun/zh/compare.md)：Kaku 对比 iTerm2、Warp、Ghostty、WezTerm 和系统终端
+- [对比](https://kaku.fun/zh/compare.md)：Kaku 对比 iTerm2、Warp、Ghostty、cmux、WezTerm 和系统终端
 - [贡献](https://kaku.fun/zh/docs/contributing.md)：构建和 PR 流程
 - [路线图](https://kaku.fun/zh/roadmap.md)：当前版本和接下来的计划
 - [关于](https://kaku.fun/zh/about.md) · [联系](https://kaku.fun/zh/contact.md) · [隐私](https://kaku.fun/zh/privacy.md)
