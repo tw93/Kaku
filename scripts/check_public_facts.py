@@ -46,6 +46,33 @@ def public_text() -> str:
     )
 
 
+# Every "current version" pointer on the site, the list in .agents/skills/product-docs (Workflow step 5).
+# Each pattern must match exactly once and capture the version; historical mentions are not listed.
+CURRENT_VERSION_POINTERS = {
+    "index.html": r'"softwareVersion": "([0-9.]+)"',
+    "zh/index.html": r'"softwareVersion": "([0-9.]+)"',
+    "compare.html": r'<th scope="row">Stable \([^)]*\)</th>\s*<td>([0-9.]+)</td>',
+    "zh/compare.html": r'<th scope="row">稳定版（[^）]*）</th>\s*<td>([0-9.]+)</td>',
+    "compare.md": r"^\| Stable \([^)]*\) \| ([0-9.]+) \|",
+    "zh/compare.md": r"^\| 稳定版（[^）]*） \| ([0-9.]+) \|",
+    "content/blog/best-terminal-for-mac.en.md": r"^\| Kaku \| ([0-9.]+) \|",
+    "content/blog/best-terminal-for-mac.zh.md": r"^\| Kaku \| ([0-9.]+) \|",
+    "docs/features.html": r'<span class="tok-b">version</span>\s*<span class="tok-c">-- e\.g\. "([0-9.]+)"</span>',
+    "zh/docs/features.html": r'<span class="tok-b">version</span>\s*<span class="tok-c">-- e\.g\. "([0-9.]+)"</span>',
+    "docs/features.md": r'get version\s+-- e\.g\. "([0-9.]+)"',
+    "zh/docs/features.md": r'get version\s+-- e\.g\. "([0-9.]+)"',
+}
+
+
+def check_current_version_pointers(site_version: str) -> None:
+    for rel, pattern in CURRENT_VERSION_POINTERS.items():
+        found = re.findall(pattern, (ROOT / rel).read_text(encoding="utf-8"), re.MULTILINE)
+        if len(found) != 1:
+            raise SystemExit(f"{rel}: expected one current-version pointer, found {len(found)}; update CURRENT_VERSION_POINTERS")
+        if found[0] != site_version:
+            raise SystemExit(f"{rel} publishes {found[0]} as the current version, but agent.json publishes {site_version}")
+
+
 def main() -> int:
     agent = json.loads((ROOT / "agent.json").read_text(encoding="utf-8"))
     site_version = agent["product"]["version"]
@@ -58,6 +85,7 @@ def main() -> int:
     llms_full = (ROOT / "llms-full.txt").read_text(encoding="utf-8")
     if f"Latest version: {site_version}" not in llms_full:
         raise SystemExit("llms-full.txt does not publish the agent.json version")
+    check_current_version_pointers(site_version)
     if "Pane input broadcast was removed in v0.19.0 for safety" not in llms_full:
         raise SystemExit("llms-full.txt must state that pane input broadcast was removed")
 

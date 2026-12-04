@@ -40,16 +40,17 @@ User-facing docs are public. Do not copy feature claims from a subagent summary 
    - Fix the `doc-pager` prev/next chain on the two neighbor pages only.
    - Add both URLs to `sitemap.xml` and a line to `llms.txt` (and `llms-full.txt` if it enumerates pages). A new page also needs the `<link rel="alternate" type="text/markdown">` head tag (`DESIGN.md`).
 5. **Version pointers** (only when a release shipped): bump the current-version pointer, not historical references.
-   - Bump: JSON-LD `"softwareVersion"` (both `index.html`), AppleScript `get version` example, `llms-full.txt` `Latest version:`, and the version in `agent.json`.
+   - This list is the single source for the release-time site sync; the app repo's release skill points here. `scripts/check_public_facts.py` fails when any pointer below disagrees with the latest release.
+   - Bump: JSON-LD `"softwareVersion"` (both `index.html`), AppleScript `get version` example (`docs/features.html` and `zh/docs/features.html`), `llms-full.txt` `Latest version:`, the version in `agent.json`, and Kaku's version row in `best-terminal-for-mac` (edit `content/blog/best-terminal-for-mac.{en,zh}.md`, then `scripts/build_blog.py`).
    - Leave alone: roadmap narrative ("V0.X.0 is out", "after V0.X.0") and any "this version added" history.
    - Confirm the release is actually public first (`gh release list`), or the site will document an unreleased default.
-   - Also bump the version cell in the Compare table (`compare.html`, `compare.md` and the `zh/` pair), then rerun `scripts/build_releases.py`.
+   - Also bump the version cell in the Compare table (`compare.html`, `compare.md` and the `zh/` pair), then rerun `scripts/build_releases.py`. Update affected `sitemap.xml` / `schemamap.xml` / `sitemap-index.xml` `lastmod` dates.
    - Reread the blog posts that give per-version Kaku advice (the Claude Code notification posts) and mark the advice that the release makes obsolete, with `modified` set in `content/blog/index.json`. Keep the app docs, the site docs and the posts saying the same thing.
    - Doc changes for features in the release can be written ahead, but push them together with the version bump once the release is public, because pushing `vercel` is the deploy.
 6. **Verify before declaring done**: run the checks listed in `AGENTS.md` (regenerate markdown and feed, then every `--check`, `check_public_facts.py`, `check_sitemap.py`), plus:
    - Internal links resolve under `cleanUrls` (every `/docs/x` has `docs/x.html`); new/edited HTML is well-formed.
    - EN and ZH parity: same sections, same anchors, same tables.
-   - Browser screenshot of each changed page at desktop and 375px (`DESIGN.md`). On a machine without Chromium, serve a temp root (`cp docs/<page>.html /tmp/prev/index.html`, symlink `styles.css`, `shots`, `img` into it, `python3 -m http.server <port> --directory /tmp/prev`), open it in the preview browser, and restart the preview between pages because it caches the loaded page.
+   - Browser screenshot of each changed page at 1280px desktop and 375px mobile (`DESIGN.md`). On a machine without Chromium, serve a temp root (`cp docs/<page>.html /tmp/prev/index.html`, symlink `styles.css`, `shots`, `img` into it, `python3 -m http.server <port> --directory /tmp/prev`), open it in the preview browser, and restart the preview between pages because it caches the loaded page.
 7. **Hand off**: for standalone doc edits, show the diff and do NOT commit or push `vercel` unless the maintainer says so this turn, because pushing `vercel` deploys to production immediately. Exception (maintainer 2026-12-03): when an explicit stable app release was authorized in the current session, finish the version-pointer, changelog, and release-feature doc sync, run all checks, and commit and push `vercel` automatically as part of closing out the release tails.
 
 ## Adding the next feature later

@@ -66,7 +66,7 @@ Kaku has no public API, SDK, or standalone cloud terminal. Optional remote acces
 
 ## Verification
 
-Verify with a static server, desktop screenshot, 375px mobile screenshot, and link checking across Chinese and English pages before pushing. Generated files must be current:
+Verify with a static server, 1280px desktop screenshot, 375px mobile screenshot, and link checking across Chinese and English pages before pushing. Generated files must be current:
 
 ```bash
 python3 scripts/build_markdown.py --check
