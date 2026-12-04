@@ -2027,6 +2027,16 @@ fn program_status_query_is_answered_before_da1() {
 }
 
 #[test]
+fn program_resume_query_is_ignored_without_reply() {
+    // OSC 7577 has no capability query/reply (`OSC7577_TOKEN` is the feature
+    // detector) and reserves `?` as a silent no-op.
+    let writer = SharedWriter::default();
+    let mut term = TestTerm::new_with_writer(5, 10, 100, Box::new(writer.clone()));
+    term.print("\x1b]7577;?\x07\x1b[c");
+    wait_for_writer_output(&writer, b"\x1b[?65;4;6;18;22;52c");
+}
+
+#[test]
 fn program_status_reports_notify_once_per_state() {
     let mut term = TestTerm::new(3, 20, 0);
     let alerts = RecordingAlerts::default();

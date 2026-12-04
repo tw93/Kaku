@@ -2156,6 +2156,9 @@ impl Config {
         cmd.env_remove("APPIMAGE");
         cmd.env_remove("APPDIR");
         cmd.env_remove("OWD");
+        // Never inherit an OSC 7577 token from the terminal's own environment;
+        // each local PTY receives its own freshly generated token on spawn.
+        cmd.env_remove("OSC7577_TOKEN");
 
         for (k, v) in &self.set_environment_variables {
             cmd.env(k, v);

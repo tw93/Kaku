@@ -316,6 +316,15 @@ pub trait Pane: Downcast + Send + Sync {
     fn get_program_status(&self) -> Option<String> {
         None
     }
+    /// Verified OSC 7577 program resume record for this pane, if any.
+    /// When `for_shutdown` is true, records whose owning process exited within
+    /// the short shutdown grace window are still returned.
+    fn get_program_resume(
+        &self,
+        _for_shutdown: bool,
+    ) -> Option<crate::program_resume::ProgramResumeSnapshot> {
+        None
+    }
     fn send_paste(&self, text: &str) -> anyhow::Result<()>;
     /// Already encoded input, without paste framing or newline conversion.
     fn send_text(&self, text: &str) -> anyhow::Result<()> {

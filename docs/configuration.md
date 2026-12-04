@@ -208,7 +208,7 @@ config.copy_strip_leading_whitespace = true  -- default: false
 
 **Restore previous session**
 
-Re-open the tabs and panes from your last session on launch. Enabled by default; set it to `false` to disable saving and restoring the session:
+Re-open the tabs and panes from your last session on launch. Programs that support the Program Resume Protocol (OSC 7577) can also declare a token-authenticated resume command so editors and coding agents reopen where you left off. Enabled by default; set it to `false` to disable saving and restoring the session:
 
 ```lua
 config.restore_previous_session = false  -- default: true

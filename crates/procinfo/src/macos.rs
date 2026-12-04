@@ -17,6 +17,39 @@ impl From<u32> for LocalProcessStatus {
 }
 
 impl LocalProcessInfo {
+    /// Lightweight single-PID lookup returning process ownership, start time,
+    /// status, and controlling TTY device without enumerating all processes.
+    pub fn process_identity(pid: u32) -> Option<ProcessIdentity> {
+        let pid_i32 = i32::try_from(pid).ok()?;
+        if pid_i32 <= 0 {
+            return None;
+        }
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let wanted_size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        let res = unsafe {
+            libc::proc_pidinfo(
+                pid_i32,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                &mut info as *mut _ as *mut _,
+                wanted_size,
+            )
+        };
+        if res != wanted_size {
+            return None;
+        }
+        Some(ProcessIdentity {
+            pid: info.pbi_pid,
+            ppid: info.pbi_ppid,
+            pgid: info.pbi_pgid,
+            uid: info.pbi_uid,
+            start_time_sec: info.pbi_start_tvsec,
+            start_time_usec: info.pbi_start_tvusec,
+            status: LocalProcessStatus::from(info.pbi_status),
+            controlling_tty_dev: info.e_tdev,
+        })
+    }
+
     pub fn current_working_dir(pid: u32) -> Option<PathBuf> {
         let mut pathinfo: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
         let size = std::mem::size_of_val(&pathinfo) as libc::c_int;

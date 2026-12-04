@@ -99,6 +99,36 @@ enum SavedPaneNode {
     Leaf(SavedPaneEntry),
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct SavedProgramResume {
+    argv: Vec<String>,
+    /// Explicit `cwd=` from the OSC 7577 report. If present and missing on
+    /// disk when restoring, the command is skipped per spec.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    report_cwd: Option<String>,
+    /// Working directory observed from the OS when the report was accepted,
+    /// used as fallback when `report_cwd` is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    process_cwd: Option<String>,
+    /// Effective UID of the terminal when the report was accepted.
+    uid: u32,
+    /// Whether the owning process was the first process on the PTY.
+    #[serde(default)]
+    is_first_process: bool,
+}
+
+impl From<mux::program_resume::ProgramResumeSnapshot> for SavedProgramResume {
+    fn from(snap: mux::program_resume::ProgramResumeSnapshot) -> Self {
+        Self {
+            argv: snap.argv,
+            report_cwd: snap.report_cwd,
+            process_cwd: snap.process_cwd,
+            uid: snap.uid,
+            is_first_process: snap.is_first_process,
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 struct SavedPaneEntry {
     window_id: MuxWindowId,
@@ -116,6 +146,9 @@ struct SavedPaneEntry {
     /// Absent for trivial panes or when scrollback capture failed.
     #[serde(default)]
     content_ref: Option<PaneContentRef>,
+    /// Verified OSC 7577 program resume record captured for this pane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    program_resume: Option<SavedProgramResume>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -149,12 +182,13 @@ impl SavedPaneNode {
         node: PaneNode,
         mux: &Mux,
         content_dir: Option<&std::path::Path>,
+        capture_resume: Option<bool>,
     ) -> anyhow::Result<Self> {
         match node {
             PaneNode::Empty => Ok(Self::Empty),
             PaneNode::Split { left, right, node } => Ok(Self::collapse_split(
-                Self::from_live(*left, mux, content_dir)?,
-                Self::from_live(*right, mux, content_dir)?,
+                Self::from_live(*left, mux, content_dir, capture_resume)?,
+                Self::from_live(*right, mux, content_dir, capture_resume)?,
                 node,
             )),
             PaneNode::Leaf(entry) => {
@@ -163,7 +197,7 @@ impl SavedPaneNode {
                 // mux (just closed and not pruned yet, or a detached domain).
                 // Failing the whole tree there would silently drop every other
                 // tab in this window from the snapshot, so drop just this leaf.
-                match SavedPaneEntry::from_live(entry, mux, content_dir) {
+                match SavedPaneEntry::from_live(entry, mux, content_dir, capture_resume) {
                     Ok(entry) => Ok(Self::Leaf(entry)),
                     Err(err) => {
                         log::warn!("session snapshot skips pane {pane_id}: {err:#}");
@@ -218,6 +252,7 @@ impl SavedPaneEntry {
         entry: PaneEntry,
         mux: &Mux,
         content_dir: Option<&std::path::Path>,
+        capture_resume: Option<bool>,
     ) -> anyhow::Result<Self> {
         let pane = mux
             .get_pane(entry.pane_id)
@@ -238,6 +273,10 @@ impl SavedPaneEntry {
             write_pane_sidecar(dir, entry.pane_id, lines, cols, rows)
         });
 
+        let program_resume = capture_resume
+            .and_then(|for_shutdown| pane.get_program_resume(for_shutdown))
+            .map(SavedProgramResume::from);
+
         Ok(Self {
             window_id: entry.window_id,
             tab_id: entry.tab_id,
@@ -250,6 +289,7 @@ impl SavedPaneEntry {
             is_zoomed_pane: entry.is_zoomed_pane,
             workspace: entry.workspace,
             content_ref,
+            program_resume,
         })
     }
 
@@ -292,6 +332,10 @@ fn closed_window_file() -> PathBuf {
 
 fn content_root_dir() -> PathBuf {
     config_dir_file("session_content")
+}
+
+fn resume_in_progress_file() -> PathBuf {
+    config_dir_file("resume_in_progress")
 }
 
 /// Build a per-snapshot content directory name. We avoid pulling in `uuid`
@@ -886,6 +930,9 @@ fn is_window_trivial(window_id: MuxWindowId) -> bool {
     if panes.len() != 1 {
         return false;
     }
+    if panes[0].pane.get_program_resume(false).is_some() {
+        return false;
+    }
     let dims = panes[0].pane.get_dimensions();
     // RenderableDimensions::scrollback_rows is the total line count *including*
     // the viewport, so `<= viewport_rows` means no history has scrolled off —
@@ -915,6 +962,7 @@ fn retained_active_idx(original_active: usize, retained: &[usize]) -> usize {
 fn build_snapshot_for_window(
     window_id: MuxWindowId,
     content_dir: Option<&std::path::Path>,
+    capture_resume: Option<bool>,
 ) -> anyhow::Result<SavedWindowSnapshot> {
     let mux = Mux::get();
     let window = mux
@@ -924,7 +972,8 @@ fn build_snapshot_for_window(
     let mut tabs = Vec::new();
     let mut retained = Vec::new();
     for (idx, tab) in window.iter().enumerate() {
-        let pane_tree = SavedPaneNode::from_live(tab.codec_pane_tree(), &mux, content_dir)?;
+        let pane_tree =
+            SavedPaneNode::from_live(tab.codec_pane_tree(), &mux, content_dir, capture_resume)?;
         if pane_tree.is_empty() {
             // Every pane in this tab was unresolvable; restoring it would
             // produce a tab with nothing in it.
@@ -962,9 +1011,9 @@ fn write_json_atomic<T: Serialize>(file_name: &std::path::Path, value: &T) -> an
     }
 
     let encoded = serde_json::to_string_pretty(value).context("encode snapshot")?;
-    // Atomic write: a crash mid-write would otherwise leave a truncated JSON
-    // file that fails to parse on the next launch. Write to a sibling temp
-    // file and rename on top, which is atomic on POSIX.
+    // Atomic write with strict 0o600 permissions: saved OSC 7577 resume
+    // commands are as sensitive as a shell startup file and must not be
+    // readable or writable by other users.
     let tmp = file_name.with_file_name(format!(
         "{}.{}.{}.tmp",
         file_name.file_stem().unwrap_or_default().to_string_lossy(),
@@ -974,7 +1023,7 @@ fn write_json_atomic<T: Serialize>(file_name: &std::path::Path, value: &T) -> an
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     ));
-    std::fs::write(&tmp, format!("{encoded}\n"))
+    write_private_file(&tmp, format!("{encoded}\n").as_bytes())
         .with_context(|| format!("write {}", tmp.display()))?;
     if let Err(e) = std::fs::rename(&tmp, &file_name) {
         // Don't leave the sibling temp file behind to accumulate in the
@@ -984,6 +1033,26 @@ fn write_json_atomic<T: Serialize>(file_name: &std::path::Path, value: &T) -> an
             .with_context(|| format!("rename {} -> {}", tmp.display(), file_name.display()));
     }
     Ok(())
+}
+
+fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(bytes)?;
+        file.sync_data().ok();
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes)
+    }
 }
 
 // ---------- Save entry points ----------
@@ -1007,7 +1076,8 @@ pub fn save_closed_window_snapshot(window_id: MuxWindowId) -> anyhow::Result<()>
             content_dir.display()
         );
     }
-    let snapshot = match build_snapshot_for_window(window_id, Some(&content_dir)) {
+    // Intentionally closing a window discards OSC 7577 resume records per spec.
+    let snapshot = match build_snapshot_for_window(window_id, Some(&content_dir), None) {
         Ok(s) => s,
         Err(e) => {
             // The envelope will never reference this dir; drop its sidecars.
@@ -1085,7 +1155,7 @@ fn save_session_snapshot_impl(checkpoint: bool) -> anyhow::Result<()> {
         if is_window_logically_closed(id) || is_hotkey_window(id) {
             continue;
         }
-        match build_snapshot_for_window(id, Some(&content_dir)) {
+        match build_snapshot_for_window(id, Some(&content_dir), Some(checkpoint)) {
             Ok(snap) => windows.push(snap),
             Err(err) => {
                 snapshot_errors = true;
@@ -1124,7 +1194,9 @@ fn save_session_snapshot_impl(checkpoint: bool) -> anyhow::Result<()> {
         if let Some(t) = w.tabs.first() {
             collect_leaf_entries(&t.pane_tree, &mut leaves);
         }
-        let has_content = leaves.iter().any(|l| l.content_ref.is_some());
+        let has_content = leaves
+            .iter()
+            .any(|l| l.content_ref.is_some() || l.program_resume.is_some());
         if w.tabs.len() <= 1 && leaves.len() <= 1 && !has_content {
             let _ = std::fs::remove_dir_all(&content_dir);
             return Ok(());
@@ -1169,6 +1241,47 @@ fn gc_kept_content_dirs() {
 
 // ---------- Load entry points ----------
 
+fn session_file_is_private_to_current_user(file_name: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(meta) = std::fs::metadata(file_name) else {
+            return false;
+        };
+        let euid = unsafe { libc::geteuid() };
+        // Must be owned by the current user and not writable by group/other.
+        meta.uid() == euid && (meta.mode() & 0o022) == 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file_name;
+        true
+    }
+}
+
+fn strip_program_resumes_in_node(node: &mut SavedPaneNode) {
+    match node {
+        SavedPaneNode::Empty => {}
+        SavedPaneNode::Split { left, right, .. } => {
+            strip_program_resumes_in_node(left);
+            strip_program_resumes_in_node(right);
+        }
+        SavedPaneNode::Leaf(entry) => {
+            entry.program_resume = None;
+        }
+    }
+}
+
+fn session_has_program_resume(windows: &[SavedWindowSnapshot]) -> bool {
+    let mut leaves = Vec::new();
+    for window in windows {
+        for tab in &window.tabs {
+            collect_leaf_entries(&tab.pane_tree, &mut leaves);
+        }
+    }
+    leaves.iter().any(|leaf| leaf.program_resume.is_some())
+}
+
 fn load_session_from_path(file_name: &std::path::Path) -> anyhow::Result<Option<SavedSession>> {
     let contents = match std::fs::read_to_string(file_name) {
         Ok(s) => s,
@@ -1178,7 +1291,7 @@ fn load_session_from_path(file_name: &std::path::Path) -> anyhow::Result<Option<
         }
     };
 
-    let session: SavedSession = match serde_json::from_str(&contents) {
+    let mut session: SavedSession = match serde_json::from_str(&contents) {
         Ok(s) => s,
         Err(err) => {
             log::warn!(
@@ -1201,6 +1314,20 @@ fn load_session_from_path(file_name: &std::path::Path) -> anyhow::Result<Option<
 
     if session.windows.is_empty() {
         return Ok(None);
+    }
+
+    if session_has_program_resume(&session.windows)
+        && !session_file_is_private_to_current_user(file_name)
+    {
+        log::warn!(
+            "discarding OSC 7577 program resume entries from {}: file ownership or permissions are not private to the current user",
+            file_name.display()
+        );
+        for window in &mut session.windows {
+            for tab in &mut window.tabs {
+                strip_program_resumes_in_node(&mut tab.pane_tree);
+            }
+        }
     }
 
     Ok(Some(session))
@@ -1258,14 +1385,202 @@ fn delete_closed_window_file() {
     }
 }
 
+// ---------- OSC 7577 Program Resume Execution ----------
+
+// Constant wrapper scripts: argv elements are passed purely as OS positional
+// parameters (`"$@"`), never interpolated into shell source text. Resolving
+// bare names via `whence -p` / `type -P` ensures only external binaries on the
+// user's PATH run (never aliases, functions, or builtins such as `eval`).
+const ZSH_RESUME_FIRST_SCRIPT: &str = concat!(
+    r#"__kaku_a0="$1"; shift; "#,
+    r#"case "$__kaku_a0" in /*) __kaku_p="$__kaku_a0" ;; *) __kaku_p=$(builtin whence -p -- "$__kaku_a0" 2>/dev/null) ;; esac; "#,
+    r#"if [ -n "$__kaku_p" ] && [ -x "$__kaku_p" ] && [ ! -d "$__kaku_p" ]; then "#,
+    r#"builtin unfunction -- "$__kaku_p" 2>/dev/null; exec -a "$__kaku_a0" -- "$__kaku_p" "$@"; "#,
+    r#"fi; exit 127"#,
+);
+
+const ZSH_RESUME_JOB_SCRIPT: &str = concat!(
+    r#"__kaku_a0="$1"; shift; "#,
+    r#"case "$__kaku_a0" in /*) __kaku_p="$__kaku_a0" ;; *) __kaku_p=$(builtin whence -p -- "$__kaku_a0" 2>/dev/null) ;; esac; "#,
+    r#"if [ -n "$__kaku_p" ] && [ -x "$__kaku_p" ] && [ ! -d "$__kaku_p" ]; then "#,
+    r#"(builtin unfunction -- "$__kaku_p" 2>/dev/null; exec -a "$__kaku_a0" -- "$__kaku_p" "$@"); "#,
+    r#"fi; exec "$0" -l"#,
+);
+
+const BASH_RESUME_FIRST_SCRIPT: &str = concat!(
+    r#"__kaku_a0="$1"; shift; "#,
+    r#"case "$__kaku_a0" in /*) __kaku_p="$__kaku_a0" ;; *) __kaku_p=$(builtin type -P -- "$__kaku_a0" 2>/dev/null) ;; esac; "#,
+    r#"if [ -n "$__kaku_p" ] && [ -x "$__kaku_p" ] && [ ! -d "$__kaku_p" ]; then "#,
+    r#"builtin unset -f "$__kaku_p" 2>/dev/null; builtin exec -a "$__kaku_a0" "$__kaku_p" "$@"; "#,
+    r#"fi; exit 127"#,
+);
+
+const BASH_RESUME_JOB_SCRIPT: &str = concat!(
+    r#"__kaku_a0="$1"; shift; "#,
+    r#"case "$__kaku_a0" in /*) __kaku_p="$__kaku_a0" ;; *) __kaku_p=$(builtin type -P -- "$__kaku_a0" 2>/dev/null) ;; esac; "#,
+    r#"if [ -n "$__kaku_p" ] && [ -x "$__kaku_p" ] && [ ! -d "$__kaku_p" ]; then "#,
+    r#"(builtin unset -f "$__kaku_p" 2>/dev/null; builtin exec -a "$__kaku_a0" "$__kaku_p" "$@"); "#,
+    r#"fi; builtin exec "$0" -l"#,
+);
+
+fn resolve_default_shell_for_resume() -> String {
+    let cfg = config::configuration();
+    if let Some(prog) = cfg.default_prog.as_ref() {
+        if let Some(first) = prog.first() {
+            let extra_only_login = prog[1..].iter().all(|a| a == "-l" || a == "--login");
+            if extra_only_login {
+                return first.clone();
+            }
+            // Custom default_prog with non-standard arguments: fall back to
+            // launching the resumed argv directly rather than guessing flags.
+            return String::new();
+        }
+    }
+    portable_pty::CommandBuilder::new_default_prog().get_shell()
+}
+
+fn build_program_resume_command(
+    argv: &[String],
+    is_first_process: bool,
+    default_shell: &str,
+) -> portable_pty::CommandBuilder {
+    let shell_name = std::path::Path::new(default_shell)
+        .file_name()
+        .and_then(|s| s.to_str());
+    match shell_name {
+        Some("zsh") => {
+            let mut cmd = portable_pty::CommandBuilder::new(default_shell);
+            if is_first_process {
+                cmd.args(["-l", "-c", ZSH_RESUME_FIRST_SCRIPT, default_shell]);
+            } else {
+                cmd.args(["-l", "-i", "-c", ZSH_RESUME_JOB_SCRIPT, default_shell]);
+            }
+            cmd.args(argv);
+            cmd
+        }
+        Some("bash") => {
+            let mut cmd = portable_pty::CommandBuilder::new(default_shell);
+            if is_first_process {
+                cmd.args(["-l", "-c", BASH_RESUME_FIRST_SCRIPT, default_shell]);
+            } else {
+                cmd.args(["-l", "-i", "-c", BASH_RESUME_JOB_SCRIPT, default_shell]);
+            }
+            cmd.args(argv);
+            cmd
+        }
+        _ => portable_pty::CommandBuilder::from_argv(argv.iter().map(Into::into).collect()),
+    }
+}
+
+/// Re-validate a persisted OSC 7577 record before spawning. Returns the
+/// sanitized `CommandBuilder` and working directory, or `None` if the record
+/// must be discarded/skipped per spec.
+fn prepare_program_resume(
+    domain_name: &str,
+    resume: &SavedProgramResume,
+    current_euid: u32,
+    is_elevated: bool,
+    default_shell: &str,
+) -> Option<(portable_pty::CommandBuilder, Option<String>)> {
+    use termwiz::escape::osc::{
+        is_valid_program_resume_argv0, is_valid_program_resume_cwd, is_valid_program_resume_text,
+        PROGRAM_RESUME_MAX_ARGV,
+    };
+
+    if is_elevated || domain_name != "local" || resume.uid != current_euid {
+        return None;
+    }
+    if resume.argv.is_empty() || resume.argv.len() > PROGRAM_RESUME_MAX_ARGV {
+        return None;
+    }
+    if !is_valid_program_resume_argv0(&resume.argv[0])
+        || !resume
+            .argv
+            .iter()
+            .all(|arg| is_valid_program_resume_text(arg))
+    {
+        return None;
+    }
+
+    // Spec working-directory priority:
+    // 1. Report `cwd=` key (if present and missing on disk, DO NOT resume).
+    // 2. OS process cwd captured at accept time (if still a directory).
+    // 3. Default new-shell directory (never untrusted OSC 7).
+    let cwd = if let Some(report_cwd) = resume.report_cwd.as_ref() {
+        if !is_valid_program_resume_cwd(report_cwd) || !std::path::Path::new(report_cwd).is_dir() {
+            return None;
+        }
+        Some(report_cwd.clone())
+    } else if let Some(process_cwd) = resume.process_cwd.as_ref() {
+        if is_valid_program_resume_cwd(process_cwd) && std::path::Path::new(process_cwd).is_dir() {
+            Some(process_cwd.clone())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let cmd = build_program_resume_command(&resume.argv, resume.is_first_process, default_shell);
+    Some((cmd, cwd))
+}
+
+/// Crash-loop guard for OSC 7577 restores: if a previous startup crashed while
+/// restoring program resume commands, skip executing resume commands once so
+/// the terminal does not crash-loop.
+struct ResumeAttemptGuard {
+    marker_path: Option<PathBuf>,
+}
+
+impl ResumeAttemptGuard {
+    fn begin(marker_path: PathBuf, has_resumes: bool) -> (Self, bool) {
+        if !has_resumes {
+            return (Self { marker_path: None }, false);
+        }
+        if marker_path.exists() {
+            let _ = std::fs::remove_file(&marker_path);
+            log::warn!(
+                "skipping OSC 7577 program resume after a previous restore did not finish cleanly"
+            );
+            return (Self { marker_path: None }, false);
+        }
+        if let Some(parent) = marker_path.parent() {
+            let _ = config::create_user_owned_dirs(parent);
+        }
+        let _ = write_private_file(&marker_path, b"in-progress\n");
+        (
+            Self {
+                marker_path: Some(marker_path),
+            },
+            true,
+        )
+    }
+}
+
+impl Drop for ResumeAttemptGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.marker_path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 // ---------- Restore ----------
 
 async fn spawn_panes_for_tab(
     root: &SavedPaneNode,
     content_dir: Option<&std::path::Path>,
+    allow_program_resume: bool,
 ) -> anyhow::Result<std::collections::HashMap<PaneId, Arc<dyn Pane>>> {
     let mux = Mux::get();
     let encoding = config::configuration().default_encoding;
+    let current_euid = unsafe { libc::geteuid() };
+    let is_elevated = mux::program_resume::is_current_process_elevated();
+    let default_shell = if allow_program_resume {
+        resolve_default_shell_for_resume()
+    } else {
+        String::new()
+    };
     let mut entries = Vec::new();
     collect_leaf_entries(root, &mut entries);
 
@@ -1274,21 +1589,66 @@ async fn spawn_panes_for_tab(
         let domain = mux
             .get_domain_by_name(&entry.domain_name)
             .ok_or_else(|| anyhow!("snapshot domain `{}` is not available", entry.domain_name))?;
-        let pane = domain
-            .spawn_pane(
-                &mux,
-                entry.size,
-                None,
-                cwd_for_restore(&entry.domain_name, entry.working_dir.as_ref()),
-                encoding,
-            )
-            .await
-            .with_context(|| {
-                format!(
-                    "spawn pane for snapshot pane {} in domain `{}`",
-                    entry.pane_id, entry.domain_name
+
+        let prepared_resume = if allow_program_resume {
+            entry.program_resume.as_ref().and_then(|resume| {
+                prepare_program_resume(
+                    &entry.domain_name,
+                    resume,
+                    current_euid,
+                    is_elevated,
+                    &default_shell,
                 )
-            })?;
+            })
+        } else {
+            None
+        };
+
+        let pane = if let Some((resume_cmd, resume_cwd)) = prepared_resume {
+            match domain
+                .spawn_pane(&mux, entry.size, Some(resume_cmd), resume_cwd, encoding)
+                .await
+            {
+                Ok(pane) => pane,
+                Err(err) => {
+                    log::warn!(
+                        "failed to resume OSC 7577 command for snapshot pane {}; falling back to shell: {err:#}",
+                        entry.pane_id
+                    );
+                    domain
+                        .spawn_pane(
+                            &mux,
+                            entry.size,
+                            None,
+                            cwd_for_restore(&entry.domain_name, entry.working_dir.as_ref()),
+                            encoding,
+                        )
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "spawn pane for snapshot pane {} in domain `{}`",
+                                entry.pane_id, entry.domain_name
+                            )
+                        })?
+                }
+            }
+        } else {
+            domain
+                .spawn_pane(
+                    &mux,
+                    entry.size,
+                    None,
+                    cwd_for_restore(&entry.domain_name, entry.working_dir.as_ref()),
+                    encoding,
+                )
+                .await
+                .with_context(|| {
+                    format!(
+                        "spawn pane for snapshot pane {} in domain `{}`",
+                        entry.pane_id, entry.domain_name
+                    )
+                })?
+        };
 
         // Best-effort: surface the previous session's scrollback above the
         // freshly spawned shell's prompt. Failure paths (sidecar missing,
@@ -1330,12 +1690,14 @@ async fn build_tabs_into_window(
     tabs: Vec<SavedTabSnapshot>,
     actual_size: Option<TerminalSize>,
     content_dir: Option<&std::path::Path>,
+    allow_program_resume: bool,
 ) -> anyhow::Result<()> {
     let mux = Mux::get();
     for saved_tab in tabs {
         let size = saved_tab.pane_tree.root_size().unwrap_or_default();
         let tab = Arc::new(Tab::new(&size));
-        let panes = spawn_panes_for_tab(&saved_tab.pane_tree, content_dir).await?;
+        let panes =
+            spawn_panes_for_tab(&saved_tab.pane_tree, content_dir, allow_program_resume).await?;
         let pane_tree = saved_tab.pane_tree.into_pane_node();
 
         tab.try_sync_with_pane_tree(size, pane_tree, |entry| {
@@ -1363,6 +1725,7 @@ async fn restore_window(
     snapshot: SavedWindowSnapshot,
     current_window_id: Option<MuxWindowId>,
     content_dir: Option<&std::path::Path>,
+    allow_program_resume: bool,
 ) -> anyhow::Result<MuxWindowId> {
     let mux = Mux::get();
     let SavedWindowSnapshot {
@@ -1393,7 +1756,14 @@ async fn restore_window(
             };
 
             // Spawn new tabs first to avoid a tab-less window flash.
-            build_tabs_into_window(window_id, tabs, actual_size, content_dir).await?;
+            build_tabs_into_window(
+                window_id,
+                tabs,
+                actual_size,
+                content_dir,
+                allow_program_resume,
+            )
+            .await?;
 
             // Now drop the originally-empty tabs.
             for old in existing_tab_ids {
@@ -1420,7 +1790,14 @@ async fn restore_window(
     let new_window_id = *builder;
 
     let result = async {
-        build_tabs_into_window(new_window_id, tabs, actual_size, content_dir).await?;
+        build_tabs_into_window(
+            new_window_id,
+            tabs,
+            actual_size,
+            content_dir,
+            allow_program_resume,
+        )
+        .await?;
 
         if let Some(mut window) = mux.get_window_mut(new_window_id) {
             if !window_title.is_empty() {
@@ -1471,12 +1848,16 @@ async fn restore_session(
     let content_dir = content_dir_path.as_deref();
 
     let focused_idx = windows.iter().position(|w| w.is_focused).unwrap_or(0);
+    let (_resume_guard, allow_program_resume) = ResumeAttemptGuard::begin(
+        resume_in_progress_file(),
+        session_has_program_resume(&windows),
+    );
 
     let mut restored_windows = 0;
     let mut focused_window_id = None;
     for (idx, window_snap) in windows.into_iter().enumerate() {
         let target = if idx == 0 { current_window_id } else { None };
-        match restore_window(window_snap, target, content_dir).await {
+        match restore_window(window_snap, target, content_dir, allow_program_resume).await {
             Ok(id) => {
                 restored_windows += 1;
                 if idx == focused_idx {
@@ -1541,8 +1922,13 @@ pub fn restore_previous_window_from_menu(current_window_id: Option<MuxWindowId>)
                     } else {
                         Some(content_root_dir().join(&closed.content_dir))
                     };
-                    restore_window(closed.window, reuse_target, content_dir_path.as_deref())
-                        .await?;
+                    restore_window(
+                        closed.window,
+                        reuse_target,
+                        content_dir_path.as_deref(),
+                        false,
+                    )
+                    .await?;
                     guard.restored();
                     // Consume the snapshot only on success: if restore failed
                     // (e.g. domain unavailable), keep the file so the user can
@@ -1657,6 +2043,7 @@ mod tests {
             is_zoomed_pane: false,
             workspace: "default".to_string(),
             content_ref: None,
+            program_resume: None,
         })
     }
 
@@ -2596,5 +2983,182 @@ mod tests {
         assert!(menu.contains("let guard = RestoringGuard::for_menu();"));
         let restored = menu.find(".await?;").unwrap();
         assert!(restored < menu.find("guard.restored();").unwrap());
+    }
+
+    #[test]
+    fn session_snapshot_file_is_written_0600_and_world_writable_strips_program_resume() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("last_session.json");
+        let euid = unsafe { libc::geteuid() };
+        let mut entry = match leaf(1) {
+            SavedPaneNode::Leaf(e) => e,
+            _ => unreachable!(),
+        };
+        entry.program_resume = Some(SavedProgramResume {
+            argv: vec!["nvim".into(), "-S".into(), "/tmp/s.vim".into()],
+            report_cwd: Some(dir.path().to_string_lossy().into_owned()),
+            process_cwd: None,
+            uid: euid,
+            is_first_process: false,
+        });
+        let session = SavedSession {
+            version: SNAPSHOT_VERSION,
+            content_dir: String::new(),
+            windows: vec![SavedWindowSnapshot {
+                active_tab_idx: 0,
+                window_title: "Resumable".into(),
+                is_focused: true,
+                tabs: vec![SavedTabSnapshot {
+                    title: "Editor".into(),
+                    pane_tree: SavedPaneNode::Leaf(entry),
+                }],
+            }],
+        };
+
+        write_json_atomic(&path, &session).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "last_session.json must be private (0600)");
+
+        // Private file preserves program_resume.
+        let loaded = load_session_from_path(&path).unwrap().unwrap();
+        let SavedPaneNode::Leaf(loaded_entry) = &loaded.windows[0].tabs[0].pane_tree else {
+            panic!("expected leaf");
+        };
+        assert_eq!(
+            loaded_entry.program_resume.as_ref().unwrap().argv,
+            vec!["nvim", "-S", "/tmp/s.vim"]
+        );
+
+        // World/group-writable file must strip program_resume while keeping layout.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
+        let loaded_untrusted = load_session_from_path(&path).unwrap().unwrap();
+        let SavedPaneNode::Leaf(stripped) = &loaded_untrusted.windows[0].tabs[0].pane_tree else {
+            panic!("expected leaf");
+        };
+        assert!(
+            stripped.program_resume.is_none(),
+            "writable-by-others snapshot must not execute saved resume commands"
+        );
+    }
+
+    #[test]
+    fn prepare_program_resume_enforces_uid_domain_cwd_and_argv_rules() {
+        let existing_dir = tempfile::tempdir().unwrap();
+        let existing_path = existing_dir.path().to_string_lossy().into_owned();
+        let missing_path = format!("{existing_path}/definitely-missing-subdir");
+
+        let base = SavedProgramResume {
+            argv: vec!["nvim".into(), "-S".into(), "/tmp/session.vim".into()],
+            report_cwd: Some(existing_path.clone()),
+            process_cwd: Some("/tmp".into()),
+            uid: 501,
+            is_first_process: false,
+        };
+
+        // Valid local record passes and prefers report_cwd.
+        let (_, cwd) = prepare_program_resume("local", &base, 501, false, "/bin/zsh")
+            .expect("valid resume must be accepted");
+        assert_eq!(cwd.as_deref(), Some(existing_path.as_str()));
+
+        // Elevated terminal, wrong UID, or non-local domain -> rejected.
+        assert!(prepare_program_resume("local", &base, 501, true, "/bin/zsh").is_none());
+        assert!(prepare_program_resume("local", &base, 502, false, "/bin/zsh").is_none());
+        assert!(prepare_program_resume("SSH:box", &base, 501, false, "/bin/zsh").is_none());
+
+        // Missing explicit report_cwd -> MUST NOT resume per spec.
+        let mut missing_report_cwd = base.clone();
+        missing_report_cwd.report_cwd = Some(missing_path.clone());
+        assert!(
+            prepare_program_resume("local", &missing_report_cwd, 501, false, "/bin/zsh").is_none()
+        );
+
+        // No report_cwd -> falls back to existing process_cwd, or None if missing.
+        let mut proc_cwd_only = base.clone();
+        proc_cwd_only.report_cwd = None;
+        proc_cwd_only.process_cwd = Some(existing_path.clone());
+        let (_, cwd) = prepare_program_resume("local", &proc_cwd_only, 501, false, "/bin/zsh")
+            .expect("process_cwd fallback");
+        assert_eq!(cwd.as_deref(), Some(existing_path.as_str()));
+
+        proc_cwd_only.process_cwd = Some(missing_path);
+        let (_, cwd) = prepare_program_resume("local", &proc_cwd_only, 501, false, "/bin/zsh")
+            .expect("missing process_cwd falls back to default dir");
+        assert_eq!(cwd, None);
+
+        // Relative argv[0] or control characters -> rejected.
+        let mut bad_argv = base.clone();
+        bad_argv.argv = vec!["./evil.sh".into()];
+        assert!(prepare_program_resume("local", &bad_argv, 501, false, "/bin/zsh").is_none());
+
+        bad_argv.argv = vec!["nvim".into(), "bad\narg".into()];
+        assert!(prepare_program_resume("local", &bad_argv, 501, false, "/bin/zsh").is_none());
+    }
+
+    #[test]
+    fn resume_command_prevents_shell_injection_and_blocks_builtins() {
+        for shell in ["/bin/zsh", "/bin/bash"] {
+            // 1. Shell metacharacters must arrive verbatim, never evaluated.
+            let argv = vec![
+                "/bin/echo".to_string(),
+                "$(uname)".to_string(),
+                "; id".to_string(),
+                "FOO=bar".to_string(),
+                String::new(),
+                "two words".to_string(),
+            ];
+            let cmd = build_program_resume_command(&argv, true, shell);
+            let prog = &cmd.get_argv()[0];
+            let args = &cmd.get_argv()[1..];
+            let output = std::process::Command::new(prog)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{} failed: {:?}", shell, output);
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                "$(uname) ; id FOO=bar  two words\n",
+                "metacharacters must not be evaluated by {shell}"
+            );
+
+            // 2. Shell builtin `eval` must NOT execute (exits 127).
+            let eval_argv = vec!["eval".to_string(), "echo pwned".to_string()];
+            let eval_cmd = build_program_resume_command(&eval_argv, true, shell);
+            let eval_out = std::process::Command::new(&eval_cmd.get_argv()[0])
+                .args(&eval_cmd.get_argv()[1..])
+                .output()
+                .unwrap();
+            assert_eq!(
+                eval_out.status.code(),
+                Some(127),
+                "builtin `eval` must be blocked in {shell}"
+            );
+            assert!(
+                !String::from_utf8_lossy(&eval_out.stdout).contains("pwned"),
+                "builtin `eval` ran in {}",
+                shell
+            );
+        }
+    }
+
+    #[test]
+    fn resume_attempt_guard_prevents_crash_loop_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("resume_in_progress");
+
+        // Normal run: creates marker, allows resume, removes marker on drop.
+        {
+            let (_guard, allow) = ResumeAttemptGuard::begin(marker.clone(), true);
+            assert!(allow);
+            assert!(marker.exists());
+        }
+        assert!(!marker.exists());
+
+        // Simulated crash: marker left behind -> next launch skips resume and clears marker.
+        write_private_file(&marker, b"in-progress\n").unwrap();
+        let (_guard, allow) = ResumeAttemptGuard::begin(marker.clone(), true);
+        assert!(!allow);
+        assert!(!marker.exists());
     }
 }

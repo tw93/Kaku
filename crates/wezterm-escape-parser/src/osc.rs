@@ -51,6 +51,7 @@ pub enum OperatingSystemCommand {
     RxvtExtension(Vec<String>),
     ConEmuProgress(Progress),
     ProgramStatus(ProgramStatus),
+    ProgramResume(ProgramResume),
 
     Unspecified(Vec<Vec<u8>>),
 }
@@ -377,6 +378,9 @@ impl OperatingSystemCommand {
             ProgramStatus => {
                 self::ProgramStatus::parse(osc).map(OperatingSystemCommand::ProgramStatus)
             }
+            ProgramResume => {
+                self::ProgramResume::parse(osc).map(OperatingSystemCommand::ProgramResume)
+            }
             ChangeColorNumber => Self::parse_change_color_number(osc),
             ResetColors => Self::parse_reset_colors(osc),
 
@@ -515,6 +519,8 @@ osc_entries!(
     ITermProprietary = "1337",
     /// See https://gist.github.com/mitchellh/7acae3abd8355c1c00287d67e96c913a
     ProgramStatus = "7501",
+    /// See https://www.superlogical.com/rex/docs/build/program-resume/
+    ProgramResume = "7577",
     /// Here the "Sun" suffix comes from the table in
     /// <https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h3-Miscellaneous>
     /// that lays out various window related escape sequences.
@@ -629,6 +635,7 @@ impl Display for OperatingSystemCommand {
             ConEmuProgress(Progress::SetIndeterminate) => write!(f, "9;4;3")?,
             ConEmuProgress(Progress::Paused) => write!(f, "9;4;4")?,
             ProgramStatus(status) => status.fmt(f)?,
+            ProgramResume(resume) => resume.fmt(f)?,
         };
         // Use the longer form ST as neovim doesn't like the BEL version
         write!(f, "\x1b\\")?;
@@ -1191,6 +1198,424 @@ impl Display for ProgramStatus {
             write!(f, ":msg={}", base64_encode(msg))?;
         }
         Ok(())
+    }
+}
+
+/// OSC 7577, the Program Resume Protocol: a program tells the terminal how
+/// to resume it after a restart, authenticated with a per-PTY token.
+/// <https://www.superlogical.com/rex/docs/build/program-resume/>
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProgramResume {
+    /// `7577;?` is reserved for future use; terminals MUST ignore it without
+    /// sending any reply.
+    Query,
+    /// A framed report ending with `:mac=<64 lowercase hex>`. Terminals MUST
+    /// verify `mac` (over `signed_body`) and `time` before looking at
+    /// `report`: MAC or time failures are ignored completely, while semantic
+    /// errors in `report` reject the report and clear records owned by
+    /// `owner_pid`.
+    Packet(ProgramResumePacket),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramResumePacket {
+    /// Exact raw body bytes before the final `:mac=`, used to verify
+    /// `SHA-256(signed_body + ":" + OSC7577_TOKEN) == mac`.
+    pub signed_body: String,
+    /// 32-byte SHA-256 MAC decoded from the trailing `mac=<64 lowercase hex>`.
+    pub mac: [u8; 32],
+    /// Positive Unix timestamp in seconds if a valid `time=` key was present
+    /// (and no `time=` key was malformed or conflicting). `None` means the
+    /// report MUST be ignored.
+    pub time: Option<u64>,
+    /// Owning process ID if a single valid positive `pid=` key fitting in a
+    /// POSIX `pid_t` (`1..=i32::MAX`) was present.
+    pub owner_pid: Option<u32>,
+    /// Strict semantic parse result of `signed_body`.
+    pub report: core::result::Result<ProgramResumeReport, ProgramResumeRejectReason>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProgramResumeAction {
+    /// Resume command (`argv[0]` is a bare command name or absolute path) and
+    /// optional absolute working directory (`cwd`).
+    Resume {
+        argv: Vec<String>,
+        cwd: Option<String>,
+    },
+    /// `clear=1`: remove the matching record for `pid`.
+    Clear,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramResumeReport {
+    pub pid: u32,
+    pub time: u64,
+    pub action: ProgramResumeAction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgramResumeRejectReason {
+    MalformedPair,
+    DuplicateKey,
+    MissingPid,
+    InvalidPid,
+    MissingTime,
+    InvalidTime,
+    MissingAction,
+    ConflictingAction,
+    InvalidClear,
+    InvalidArgv,
+    TooManyArgs,
+    InvalidCwd,
+    InvalidNeed,
+    UnsupportedNeed,
+    InvalidBase64,
+    InvalidUtf8,
+    ControlCharacter,
+}
+
+/// Maximum full OSC 7577 sequence length accepted by the parser (well above
+/// the spec minimum of 2048 bytes). Sequences longer than this cannot be
+/// verified and are ignored.
+pub const PROGRAM_RESUME_MAX_SEQUENCE: usize = 16384;
+
+/// Maximum number of elements in `argv` (well above the spec minimum of 64).
+pub const PROGRAM_RESUME_MAX_ARGV: usize = 256;
+
+const PROGRAM_RESUME_SUPPORTED_KEYS: &[&str] =
+    &["pid", "time", "mac", "argv", "cwd", "clear", "need"];
+
+/// Check whether a decoded string is free of OSC 7577 disallowed control
+/// characters (`U+0000..=U+001F`, `U+007F`, `U+0080..=U+009F`).
+pub fn is_valid_program_resume_text(s: &str) -> bool {
+    !s.chars()
+        .any(|c| matches!(c as u32, 0x00..=0x1F | 0x7F..=0x9F))
+}
+
+/// Check whether `arg0` is a valid OSC 7577 executable name: either a bare
+/// command name (not empty, not `.` or `..`, not starting with `-`, no `/`)
+/// or an absolute POSIX path (starts with `/`, not `/` or ending with `/`).
+pub fn is_valid_program_resume_argv0(arg0: &str) -> bool {
+    if arg0.is_empty() || !is_valid_program_resume_text(arg0) {
+        return false;
+    }
+    if arg0.contains('/') {
+        arg0.starts_with('/') && arg0.len() > 1 && !arg0.ends_with('/')
+    } else {
+        !arg0.starts_with('-') && arg0 != "." && arg0 != ".."
+    }
+}
+
+/// Check whether `cwd` is a valid OSC 7577 absolute working directory.
+pub fn is_valid_program_resume_cwd(cwd: &str) -> bool {
+    !cwd.is_empty() && cwd.starts_with('/') && is_valid_program_resume_text(cwd)
+}
+
+fn parse_program_resume_positive_u64(s: &str) -> Option<u64> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || !matches!(bytes[0], b'1'..=b'9') {
+        return None;
+    }
+    if !bytes[1..].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let val = s.parse::<u64>().ok()?;
+    if val > i64::MAX as u64 {
+        return None;
+    }
+    Some(val)
+}
+
+fn parse_program_resume_pid(s: &str) -> Option<u32> {
+    let val = parse_program_resume_positive_u64(s)?;
+    if val == 0 || val > i32::MAX as u64 {
+        return None;
+    }
+    Some(val as u32)
+}
+
+fn is_program_resume_key(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase())
+}
+
+fn is_program_resume_value(s: &str) -> bool {
+    s.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b',' | b'+' | b'/' | b'=' | b'-')
+    })
+}
+
+fn decode_program_resume_b64(
+    encoded: &str,
+) -> core::result::Result<String, ProgramResumeRejectReason> {
+    use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+
+    // Spec: "Padding is optional. An element that has padding MUST have the
+    // correct amount." `Indifferent` accepts partial padding like `YQ=`, so
+    // pick strict canonical padding whenever `=` appears and no padding
+    // otherwise.
+    let padding_mode = if encoded.contains('=') {
+        DecodePaddingMode::RequireCanonical
+    } else {
+        DecodePaddingMode::RequireNone
+    };
+    let bytes = GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        GeneralPurposeConfig::new().with_decode_padding_mode(padding_mode),
+    )
+    .decode(encoded)
+    .map_err(|_| ProgramResumeRejectReason::InvalidBase64)?;
+    let text = String::from_utf8(bytes).map_err(|_| ProgramResumeRejectReason::InvalidUtf8)?;
+    if !is_valid_program_resume_text(&text) {
+        return Err(ProgramResumeRejectReason::ControlCharacter);
+    }
+    Ok(text)
+}
+
+fn parse_program_resume_mac(mac_hex: &str) -> Option<[u8; 32]> {
+    if mac_hex.len() != 64
+        || !mac_hex
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    hex::decode_to_slice(mac_hex, &mut out).ok()?;
+    Some(out)
+}
+
+fn extract_program_resume_envelope_fields(signed_body: &str) -> (Option<u64>, Option<u32>) {
+    let mut time_val: Option<u64> = None;
+    let mut time_invalid = false;
+    let mut pid_val: Option<u32> = None;
+    let mut pid_count = 0usize;
+    let mut pid_invalid = false;
+
+    for pair in signed_body.split(':') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        match key {
+            "time" => match parse_program_resume_positive_u64(value) {
+                Some(t) => {
+                    if let Some(prev) = time_val {
+                        if prev != t {
+                            time_invalid = true;
+                        }
+                    } else {
+                        time_val = Some(t);
+                    }
+                }
+                None => time_invalid = true,
+            },
+            "pid" => {
+                pid_count += 1;
+                match parse_program_resume_pid(value) {
+                    Some(p) => pid_val = Some(p),
+                    None => pid_invalid = true,
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let time = if time_invalid { None } else { time_val };
+    let owner_pid = if pid_count == 1 && !pid_invalid {
+        pid_val
+    } else {
+        None
+    };
+    (time, owner_pid)
+}
+
+fn parse_program_resume_report(
+    signed_body: &str,
+) -> core::result::Result<ProgramResumeReport, ProgramResumeRejectReason> {
+    use alloc::collections::BTreeSet;
+
+    let mut seen_keys: BTreeSet<&str> = BTreeSet::new();
+    let mut pid: Option<&str> = None;
+    let mut time: Option<&str> = None;
+    let mut argv: Option<&str> = None;
+    let mut cwd: Option<&str> = None;
+    let mut clear: Option<&str> = None;
+    let mut need: Option<&str> = None;
+
+    for pair in signed_body.split(':') {
+        let Some((key, value)) = pair.split_once('=') else {
+            return Err(ProgramResumeRejectReason::MalformedPair);
+        };
+        if !is_program_resume_key(key) || !is_program_resume_value(value) {
+            return Err(ProgramResumeRejectReason::MalformedPair);
+        }
+        if key == "mac" || !seen_keys.insert(key) {
+            return Err(ProgramResumeRejectReason::DuplicateKey);
+        }
+        match key {
+            "pid" => pid = Some(value),
+            "time" => time = Some(value),
+            "argv" => argv = Some(value),
+            "cwd" => cwd = Some(value),
+            "clear" => clear = Some(value),
+            "need" => need = Some(value),
+            _ => {}
+        }
+    }
+
+    let pid = match pid {
+        Some(raw) => parse_program_resume_pid(raw).ok_or(ProgramResumeRejectReason::InvalidPid)?,
+        None => return Err(ProgramResumeRejectReason::MissingPid),
+    };
+    let time = match time {
+        Some(raw) => {
+            parse_program_resume_positive_u64(raw).ok_or(ProgramResumeRejectReason::InvalidTime)?
+        }
+        None => return Err(ProgramResumeRejectReason::MissingTime),
+    };
+
+    if let Some(need_raw) = need {
+        if need_raw.is_empty() {
+            return Err(ProgramResumeRejectReason::InvalidNeed);
+        }
+        for req_key in need_raw.split(',') {
+            if !is_program_resume_key(req_key) {
+                return Err(ProgramResumeRejectReason::InvalidNeed);
+            }
+            if !PROGRAM_RESUME_SUPPORTED_KEYS.contains(&req_key) {
+                return Err(ProgramResumeRejectReason::UnsupportedNeed);
+            }
+        }
+    }
+
+    let decoded_cwd = match cwd {
+        Some(raw) => {
+            if raw.is_empty() {
+                return Err(ProgramResumeRejectReason::InvalidCwd);
+            }
+            let dir = decode_program_resume_b64(raw)?;
+            if !is_valid_program_resume_cwd(&dir) {
+                return Err(ProgramResumeRejectReason::InvalidCwd);
+            }
+            Some(dir)
+        }
+        None => None,
+    };
+
+    let action = match (argv, clear) {
+        (Some(_), Some(_)) => return Err(ProgramResumeRejectReason::ConflictingAction),
+        (None, None) => return Err(ProgramResumeRejectReason::MissingAction),
+        (None, Some(raw)) => {
+            if raw != "1" {
+                return Err(ProgramResumeRejectReason::InvalidClear);
+            }
+            ProgramResumeAction::Clear
+        }
+        (Some(raw), None) => {
+            if raw.is_empty() {
+                return Err(ProgramResumeRejectReason::InvalidArgv);
+            }
+            let mut decoded_argv = Vec::new();
+            for (idx, elem) in raw.split(',').enumerate() {
+                if decoded_argv.len() >= PROGRAM_RESUME_MAX_ARGV {
+                    return Err(ProgramResumeRejectReason::TooManyArgs);
+                }
+                if elem.is_empty() {
+                    if idx == 0 {
+                        return Err(ProgramResumeRejectReason::InvalidArgv);
+                    }
+                    decoded_argv.push(String::new());
+                    continue;
+                }
+                let arg = decode_program_resume_b64(elem)?;
+                if idx == 0 && !is_valid_program_resume_argv0(&arg) {
+                    return Err(ProgramResumeRejectReason::InvalidArgv);
+                }
+                decoded_argv.push(arg);
+            }
+            if decoded_argv.is_empty() {
+                return Err(ProgramResumeRejectReason::InvalidArgv);
+            }
+            ProgramResumeAction::Resume {
+                argv: decoded_argv,
+                cwd: decoded_cwd,
+            }
+        }
+    };
+
+    Ok(ProgramResumeReport { pid, time, action })
+}
+
+impl ProgramResumeReport {
+    /// Encode this report's canonical body prior to `:mac=<hex>`.
+    pub fn encode_signed_body(&self) -> String {
+        let mut out = format!("pid={}:time={}", self.pid, self.time);
+        match &self.action {
+            ProgramResumeAction::Clear => {
+                out.push_str(":clear=1");
+            }
+            ProgramResumeAction::Resume { argv, cwd } => {
+                out.push_str(":argv=");
+                for (idx, arg) in argv.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    if !arg.is_empty() {
+                        out.push_str(&base64_encode(arg));
+                    }
+                }
+                if let Some(dir) = cwd {
+                    out.push_str(":cwd=");
+                    out.push_str(&base64_encode(dir));
+                }
+            }
+        }
+        out
+    }
+}
+
+impl ProgramResume {
+    fn parse(osc: &[&[u8]]) -> Result<Self> {
+        ensure!(osc.len() == 2, "wrong param count");
+        let body = osc[1];
+        if body == b"?" {
+            return Ok(Self::Query);
+        }
+        // `ESC ] 7577 ;` (7 bytes) plus a 2-byte ST (`ESC \`) frame the body.
+        ensure!(
+            body.len() + 9 <= PROGRAM_RESUME_MAX_SEQUENCE,
+            "program resume too long"
+        );
+        ensure!(body.is_ascii(), "program resume non-ascii");
+        let body_str = str::from_utf8(body)?;
+        let Some((signed_body, mac_hex)) = body_str.rsplit_once(":mac=") else {
+            bail!("program resume missing trailing mac");
+        };
+        ensure!(!signed_body.is_empty(), "program resume empty body");
+        let Some(mac) = parse_program_resume_mac(mac_hex) else {
+            bail!("program resume invalid mac");
+        };
+        let (time, owner_pid) = extract_program_resume_envelope_fields(signed_body);
+        let report = parse_program_resume_report(signed_body);
+        Ok(Self::Packet(ProgramResumePacket {
+            signed_body: signed_body.to_string(),
+            mac,
+            time,
+            owner_pid,
+            report,
+        }))
+    }
+}
+
+impl Display for ProgramResume {
+    fn fmt(&self, f: &mut Formatter) -> FmtResult {
+        write!(f, "7577;")?;
+        match self {
+            Self::Query => write!(f, "?"),
+            Self::Packet(packet) => {
+                write!(f, "{}:mac={}", packet.signed_body, hex::encode(packet.mac))
+            }
+        }
     }
 }
 
@@ -2182,6 +2607,255 @@ mod test {
                 ..
             })) if title == "ab"
         ));
+    }
+
+    #[test]
+    fn program_resume_valid_spec_examples_and_round_trip() {
+        // Reserved query `?` parses as Query and round-trips.
+        assert_eq!(
+            parse(&["7577", "?"], "\x1b]7577;?\x1b\\"),
+            OperatingSystemCommand::ProgramResume(ProgramResume::Query)
+        );
+
+        // Spec example 1: Neovim report
+        let nvim_body = "pid=74877:time=1795543200:argv=bnZpbQ==,LVM=,L2hvbWUvdXNlci8ubG9jYWwvc3RhdGUvbnZpbS9zZXNzaW9ucy84ZjJjMWQudmlt:mac=9dbb99bfb856749a87563839d7ce9062818d78cf25909db93f309e0cd3b1909b";
+        let nvim = parse(&["7577", nvim_body], &format!("\x1b]7577;{nvim_body}\x1b\\"));
+        let OperatingSystemCommand::ProgramResume(ProgramResume::Packet(pkt)) = nvim else {
+            panic!("expected ProgramResume packet");
+        };
+        assert_eq!(pkt.time, Some(1795543200));
+        assert_eq!(pkt.owner_pid, Some(74877));
+        let report = pkt.report.expect("valid nvim report");
+        assert_eq!(
+            report,
+            ProgramResumeReport {
+                pid: 74877,
+                time: 1795543200,
+                action: ProgramResumeAction::Resume {
+                    argv: vec![
+                        "nvim".into(),
+                        "-S".into(),
+                        "/home/user/.local/state/nvim/sessions/8f2c1d.vim".into(),
+                    ],
+                    cwd: None,
+                },
+            }
+        );
+        assert_eq!(report.encode_signed_body(), pkt.signed_body);
+
+        // Spec example 2: Neovim clear
+        let clear_body = "pid=74877:time=1795543200:clear=1:mac=c30603369f98fef581a4098be889175b0c74f0641e49f8b25f4326cb38f97c93";
+        let clear = parse(&["7577", clear_body], &format!("\x1b]7577;{clear_body}\x1b\\"));
+        let OperatingSystemCommand::ProgramResume(ProgramResume::Packet(pkt)) = clear else {
+            panic!("expected clear packet");
+        };
+        assert_eq!(
+            pkt.report,
+            Ok(ProgramResumeReport {
+                pid: 74877,
+                time: 1795543200,
+                action: ProgramResumeAction::Clear,
+            })
+        );
+        assert_eq!(pkt.report.unwrap().encode_signed_body(), pkt.signed_body);
+
+        // Spec example 3: lazygit with cwd
+        let lg_body = "pid=74877:time=1795543200:argv=bGF6eWdpdA==:cwd=L2hvbWUvdXNlci9zcmMvcHJvamVjdA==:mac=35cb909805c380336efd3689a125acc774a9dec8422a1d21492ebec06ca758e1";
+        let lg = parse(&["7577", lg_body], &format!("\x1b]7577;{lg_body}\x1b\\"));
+        let OperatingSystemCommand::ProgramResume(ProgramResume::Packet(pkt)) = lg else {
+            panic!("expected lazygit packet");
+        };
+        assert_eq!(
+            pkt.report,
+            Ok(ProgramResumeReport {
+                pid: 74877,
+                time: 1795543200,
+                action: ProgramResumeAction::Resume {
+                    argv: vec!["lazygit".into()],
+                    cwd: Some("/home/user/src/project".into()),
+                },
+            })
+        );
+
+        // Spec example 4: wrapper script, unpadded base64, empty non-first arg, unknown key, supported need
+        let mac = "a".repeat(64);
+        let body = format!(
+            "time=1795543200:future=abc:need=argv,cwd:argv=bnZpbQ,,LVM:cwd=L3RtcA:pid=90412:mac={mac}"
+        );
+        let OperatingSystemCommand::ProgramResume(ProgramResume::Packet(pkt)) =
+            OperatingSystemCommand::parse(&[b"7577", body.as_bytes()])
+        else {
+            panic!("expected packet");
+        };
+        assert_eq!(
+            pkt.report,
+            Ok(ProgramResumeReport {
+                pid: 90412,
+                time: 1795543200,
+                action: ProgramResumeAction::Resume {
+                    argv: vec!["nvim".into(), "".into(), "-S".into()],
+                    cwd: Some("/tmp".into()),
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn program_resume_ignored_and_rejected_cases() {
+        let mac = "a".repeat(64);
+
+        // Ignored at framing level (become Unspecified so mux never touches records):
+        // - no mac
+        // - mac not last
+        // - uppercase hex in mac
+        // - short mac
+        // - extra `;` parameter
+        // - over max sequence length
+        for bad in [
+            "pid=74877:time=1795543200:argv=bnZpbQ==".to_string(),
+            format!("mac={mac}:pid=74877:time=1795543200:argv=bnZpbQ=="),
+            format!("pid=74877:time=1795543200:argv=bnZpbQ==:mac={}", "A".repeat(64)),
+            "pid=74877:time=1795543200:argv=bnZpbQ==:mac=deadbeef".to_string(),
+            format!(":mac={mac}"),
+            format!(
+                "pid=74877:time=1795543200:argv={}:mac={mac}",
+                "QUFB".repeat(5000)
+            ),
+        ] {
+            assert!(
+                matches!(
+                    OperatingSystemCommand::parse(&[b"7577", bad.as_bytes()]),
+                    OperatingSystemCommand::Unspecified(_)
+                ),
+                "expected Unspecified for {bad}"
+            );
+        }
+        assert!(matches!(
+            OperatingSystemCommand::parse(&[
+                b"7577",
+                format!("pid=74877:time=1795543200:argv=bnZpbQ==:mac={mac}").as_bytes(),
+                b"extra"
+            ]),
+            OperatingSystemCommand::Unspecified(_)
+        ));
+
+        // Framed packet with missing or unrepresentable time -> time is None (ignored by mux)
+        for no_time in [
+            format!("pid=74877:argv=bnZpbQ==:mac={mac}"),
+            format!("pid=74877:time=0:argv=bnZpbQ==:mac={mac}"),
+            format!("pid=74877:time=99999999999999999999999:argv=bnZpbQ==:mac={mac}"),
+            format!("pid=74877:time=0123:argv=bnZpbQ==:mac={mac}"),
+        ] {
+            let OperatingSystemCommand::ProgramResume(ProgramResume::Packet(pkt)) =
+                OperatingSystemCommand::parse(&[b"7577", no_time.as_bytes()])
+            else {
+                panic!("expected packet for {no_time}");
+            };
+            assert_eq!(pkt.time, None, "expected no usable time for {no_time}");
+        }
+
+        // Authenticated semantic rejections (preserve owner_pid so mux clears its records):
+        let expect_reject = |body: &str, expected: ProgramResumeRejectReason| {
+            let full = format!("{body}:mac={mac}");
+            let OperatingSystemCommand::ProgramResume(ProgramResume::Packet(pkt)) =
+                OperatingSystemCommand::parse(&[b"7577", full.as_bytes()])
+            else {
+                panic!("expected packet for {body}");
+            };
+            assert_eq!(pkt.owner_pid, Some(74877), "owner_pid for {body}");
+            assert_eq!(pkt.report, Err(expected), "reason for {body}");
+        };
+
+        // Spec invalid reports table:
+        expect_reject(
+            "pid=74877:time=1795543200:argv=Li9ydW4uc2g=", // ./run.sh
+            ProgramResumeRejectReason::InvalidArgv,
+        );
+        expect_reject(
+            "pid=74877:time=1795543200:argv=bnZpbQ==:clear=1",
+            ProgramResumeRejectReason::ConflictingAction,
+        );
+        expect_reject(
+            "pid=74877:time=1795543200:argv=bnZpbQ==:cwd=cHJvamVjdA==", // project
+            ProgramResumeRejectReason::InvalidCwd,
+        );
+        expect_reject(
+            "pid=74877:time=1795543200:argv=bnZpbQ==:need=later",
+            ProgramResumeRejectReason::UnsupportedNeed,
+        );
+
+        // Additional strict rules:
+        expect_reject(
+            "pid=74877:time=1795543200:argv=",
+            ProgramResumeRejectReason::InvalidArgv,
+        );
+        expect_reject(
+            "pid=74877:time=1795543200:argv=,LVM=", // empty first arg
+            ProgramResumeRejectReason::InvalidArgv,
+        );
+        expect_reject(
+            "pid=74877:time=1795543200:argv=LW52aW0=", // -nvim
+            ProgramResumeRejectReason::InvalidArgv,
+        );
+        expect_reject(
+            "pid=74877:time=1795543200:argv=Lg==", // .
+            ProgramResumeRejectReason::InvalidArgv,
+        );
+        expect_reject(
+            "pid=74877:time=1795543200:argv=Li4=", // ..
+            ProgramResumeRejectReason::InvalidArgv,
+        );
+        expect_reject(
+            "pid=74877:time=1795543200:argv=Lw==", // /
+            ProgramResumeRejectReason::InvalidArgv,
+        );
+        expect_reject(
+            "pid=74877:time=1795543200:argv=L3Vzci9iaW4v", // /usr/bin/
+            ProgramResumeRejectReason::InvalidArgv,
+        );
+        expect_reject(
+            "pid=74877:time=1795543200:clear=0",
+            ProgramResumeRejectReason::InvalidClear,
+        );
+        expect_reject(
+            "pid=74877:time=1795543200",
+            ProgramResumeRejectReason::MissingAction,
+        );
+        expect_reject(
+            "pid=74877:time=1795543200:argv=bnZpbQ==:argv=bGF6eWdpdA==",
+            ProgramResumeRejectReason::DuplicateKey,
+        );
+        expect_reject(
+            "pid=74877:time=1795543200:mac=1234:argv=bnZpbQ==",
+            ProgramResumeRejectReason::DuplicateKey,
+        );
+        expect_reject(
+            "pid=74877:time=1795543200:badpair:argv=bnZpbQ==",
+            ProgramResumeRejectReason::MalformedPair,
+        );
+        expect_reject(
+            "pid=74877:time=1795543200:argv=YQ=", // wrong base64 padding (1 = instead of ==)
+            ProgramResumeRejectReason::InvalidBase64,
+        );
+        expect_reject(
+            "pid=74877:time=1795543200:argv=bnZpbQ==,YRti", // contains ESC (0x1b)
+            ProgramResumeRejectReason::ControlCharacter,
+        );
+        expect_reject(
+            "pid=74877:time=1795543200:argv=bnZpbQ==,YQo=", // contains newline (0x0a)
+            ProgramResumeRejectReason::ControlCharacter,
+        );
+        expect_reject(
+            "pid=74877:time=1795543200:argv=bnZpbQ==,/w==", // invalid UTF-8 (0xff)
+            ProgramResumeRejectReason::InvalidUtf8,
+        );
+        expect_reject(
+            &format!(
+                "pid=74877:time=1795543200:argv={}",
+                vec!["YQ=="; PROGRAM_RESUME_MAX_ARGV + 1].join(",")
+            ),
+            ProgramResumeRejectReason::TooManyArgs,
+        );
     }
 
     #[test]

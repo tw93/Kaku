@@ -755,6 +755,9 @@ impl GuiFrontEnd {
                 MuxNotification::PaneAdded(_) => {
                     crate::session_restore::mark_dirty();
                 }
+                MuxNotification::PaneProgramResumeChanged(_) => {
+                    crate::session_restore::mark_dirty();
+                }
                 MuxNotification::Alert {
                     pane_id: _,
                     alert: Alert::Bell | Alert::Progress(_) | Alert::ToastNotification { .. },

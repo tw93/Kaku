@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
+base64 = { workspace = true, features = ["std"] }
 bintree.workspace = true
 chrono.workspace = true
 config.workspace = true
@@ -19,6 +20,7 @@ encoding_rs.workspace = true
 fancy-regex.workspace = true
 filedescriptor.workspace = true
 finl_unicode.workspace = true
+getrandom.workspace = true
 hostname.workspace = true
 lazy_static.workspace = true
 libc.workspace = true
@@ -35,6 +37,7 @@ procinfo.workspace = true
 promise.workspace = true
 rangeset.workspace = true
 serde = {workspace=true, features = ["rc", "derive"]}
+sha2.workspace = true
 shell-words.workspace = true
 smol.workspace = true
 terminfo.workspace = true

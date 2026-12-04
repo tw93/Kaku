@@ -8,7 +8,7 @@ use wezterm_dynamic::{FromDynamic, ToDynamic};
 
 mod macos;
 
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "lua", derive(FromDynamic, ToDynamic))]
 pub enum LocalProcessStatus {
     Idle,
@@ -23,6 +23,18 @@ pub enum LocalProcessStatus {
     Parked,
     LockBlocked,
     Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    pub ppid: u32,
+    pub pgid: u32,
+    pub uid: u32,
+    pub start_time_sec: u64,
+    pub start_time_usec: u64,
+    pub status: LocalProcessStatus,
+    pub controlling_tty_dev: u32,
 }
 
 #[derive(Debug, Clone)]

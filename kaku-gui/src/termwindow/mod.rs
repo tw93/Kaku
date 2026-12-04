@@ -2907,6 +2907,7 @@ impl TermWindow {
                 MuxNotification::WorkspaceRenamed { .. }
                 | MuxNotification::WindowWorkspaceChanged(_)
                 | MuxNotification::ActiveWorkspaceChanged(_)
+                | MuxNotification::PaneProgramResumeChanged(_)
                 | MuxNotification::Empty
                 | MuxNotification::WindowCreated(_) => {}
             },
@@ -3238,6 +3239,7 @@ impl TermWindow {
                 | MuxNotification::WindowCreated(_)
                 | MuxNotification::ActiveWorkspaceChanged(_)
                 | MuxNotification::WorkspaceRenamed { .. }
+                | MuxNotification::PaneProgramResumeChanged(_)
                 | MuxNotification::Empty
                 | MuxNotification::WindowWorkspaceChanged(_) => {
                     return true;

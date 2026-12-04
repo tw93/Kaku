@@ -100,6 +100,8 @@ Option+Click moves the shell cursor within the current input line, including acr
 
 Kaku saves multi-tab and multi-pane window layouts automatically when you close or hide a window. Use **Shell > Restore Previous Window** or `Cmd + Option + Shift + T` to reopen the last saved layout. Kaku tolerates missing or corrupted snapshot files and simply reports that no snapshot is available.
 
+On app quit or restart with `restore_previous_session` enabled (the default), Kaku also supports the Program Resume Protocol (OSC 7577). Each local pane receives a unique random `OSC7577_TOKEN` in its environment; programs that report a valid SHA-256-authenticated resume command (verified against the pane token, timestamp window, and local process ownership) are relaunched in your login shell environment on the next startup. Unauthenticated terminal output and remote SSH sessions cannot register resume commands, and records are cleared when the program clears them or exits back to the shell.
+
 ## AppleScript
 
 Kaku ships a minimal AppleScript dictionary so it shows up in Script Editor and other automation tools. The exposed surface is intentionally small and read-only apart from `quit`.

@@ -103,6 +103,7 @@ pub(crate) fn action_changes_display(action: &Action) -> bool {
                 | OperatingSystemCommand::SetIconNameAndWindowTitle(_)
                 | OperatingSystemCommand::CurrentWorkingDirectory(_)
                 | OperatingSystemCommand::ConEmuProgress(_)
+                | OperatingSystemCommand::ProgramResume(_)
                 | OperatingSystemCommand::ITermProprietary(ITermProprietary::SetUserVar { .. })
         ),
         _ => true,
@@ -1266,6 +1267,13 @@ impl<'a> Performer<'a> {
             }
             OperatingSystemCommand::ProgramStatus(ProgramStatus::Report(report)) => {
                 self.program_status_report(report);
+            }
+            OperatingSystemCommand::ProgramResume(_) => {
+                // OSC 7577 is authenticated and stored per-pane in mux
+                // (`LocalPane::perform_actions`) where the secret per-PTY
+                // token lives. `7577;?` is reserved and MUST be ignored with
+                // no reply, and reports must never be cleared by terminal
+                // resets or prompt marks.
             }
         }
     }

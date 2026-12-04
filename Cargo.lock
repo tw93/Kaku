@@ -3990,6 +3990,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "bintree",
  "chrono",
  "config",
@@ -3999,6 +4000,7 @@ dependencies = [
  "fancy-regex",
  "filedescriptor",
  "finl_unicode",
+ "getrandom 0.3.4",
  "hostname",
  "k9",
  "lazy_static",
@@ -4016,6 +4018,7 @@ dependencies = [
  "promise",
  "rangeset",
  "serde",
+ "sha2 0.10.9",
  "shell-words",
  "smol",
  "terminfo",

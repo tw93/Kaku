@@ -88,6 +88,7 @@ pub mod domain;
 pub mod localpane;
 pub mod pane;
 pub mod pane_encoding;
+pub mod program_resume;
 pub mod renderable;
 pub mod ssh;
 pub mod ssh_agent;
@@ -107,6 +108,7 @@ pub enum MuxNotification {
     PaneOutput(PaneId),
     PaneAdded(PaneId),
     PaneRemoved(PaneId),
+    PaneProgramResumeChanged(PaneId),
     WindowCreated(WindowId),
     WindowRemoved(WindowId),
     WindowInvalidated(WindowId),

@@ -18,13 +18,14 @@ use rangeset::RangeSet;
 use smol::channel::{bounded, Receiver, TryRecvError};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::convert::TryInto;
+use std::convert::{TryFrom, TryInto};
 use std::io::{Result as IoResult, Write};
 use std::ops::Range;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use termwiz::escape::csi::{Sgr, CSI};
+use termwiz::escape::osc::{OperatingSystemCommand, ProgramResume};
 use termwiz::escape::{Action, DeviceControlMode};
 use termwiz::input::KeyboardEncoding;
 use termwiz::surface::{Line, SequenceNo};
@@ -144,6 +145,8 @@ pub struct LocalPane {
     foreground_proc: Mutex<Option<CachedForegroundProc>>,
     encoding: Arc<AtomicU8>,
     command_description: String,
+    program_resume: Arc<Mutex<crate::program_resume::ProgramResumeState>>,
+    program_resume_watcher_active: Arc<AtomicBool>,
 }
 
 #[async_trait(?Send)]
@@ -421,6 +424,7 @@ impl Pane for LocalPane {
     }
 
     fn perform_actions(&self, actions: Vec<termwiz::escape::Action>) {
+        self.handle_program_resume_actions(&actions);
         self.terminal.lock().perform_actions(actions)
     }
 
@@ -522,6 +526,24 @@ impl Pane for LocalPane {
             .lock()
             .program_status()
             .map(|state| state.as_str().to_string())
+    }
+
+    fn get_program_resume(
+        &self,
+        for_shutdown: bool,
+    ) -> Option<crate::program_resume::ProgramResumeSnapshot> {
+        #[cfg(unix)]
+        let fg_pgid = self
+            .pty
+            .lock()
+            .process_group_leader()
+            .and_then(|p| u32::try_from(p).ok())
+            .filter(|&p| p > 0);
+        #[cfg(not(unix))]
+        let fg_pgid = None;
+        self.program_resume
+            .lock()
+            .select_record_os(for_shutdown, fg_pgid)
     }
 
     fn palette(&self) -> ColorPalette {
@@ -1118,7 +1140,7 @@ fn split_child(
 impl LocalPane {
     pub fn new(
         pane_id: PaneId,
-        mut terminal: Terminal,
+        terminal: Terminal,
         process: Box<dyn Child + Send>,
         pty: Box<dyn MasterPty>,
         writer: Box<dyn Write + Send>,
@@ -1126,7 +1148,38 @@ impl LocalPane {
         encoding: Arc<AtomicU8>,
         command_description: String,
     ) -> Self {
+        Self::new_with_resume_token(
+            pane_id,
+            terminal,
+            process,
+            pty,
+            writer,
+            domain_id,
+            encoding,
+            command_description,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_resume_token(
+        pane_id: PaneId,
+        mut terminal: Terminal,
+        process: Box<dyn Child + Send>,
+        pty: Box<dyn MasterPty>,
+        writer: Box<dyn Write + Send>,
+        domain_id: DomainId,
+        encoding: Arc<AtomicU8>,
+        command_description: String,
+        resume_token: Option<crate::program_resume::ProgramResumeToken>,
+    ) -> Self {
         let (process, signaller, pid) = split_child(process);
+        #[cfg(unix)]
+        let tty_dev = crate::program_resume::tty_device_number(pty.tty_name().as_deref());
+        #[cfg(not(unix))]
+        let tty_dev = None;
+        let program_resume =
+            crate::program_resume::ProgramResumeState::new(resume_token, pid, tty_dev);
 
         terminal.set_device_control_handler(Box::new(LocalPaneDCSHandler {
             pane_id,
@@ -1154,7 +1207,77 @@ impl LocalPane {
             foreground_proc: Mutex::new(None),
             encoding,
             command_description,
+            program_resume: Arc::new(Mutex::new(program_resume)),
+            program_resume_watcher_active: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    fn handle_program_resume_actions(&self, actions: &[Action]) {
+        let mut any_changed = false;
+        let mut has_records = false;
+        for action in actions {
+            if let Action::OperatingSystemCommand(osc) = action {
+                if let OperatingSystemCommand::ProgramResume(ProgramResume::Packet(packet)) =
+                    osc.as_ref()
+                {
+                    let mut state = self.program_resume.lock();
+                    if state.handle_packet_os(packet).state_changed() {
+                        any_changed = true;
+                    }
+                    has_records = state.has_records();
+                }
+            }
+        }
+        if any_changed && Mux::try_get().is_some() {
+            Mux::notify_from_any_thread(MuxNotification::PaneProgramResumeChanged(self.pane_id));
+        }
+        if has_records {
+            self.ensure_program_resume_watcher();
+        }
+    }
+
+    fn ensure_program_resume_watcher(&self) {
+        if self
+            .program_resume_watcher_active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let state_weak = Arc::downgrade(&self.program_resume);
+        let active = Arc::clone(&self.program_resume_watcher_active);
+        let pane_id = self.pane_id;
+        smol::spawn(async move {
+            loop {
+                smol::Timer::after(Duration::from_secs(1)).await;
+                let Some(state) = state_weak.upgrade() else {
+                    active.store(false, Ordering::Release);
+                    break;
+                };
+                let (pruned, has_records) = {
+                    let mut guard = state.lock();
+                    let pruned = guard.prune_exited_os();
+                    (pruned, guard.has_records())
+                };
+                if pruned && Mux::try_get().is_some() {
+                    Mux::notify_from_any_thread(MuxNotification::PaneProgramResumeChanged(pane_id));
+                }
+                if !has_records {
+                    active.store(false, Ordering::Release);
+                    // Re-check once after releasing the flag so a concurrent
+                    // report cannot be left unwatched.
+                    if state.lock().has_records()
+                        && active
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        continue;
+                    }
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     #[cfg(unix)]
@@ -1427,6 +1550,10 @@ mod tests {
             foreground_proc: Mutex::new(None),
             encoding: Arc::new(AtomicU8::new(PaneEncoding::Utf8.to_u8())),
             command_description: String::new(),
+            program_resume: Arc::new(Mutex::new(
+                crate::program_resume::ProgramResumeState::disabled(),
+            )),
+            program_resume_watcher_active: Arc::new(AtomicBool::new(false)),
         };
         (pane, child)
     }
@@ -1532,5 +1659,145 @@ mod tests {
         assert_eq!(refreshed_tree.as_deref(), Some("/usr/bin/less"));
         assert_eq!(reused_tree, refreshed_tree);
         assert_eq!(same_tree_updated, tree_updated);
+    }
+
+    #[test]
+    fn local_domain_injects_unique_osc7577_token_and_clears_after_exit() {
+        use crate::domain::{Domain, LocalDomain};
+        use crate::Mux;
+
+        config::designate_this_as_the_main_thread();
+        promise::spawn::set_schedulers(Box::new(|_| {}), Box::new(|_| {}));
+        config::use_this_configuration(config::Config::default_config());
+        let domain: Arc<dyn Domain> = Arc::new(LocalDomain::new("local").unwrap());
+        let mux = Arc::new(Mux::new(Some(Arc::clone(&domain))));
+
+        let dir = std::env::temp_dir().join(format!(
+            "kaku-osc7577-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tok_a = dir.join("tok_a");
+        let tok_b = dir.join("tok_b");
+
+        let mut cmd_a = portable_pty::CommandBuilder::new("/bin/sh");
+        cmd_a.args([
+            "-c",
+            &format!("printf '%s' \"$OSC7577_TOKEN\" > {}", tok_a.display()),
+        ]);
+        let mut cmd_b = portable_pty::CommandBuilder::new("/bin/sh");
+        cmd_b.args([
+            "-c",
+            &format!("printf '%s' \"$OSC7577_TOKEN\" > {}", tok_b.display()),
+        ]);
+
+        let pane_a = smol::block_on(domain.spawn_pane(
+            &mux,
+            TerminalSize::default(),
+            Some(cmd_a),
+            None,
+            PaneEncoding::Utf8,
+        ))
+        .unwrap();
+        let pane_b = smol::block_on(domain.spawn_pane(
+            &mux,
+            TerminalSize::default(),
+            Some(cmd_b),
+            None,
+            PaneEncoding::Utf8,
+        ))
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (!tok_a.exists() || !tok_b.exists()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let a = std::fs::read_to_string(&tok_a).unwrap();
+        let b = std::fs::read_to_string(&tok_b).unwrap();
+        assert!((22..=64).contains(&a.len()), "token a len {}", a.len());
+        assert!((22..=64).contains(&b.len()), "token b len {}", b.len());
+        assert_ne!(a, b, "two panes must never share an OSC7577_TOKEN");
+        assert!(
+            !pane_a
+                .downcast_ref::<LocalPane>()
+                .unwrap()
+                .command_description
+                .contains(&a),
+            "command_description must never contain the token"
+        );
+        pane_a.kill();
+        pane_b.kill();
+
+        // Spawn a live child that reports a signed OSC 7577 record, verify
+        // acceptance, verify forged clear does not erase it, then exit the
+        // child and confirm the record is pruned after the grace period.
+        let tok_c = dir.join("tok_c");
+        let report_file = dir.join("report");
+        let mut cmd_c = portable_pty::CommandBuilder::new("/bin/sh");
+        cmd_c.args([
+            "-c",
+            &format!(
+                "printf '%s' \"$OSC7577_TOKEN\" > {} && \
+                 body=\"pid=$$:time=$(date +%s):argv=bnZpbQ==\" && \
+                 mac=$(printf '%s:%s' \"$body\" \"$OSC7577_TOKEN\" | shasum -a 256 | cut -c1-64) && \
+                 printf '\\033]7577;%s:mac=%s\\033\\\\' \"$body\" \"$mac\" > {} && \
+                 sleep 30",
+                tok_c.display(),
+                report_file.display()
+            ),
+        ]);
+        let pane_c = smol::block_on(domain.spawn_pane(
+            &mux,
+            TerminalSize::default(),
+            Some(cmd_c),
+            None,
+            PaneEncoding::Utf8,
+        ))
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (!report_file.exists()
+            || std::fs::metadata(&report_file)
+                .map(|m| m.len())
+                .unwrap_or(0)
+                == 0)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let seq = std::fs::read(&report_file).unwrap();
+        let mut parser = termwiz::escape::parser::Parser::new();
+        pane_c.perform_actions(parser.parse_as_vec(&seq));
+
+        let snap = pane_c
+            .get_program_resume(false)
+            .expect("signed OSC 7577 from live child must be accepted");
+        assert_eq!(snap.argv, vec!["nvim"]);
+        assert!(snap.is_first_process);
+
+        // Forged clear cannot erase the live record.
+        let forged = format!(
+            "\x1b]7577;pid=1:time=1795543200:clear=1:mac={}\x1b\\",
+            "0".repeat(64)
+        );
+        pane_c.perform_actions(parser.parse_as_vec(forged.as_bytes()));
+        assert!(pane_c.get_program_resume(false).is_some());
+
+        // Kill child so the owning process exits; live check immediately drops
+        // it and pruning past the grace window removes it permanently.
+        pane_c.kill();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pane_c.get_program_resume(false).is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            pane_c.get_program_resume(false).is_none(),
+            "exited child must not remain live"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
