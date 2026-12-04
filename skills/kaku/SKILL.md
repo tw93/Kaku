@@ -1,6 +1,6 @@
 ---
 name: kaku
-description: Drive Kaku panes from a coding agent running inside Kaku - split a pane for a dev server or tests, type into another pane, read its screen, and wait for another agent or command to finish. Use when TERM_PROGRAM is Kaku and WEZTERM_PANE is set. Not for other terminals.
+description: Drive Kaku panes from a coding agent running inside Kaku - split a pane for a dev server or tests, type into another pane, read its screen, wait for another agent or command to finish, and hand the user a command that needs their password or login. Use when TERM_PROGRAM is Kaku and WEZTERM_PANE is set. Not for other terminals.
 ---
 
 # Kaku for coding agents
@@ -30,6 +30,29 @@ kaku cli get-text --pane-id 3                                     # what is on s
 kaku cli get-text --pane-id 3 --start-line -200                   # with 200 rows of scrollback
 kaku cli list --format json                                       # every pane, its title, cwd and state
 ```
+
+## Hand the user a command that needs them
+
+When a command needs the user's password, a browser login or a confirmation, do not ask them to copy it or run it through your own shell: open it in a new tab, which Kaku focuses, and say in your own pane what to do there.
+
+Run it now; the user only types what it asks for, and the tab closes when it ends:
+
+```sh
+pane=$(kaku cli spawn --cwd "$PWD" -- sh -c 'gh auth login; echo "exit=$?" > /tmp/kaku-handoff')
+kaku cli wait --pane-id "$pane" --for exit --timeout 15m
+cat /tmp/kaku-handoff                                 # exit=0 when it worked
+kaku cli activate-pane --pane-id "$WEZTERM_PANE"      # back to your own tab
+```
+
+Or type it without running it, when the user should read it first:
+
+```sh
+pane=$(kaku cli spawn --cwd "$PWD")
+kaku cli send-text --pane-id "$pane" --no-paste 'sudo make install'   # no \r: the user presses Enter
+kaku cli get-text --pane-id "$pane" --start-line -50                  # after they say it is done
+```
+
+Never send the user's secret yourself, and never read it back from the screen into your output.
 
 ## Wait for another agent
 

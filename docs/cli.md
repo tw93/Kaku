@@ -109,9 +109,15 @@ kaku cli wait --pane-id 5 --for done,blocked --next --timeout 20m   # until that
 kaku cli events --for blocked                                       # a line each time a pane starts waiting on you
 ```
 
-[agent-skill.md](agent-skill.md) teaches a coding agent to use these commands. It is a skill file; to give it to Claude Code:
+The [kaku skill](../skills/kaku/SKILL.md) teaches a coding agent to use these commands, including handing you a command that needs your password or login in a new tab. Install it for Claude Code, Codex and other agents:
+
+```bash
+npx skills add tw93/Kaku --skill kaku
+```
+
+Or for Claude Code alone:
 
 ```bash
 mkdir -p ~/.claude/skills/kaku
-curl -fsSL https://raw.githubusercontent.com/tw93/Kaku/main/docs/agent-skill.md -o ~/.claude/skills/kaku/SKILL.md
+curl -fsSL https://raw.githubusercontent.com/tw93/Kaku/main/skills/kaku/SKILL.md -o ~/.claude/skills/kaku/SKILL.md
 ```
