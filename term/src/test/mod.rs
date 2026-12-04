@@ -2037,6 +2037,52 @@ fn program_resume_query_is_ignored_without_reply() {
 }
 
 #[test]
+fn last_command_output_zone_and_status_follow_osc_133() {
+    let mut term = TestTerm::new(10, 40, 100);
+
+    // Plain output without OSC 133 markers -> None.
+    term.print("plain text\r\n");
+    let zones = term.get_semantic_zones().unwrap();
+    assert_eq!(crate::last_command_output_zone(&zones), None);
+
+    // Command 1 produces two lines and exits 0; next prompt follows.
+    term.print("\x1b]133;A\x07$ \x1b]133;B\x07echo hi\r\n\x1b]133;C;\x07line1\r\nline2\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+    assert_eq!(term.get_last_command_status(), Some(0));
+    let zones = term.get_semantic_zones().unwrap();
+    let zone = crate::last_command_output_zone(&zones)
+        .expect("osc 133 present")
+        .expect("output zone present");
+    let lines: Vec<String> = (zone.start_y..=zone.end_y)
+        .map(|row| {
+            let phys = term.screen().stable_row_to_phys(row).unwrap();
+            term.screen().lines_in_phys_range(phys..phys + 1)[0]
+                .as_str()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(lines, vec!["line1", "line2"]);
+
+    // Command 2 produces NO output and exits 7: must NOT return Command 1's output!
+    term.print("false\r\n\x1b]133;C;\x07\x1b]133;D;7\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+    assert_eq!(term.get_last_command_status(), Some(7));
+    let zones = term.get_semantic_zones().unwrap();
+    assert_eq!(crate::last_command_output_zone(&zones), Some(None));
+
+    // Command 3 starts running (OSC 133;C clears previous exit status) and writes output.
+    term.print("build\r\n\x1b]133;C;\x07compiling...\r\n");
+    assert_eq!(term.get_last_command_status(), None);
+    let zones = term.get_semantic_zones().unwrap();
+    let zone = crate::last_command_output_zone(&zones)
+        .expect("osc 133 present")
+        .expect("live output present");
+    let phys = term.screen().stable_row_to_phys(zone.start_y).unwrap();
+    assert_eq!(
+        term.screen().lines_in_phys_range(phys..phys + 1)[0].as_str(),
+        "compiling..."
+    );
+}
+
+#[test]
 fn program_status_reports_notify_once_per_state() {
     let mut term = TestTerm::new(3, 20, 0);
     let alerts = RecordingAlerts::default();

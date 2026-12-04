@@ -107,6 +107,9 @@ Useful for integrating Kaku with AI tools or shell scripts that need to open pan
 ```bash
 kaku cli wait --pane-id 5 --for done,blocked --next --timeout 20m   # until that agent finishes or needs you
 kaku cli events --for blocked                                       # a line each time a pane starts waiting on you
+kaku cli handoff --timeout 15m -- gh auth login                     # open a tab for interactive login, return its exit code and focus back
+kaku cli handoff --type-only -- 'sudo make install'                 # type into a new tab without pressing Enter
+kaku cli get-text --pane-id 5 --last-command --json                 # last command's output and OSC 133 exit code
 ```
 
 The [kaku skill](../skills/kaku/SKILL.md) teaches a coding agent to use these commands, including handing you a command that needs your password or login in a new tab. Install it for Claude Code, Codex and other agents:

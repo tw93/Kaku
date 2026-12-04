@@ -1346,6 +1346,11 @@ impl Client {
         GetPaneRenderableDimensions,
         GetPaneRenderableDimensionsResponse
     );
+    rpc!(
+        get_last_command_output,
+        GetLastCommandOutput,
+        GetLastCommandOutputResponse
+    );
     rpc!(get_codec_version, GetCodecVersion, GetCodecVersionResponse);
     rpc!(get_tls_creds, GetTlsCreds = (), GetTlsCredsResponse);
     rpc!(

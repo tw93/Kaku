@@ -10,6 +10,7 @@ mod adjust_pane_size;
 mod events;
 mod get_pane_direction;
 mod get_text;
+mod handoff;
 mod kill_pane;
 mod list;
 mod list_clients;
@@ -119,6 +120,12 @@ Outputs the pane-id for the newly created pane on success"
     #[command(name = "send-text", rename_all = "kebab")]
     SendText(send_text::SendText),
 
+    /// Open a new tab to hand an interactive command (password, OAuth login,
+    /// confirmation) to the user, wait for it to finish, return its exit code,
+    /// and switch focus back to the caller pane.
+    #[command(name = "handoff", rename_all = "kebab", trailing_var_arg = true)]
+    Handoff(handoff::Handoff),
+
     /// Retrieves the textual content of a pane and output it to stdout
     #[command(name = "get-text", rename_all = "kebab")]
     GetText(get_text::GetText),
@@ -199,6 +206,7 @@ async fn run_cli_async(opts: &crate::Opt, cli: CliCommand) -> anyhow::Result<()>
         CliSubCommand::SplitPane(cmd) => cmd.run(client).await,
         CliSubCommand::SendText(cmd) => cmd.run(client).await,
         CliSubCommand::GetText(cmd) => cmd.run(client).await,
+        CliSubCommand::Handoff(cmd) => cmd.run(client, &crate::init_config(opts)?).await,
         CliSubCommand::Wait(cmd) => cmd.run(client).await,
         CliSubCommand::Events(cmd) => cmd.run(client).await,
         CliSubCommand::SpawnCommand(cmd) => cmd.run(client, &crate::init_config(opts)?).await,

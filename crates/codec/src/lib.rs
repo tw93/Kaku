@@ -449,7 +449,9 @@ macro_rules! pdu {
 /// older server cannot decode, so it would drop the whole connection.
 /// 47: PaneEntry gained program_status (OSC 7501) for `kaku cli wait`; an
 /// older peer would misread every pane entry after it.
-pub const CODEC_VERSION: usize = 47;
+/// 48: added GetLastCommandOutput / GetLastCommandOutputResponse (OSC 133)
+/// for `kaku cli get-text --last-command`.
+pub const CODEC_VERSION: usize = 48;
 
 // Defines the Pdu enum.
 // Each struct has an explicit identifying number.
@@ -510,6 +512,8 @@ pdu! {
     GetPaneDirection: 60,
     GetPaneDirectionResponse: 61,
     AdjustPaneSize: 62,
+    GetLastCommandOutput: 63,
+    GetLastCommandOutputResponse: 64,
 }
 
 impl Pdu {
@@ -910,6 +914,19 @@ pub struct GetPaneRenderableDimensionsResponse {
     pub pane_id: PaneId,
     pub cursor_position: StableCursorPosition,
     pub dimensions: RenderableDimensions,
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Debug)]
+pub struct GetLastCommandOutput {
+    pub pane_id: PaneId,
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Debug)]
+pub struct GetLastCommandOutputResponse {
+    pub pane_id: PaneId,
+    pub has_semantic_zones: bool,
+    pub lines: SerializedLines,
+    pub exit_status: Option<i32>,
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Debug)]

@@ -26,6 +26,8 @@ tail -n 80 /tmp/kaku-test.log
 
 ```sh
 kaku cli send-text --pane-id 3 --no-paste $'npm run migrate\r'   # \r presses Enter
+kaku cli get-text --pane-id 3 --last-command                      # output of the last command (OSC 133)
+kaku cli get-text --pane-id 3 --last-command --json               # {"output":"...","exit_code":0}
 kaku cli get-text --pane-id 3                                     # what is on screen now
 kaku cli get-text --pane-id 3 --start-line -200                   # with 200 rows of scrollback
 kaku cli list --format json                                       # every pane, its title, cwd and state
@@ -35,24 +37,23 @@ kaku cli list --format json                                       # every pane, 
 
 When a command needs the user's password, a browser login or a confirmation, do not ask them to copy it or run it through your own shell: open it in a new tab, which Kaku focuses, and say in your own pane what to do there.
 
-Run it now; the user only types what it asks for, and the tab closes when it ends:
+Run it now; the user only types what it asks for, the tab closes when it ends, focus returns to your pane, and `handoff` exits with the command's own exit code (2 on `--timeout`, 130 if the tab is closed early):
 
 ```sh
-pane=$(kaku cli spawn --cwd "$PWD" -- sh -c 'gh auth login; echo "exit=$?" > /tmp/kaku-handoff')
-kaku cli wait --pane-id "$pane" --for exit --timeout 15m
-cat /tmp/kaku-handoff                                 # exit=0 when it worked
-kaku cli activate-pane --pane-id "$WEZTERM_PANE"      # back to your own tab
+kaku cli handoff --timeout 15m -- gh auth login
+kaku cli handoff --lines 20 -- make deploy          # also print the last 20 lines of output
 ```
 
-Or type it without running it, when the user should read it first:
+Or type it without running it, when the user should read it first (prints the new pane id):
 
 ```sh
-pane=$(kaku cli spawn --cwd "$PWD")
-kaku cli send-text --pane-id "$pane" --no-paste 'sudo make install'   # no \r: the user presses Enter
-kaku cli get-text --pane-id "$pane" --start-line -50                  # after they say it is done
+pane=$(kaku cli handoff --type-only -- 'sudo make install')
+kaku cli get-text --pane-id "$pane" --last-command --json         # after they say it is done
 ```
 
-Never send the user's secret yourself, and never read it back from the screen into your output.
+On older Kaku releases without `handoff`, fall back to `pane=$(kaku cli spawn --cwd "$PWD" -- sh -c 'cmd; echo $? > /tmp/rc') && kaku cli wait --pane-id "$pane" --for exit && kaku cli activate-pane --pane-id "$WEZTERM_PANE"`.
+
+Never send the user's secret yourself, and never pass `--lines` or read the screen back when the command prints or prompts for a secret.
 
 ## Wait for another agent
 
