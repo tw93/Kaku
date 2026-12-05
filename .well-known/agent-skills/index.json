@@ -1,74 +1,17 @@
 {
-  "$schema": "https://kaku.fun/.well-known/agent-skills/index.json",
-  "version": "1.0",
-  "name": "kaku",
-  "title": "Kaku",
-  "description": "Capability index for Kaku, a modern Mac terminal that looks good, runs fast, and works with AI out of the box. Kaku is a local desktop application with no network API: every capability below is exercised through the local `kaku` command or the app itself, and each links to the markdown documentation that backs it.",
-  "homepage": "https://kaku.fun",
-  "documentation": "https://kaku.fun/llms.txt",
-  "repository": "https://github.com/tw93/Kaku",
-  "license": "MIT",
-  "platforms": ["macos"],
-  "interface": "local-cli",
-  "authentication": "none",
+  "$schema": "https://schemas.agentskills.io/discovery/0.2.0/schema.json",
   "skills": [
     {
-      "name": "install-kaku",
-      "description": "Install Kaku on macOS and verify the installation. Use the DMG from GitHub Releases, or `brew install --cask kaku`. Then run `kaku doctor` to check the app bundle, config directory, PATH, zsh/fish integration, and optional tools.",
-      "command": "brew install --cask kaku && kaku doctor",
-      "documentation": "https://kaku.fun/docs/index.md"
-    },
-    {
-      "name": "diagnose-kaku",
-      "description": "Diagnose a broken or misbehaving Kaku install. `kaku doctor` reports app bundle, config, PATH, shell integration, and optional tool health. If the `kaku` command is missing from the shell, run `/Applications/Kaku.app/Contents/MacOS/kaku init --update-only` then `exec zsh -l`.",
-      "command": "kaku doctor",
-      "documentation": "https://kaku.fun/docs/index.md"
-    },
-    {
-      "name": "configure-ai-assistant",
-      "description": "Configure Kaku Assistant to draft fixes for failed commands and turn plain language into commands. `kaku ai` opens the settings panel for Auth Type (API key or Codex CLI login), Base URL, Simple Model, Deep Model, and API key. Configure your own AI service. Kaku does not provide or relay it; see the privacy page for network details.",
-      "command": "kaku ai",
-      "documentation": "https://kaku.fun/docs/features.md"
-    },
-    {
-      "name": "configure-terminal",
-      "description": "Change Kaku settings: font, opacity, Smart Tab, close confirmation, shortcuts, and theme. `kaku config` opens the TUI; deeper changes go in `~/.config/kaku/kaku.lua`, which uses WezTerm's Lua configuration system.",
-      "command": "kaku config",
-      "documentation": "https://kaku.fun/docs/configuration.md"
-    },
-    {
-      "name": "customize-keybindings",
-      "description": "Look up or rebind Kaku shortcuts for windows, tabs, panes, shell editing, AI features, Lazygit, and Yazi. Append to `config.keys` in `~/.config/kaku/kaku.lua` rather than replacing it, so the defaults survive.",
-      "documentation": "https://kaku.fun/docs/keybindings.md"
-    },
-    {
-      "name": "script-kaku-panes",
-      "description": "Drive the Kaku multiplexer from scripts and external tools. `kaku cli split-pane` splits the current pane, `kaku cli handoff -- <cmd>` opens a tab for interactive logins or confirmations and returns the exit code and focus, `kaku cli get-text --last-command` reads the last OSC 133 command output, `kaku cli wait` and `events` track OSC 7501 agent state, and `kaku cli --help` lists every subcommand.",
-      "command": "kaku cli --help",
-      "documentation": "https://kaku.fun/docs/cli.md"
-    },
-    {
-      "name": "drive-kaku-from-coding-agent",
-      "description": "Install the official `kaku` skill so coding agents running inside Kaku (when `TERM_PROGRAM=Kaku` and `WEZTERM_PANE` is set) can split panes, hand off interactive commands with `kaku cli handoff`, read the last command's OSC 133 output with `kaku cli get-text --last-command`, and wait on other agents via OSC 7501.",
-      "command": "npx skills add tw93/Kaku --skill kaku",
-      "documentation": "https://raw.githubusercontent.com/tw93/Kaku/main/skills/kaku/SKILL.md"
-    },
-    {
-      "name": "chat-from-shell",
-      "description": "Open Kaku's AI chat from any shell with `kaku chat` (or `k`), sharing the same conversation and memory store as the in-app `Cmd + L` overlay. Supports one-shot prompts and the `/new`, `/resume`, `/clear`, `/status`, `/memory`, and `/exit` commands.",
-      "command": "kaku chat",
-      "documentation": "https://kaku.fun/docs/cli.md"
-    },
-    {
-      "name": "update-or-reset-kaku",
-      "description": "Upgrade Kaku in place with `kaku update`, or undo Kaku's changes to the shell with `kaku reset`, which removes Kaku-managed shell and tmux integration, git delta defaults, selected state, managed theme blocks, Kaku AI memory (`soul/` and `ai_chat_memory.md`), the AI chat onboarding flag, and `backups/` in `~/.config/kaku`, while preserving user-authored Lua.",
-      "command": "kaku update",
-      "documentation": "https://kaku.fun/docs/cli.md"
+      "name": "kaku",
+      "type": "skill-md",
+      "description": "Use when a coding agent is running inside Kaku on macOS (TERM_PROGRAM=Kaku and WEZTERM_PANE set) and needs to split a pane for a dev server or tests, hand off interactive logins or confirmations with `kaku cli handoff`, read the last OSC 133 command output with `kaku cli get-text --last-command`, wait on another agent via OSC 7501, or diagnose/configure Kaku with `kaku doctor` and `kaku config`. Skip for other terminals or non-macOS systems.",
+      "url": "/skills/kaku/SKILL.md",
+      "digest": "sha256:4b3d3499a733e3019d9ce2693521b92bbd3bedc37c264e39590523ce50b44e24",
+      "license": "MIT",
+      "homepage": "https://kaku.fun",
+      "repository": "https://github.com/tw93/Kaku",
+      "documentation": "https://kaku.fun/llms.txt",
+      "install": "npx skills add tw93/Kaku --skill kaku"
     }
-  ],
-  "notApplicable": [
-    "Windows and Linux: Kaku is macOS only and no date is promised.",
-    "Hosted terminals without a Mac: remote access requires Kaku running on your Mac. There is no public Kaku API, SDK, or MCP server.",
-    "Billing and accounts: Kaku is free, MIT licensed, and has no account system."
   ]
 }
