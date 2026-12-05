@@ -2501,3 +2501,215 @@ fn restored_history_stays_in_scrollback_while_the_alt_screen_is_active() {
     assert_eq!(term.cursor_pos().y, 0);
     assert_visible_contents(&term, file!(), line!(), &["tui", "", "", "", ""]);
 }
+
+/// Exhaustive bounded model check over every coalesced semantic-zone sequence
+/// of length 1..=7 (3,279 raw sequences): proves `last_command_output_zone`
+/// matches its declarative spec on every reachable shape.
+#[test]
+fn model_check_last_command_output_zone_all_small_sequences() {
+    use wezterm_cell::SemanticType;
+
+    let kinds = [
+        SemanticType::Prompt,
+        SemanticType::Input,
+        SemanticType::Output,
+    ];
+
+    for len in 1..=7usize {
+        let total = 3usize.pow(len as u32);
+        for mut code in 0..total {
+            // Build a coalesced zone list (adjacent identical types are merged,
+            // matching `TerminalState::get_semantic_zones`).
+            let mut zones: Vec<SemanticZone> = Vec::new();
+            for step in 0..len {
+                let kind = kinds[code % 3];
+                code /= 3;
+                if zones.last().is_some_and(|z| z.semantic_type == kind) {
+                    continue;
+                }
+                let y = step as StableRowIndex;
+                zones.push(SemanticZone {
+                    start_y: y,
+                    start_x: 0,
+                    end_y: y,
+                    end_x: 1,
+                    semantic_type: kind,
+                });
+            }
+
+            // Declarative reference spec:
+            // 1. No Prompt/Input anywhere -> None (no OSC 133 integration).
+            // 2. Trailing Output -> that running/latest command's Output.
+            // 3. Otherwise, strip the current live prompt (trailing Input*, Prompt*)
+            //    and inspect the zone right before it: Output -> that Output;
+            //    anything else (Input with empty output, or start of buffer) -> Some(None).
+            let has_osc133 = zones
+                .iter()
+                .any(|z| matches!(z.semantic_type, SemanticType::Prompt | SemanticType::Input));
+            let expected = if !has_osc133 {
+                None
+            } else if zones.last().unwrap().semantic_type == SemanticType::Output {
+                Some(Some(zones.last().unwrap()))
+            } else {
+                let mut trimmed = zones.as_slice();
+                while let Some((last, rest)) = trimmed.split_last() {
+                    if last.semantic_type == SemanticType::Input {
+                        trimmed = rest;
+                    } else {
+                        break;
+                    }
+                }
+                while let Some((last, rest)) = trimmed.split_last() {
+                    if last.semantic_type == SemanticType::Prompt {
+                        trimmed = rest;
+                    } else {
+                        break;
+                    }
+                }
+                match trimmed.last() {
+                    Some(z) if z.semantic_type == SemanticType::Output => Some(Some(z)),
+                    _ => Some(None),
+                }
+            };
+
+            let actual = crate::last_command_output_zone(&zones);
+            assert_eq!(actual, expected, "counterexample zones: {:?}", zones);
+            if let Some(Some(z)) = actual {
+                assert_eq!(z.semantic_type, SemanticType::Output);
+            }
+        }
+    }
+}
+
+/// Stateful randomized property test hammering `TerminalState` with mixed VT
+/// sequences, wide CJK/emoji, alt-screen switches, OSC 133 prompt/output marks,
+/// scrollback prepends, and extreme resizes (down to 1x1), verifying structural
+/// invariants after every step.
+#[test]
+fn prop_terminal_state_invariants_under_random_vt_and_resize() {
+    let mut seed: u64 = 0x1337_5017_5770_0004;
+    let mut next = || {
+        seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+
+    let payloads = [
+        "hello world\r\n",
+        "中文宽字符测试🚀\r\n",
+        "a\u{0301}b\u{0308}c\t\txyz",
+        "\x1b[2K\x1b[1A\x1b[1B",
+        "\x1b[2J\x1b[H",
+        "\x1b[3J",
+        "\x1b[1;3r\x1b[2S\x1b[2T\x1b[r",
+        "\x1b[3L\x1b[2M\x1b[4@\x1b[3P",
+        "\x1b[?1049hTUI screen\r\n",
+        "\x1b[?1049l",
+        "\x1b]133;A\x07$ \x1b]133;B\x07cmd\r\n\x1b]133;C;\x07out1\r\nout2\r\n\x1b]133;D;0\x07",
+        "\x1b]133;A\x07$ \x1b]133;B\x07false\r\n\x1b]133;C;\x07\x1b]133;D;1\x07",
+        "\x1b]7501;state=blocked:app=claude-code:kind=permission:msg=SGk=\x07",
+        "\x1b]7577;?\x07",
+        "\x1bc",
+    ];
+
+    for episode in 0..40 {
+        let init_rows = 2 + (next() as usize % 12);
+        let init_cols = 2 + (next() as usize % 30);
+        let mut term = TestTerm::new(init_rows, init_cols, 50);
+
+        for step in 0..50 {
+            match next() % 10 {
+                0..=6 => {
+                    let p = payloads[next() as usize % payloads.len()];
+                    term.print(p);
+                }
+                7 | 8 => {
+                    let rows = 1 + (next() as usize % 20);
+                    let cols = 1 + (next() as usize % 40);
+                    term.resize(TerminalSize {
+                        rows,
+                        cols,
+                        pixel_width: 0,
+                        pixel_height: 0,
+                        dpi: 0,
+                    });
+                }
+                _ => {
+                    term.prepend_primary_scrollback(restored(&["hist-a", "hist-b"]));
+                }
+            }
+
+            // Verify core TerminalState + Screen invariants after every step.
+            let screen = term.screen();
+            let phys_rows = screen.physical_rows;
+            let phys_cols = screen.physical_cols;
+            let cursor = term.cursor_pos();
+
+            assert!(
+                cursor.y >= 0 && (cursor.y as usize) < phys_rows,
+                "ep {episode} step {step}: cursor.y={} out of 0..{phys_rows}",
+                cursor.y
+            );
+            assert!(
+                cursor.x <= phys_cols,
+                "ep {episode} step {step}: cursor.x={} > phys_cols={phys_cols}",
+                cursor.x
+            );
+            assert!(
+                screen.scrollback_rows() >= phys_rows,
+                "ep {episode} step {step}: scrollback_rows={} < phys_rows={phys_rows}",
+                screen.scrollback_rows()
+            );
+
+            let top_stable = screen.phys_to_stable_row_index(0);
+            let bottom_stable = top_stable + screen.scrollback_rows() as StableRowIndex;
+            for visible_y in 0..phys_rows {
+                let phys = screen.phys_row(visible_y as VisibleRowIndex);
+                let stable = screen.phys_to_stable_row_index(phys);
+                assert_eq!(
+                    screen.stable_row_to_phys(stable),
+                    Some(phys),
+                    "ep {episode} step {step}: phys<->stable bijection broken at visible_y={visible_y}"
+                );
+            }
+
+            let zones = term.get_semantic_zones().unwrap();
+            for pair in zones.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                assert!(
+                    (a.start_y, a.start_x) <= (a.end_y, a.end_x),
+                    "ep {} step {}: inverted zone {:?}",
+                    episode,
+                    step,
+                    a
+                );
+                assert!(
+                    (a.end_y, a.end_x) <= (b.start_y, b.start_x),
+                    "ep {} step {}: overlapping/unordered zones {:?} vs {:?}",
+                    episode,
+                    step,
+                    a,
+                    b
+                );
+                assert_ne!(
+                    a.semantic_type, b.semantic_type,
+                    "ep {} step {}: unmerged adjacent zones {:?} vs {:?}",
+                    episode, step, a, b
+                );
+            }
+            for z in &zones {
+                assert!(
+                    z.start_y >= top_stable && z.end_y < bottom_stable,
+                    "ep {} step {}: zone {:?} outside [{}, {})",
+                    episode,
+                    step,
+                    z,
+                    top_stable,
+                    bottom_stable
+                );
+            }
+        }
+    }
+}

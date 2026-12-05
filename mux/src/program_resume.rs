@@ -864,4 +864,198 @@ mod tests {
         assert!(state.prune_exited(t_exit + Duration::from_secs(5), Duration::ZERO, &inspector));
         assert!(!state.has_records());
     }
+
+    /// Stateful randomized model check verifying all 5 OSC 7577 security and
+    /// lifetime invariants across 150 episodes x 40 adversarial transitions.
+    #[test]
+    fn model_check_program_resume_security_invariants() {
+        let mut seed: u64 = 0x7577_0000_cafe_0005;
+        let mut next = || {
+            seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+
+        for episode in 0..150 {
+            let token = ProgramResumeToken::generate().unwrap();
+            let other_token = ProgramResumeToken::generate().unwrap();
+            let mut inspector = MockInspector::new(501);
+            // Root shell (100), direct child (200), grandchild (201), sibling (202),
+            // foreign pane process (300), root-owned process (400).
+            inspector.add(proc_id(100, 1, 100, 501, 10, 42), Some("/Users/u"));
+            inspector.add(proc_id(200, 100, 200, 501, 20, 42), Some("/Users/u/a"));
+            inspector.add(proc_id(201, 200, 200, 501, 21, 42), Some("/Users/u/b"));
+            inspector.add(proc_id(202, 100, 202, 501, 22, 42), Some("/Users/u/c"));
+            inspector.add(proc_id(300, 999, 300, 501, 30, 99), Some("/Users/u/other"));
+            inspector.add(proc_id(400, 100, 400, 0, 40, 42), Some("/root"));
+
+            let mut now_secs = 1_795_543_200u64;
+            let mut now_inst = Instant::now();
+            let mut state = ProgramResumeState::new(Some(token.clone()), Some(100), Some(42));
+            let pids = [100u32, 200, 201, 202, 300, 400];
+
+            for step in 0..40 {
+                let pid = pids[next() as usize % pids.len()];
+                let action = next() % 11;
+                let before_keys: HashSet<u32> = state.records.keys().copied().collect();
+                let before_live = state.select_record(now_inst, false, Some(200), &inspector);
+
+                match action {
+                    0 | 1 => {
+                        // Valid signed resume report for `pid`.
+                        let body = format!("pid={}:time={}:argv=bnZpbQ==", pid, now_secs);
+                        let pkt = sign(&body, &token);
+                        state.handle_packet(&pkt, now_secs, now_inst, &inspector);
+                    }
+                    2 => {
+                        // Forged MAC -> MUST be Ignored with zero state change.
+                        let pkt = parse_packet(&format!(
+                            "pid={}:time={}:clear=1:mac={}",
+                            pid,
+                            now_secs,
+                            "0".repeat(64)
+                        ));
+                        let out = state.handle_packet(&pkt, now_secs, now_inst, &inspector);
+                        assert_eq!(out, HandleOutcome::Ignored, "ep {episode} step {step}");
+                        let after_keys: HashSet<u32> = state.records.keys().copied().collect();
+                        assert_eq!(before_keys, after_keys, "ep {episode} step {step}");
+                        assert_eq!(
+                            before_live,
+                            state.select_record(now_inst, false, Some(200), &inspector)
+                        );
+                    }
+                    3 => {
+                        // Cross-pane token -> MUST be Ignored with zero state change.
+                        let body = format!("pid={}:time={}:argv=bGF6eWdpdA==", pid, now_secs);
+                        let pkt = sign(&body, &other_token);
+                        let out = state.handle_packet(&pkt, now_secs, now_inst, &inspector);
+                        assert_eq!(out, HandleOutcome::Ignored, "ep {episode} step {step}");
+                        let after_keys: HashSet<u32> = state.records.keys().copied().collect();
+                        assert_eq!(before_keys, after_keys, "ep {episode} step {step}");
+                    }
+                    4 => {
+                        // Stale timestamp (>60s) -> MUST be Ignored with zero state change.
+                        let body = format!("pid={}:time={}:clear=1", pid, now_secs - 61);
+                        let pkt = sign(&body, &token);
+                        let out = state.handle_packet(&pkt, now_secs, now_inst, &inspector);
+                        assert_eq!(out, HandleOutcome::Ignored, "ep {episode} step {step}");
+                        let after_keys: HashSet<u32> = state.records.keys().copied().collect();
+                        assert_eq!(before_keys, after_keys, "ep {episode} step {step}");
+                    }
+                    5 => {
+                        // Authenticated invalid report (relative path) -> MUST remove ONLY `pid`!
+                        let body = format!("pid={}:time={}:argv=Li9ydW4uc2g=", pid, now_secs);
+                        let pkt = sign(&body, &token);
+                        let out = state.handle_packet(&pkt, now_secs, now_inst, &inspector);
+                        if !inspector.elevated
+                            && state
+                                .last_accepted_time
+                                .get(&pid)
+                                .is_none_or(|&prev| now_secs >= prev)
+                        {
+                            assert!(
+                                matches!(out, HandleOutcome::Rejected { .. }),
+                                "ep {} step {}: expected Rejected, got {:?}",
+                                episode,
+                                step,
+                                out
+                            );
+                            assert!(
+                                !state.records.contains_key(&pid),
+                                "ep {} step {}: rejected owner record must be removed",
+                                episode,
+                                step
+                            );
+                            for &other in &before_keys {
+                                if other != pid {
+                                    assert!(
+                                        state.records.contains_key(&other),
+                                        "ep {} step {}: rejection must not touch other pid {}",
+                                        episode,
+                                        step,
+                                        other
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    6 => {
+                        // Explicit clear=1
+                        let body = format!("pid={}:time={}:clear=1", pid, now_secs);
+                        let pkt = sign(&body, &token);
+                        state.handle_packet(&pkt, now_secs, now_inst, &inspector);
+                    }
+                    7 => {
+                        // Process exit or respawn with new start_time (PID reuse).
+                        if matches!(pid, 200..=202) {
+                            if inspector.identity(pid).is_some() {
+                                inspector.remove(pid);
+                            } else {
+                                let new_start = 1000 + step as u64;
+                                let ppid = if pid == 201 { 200 } else { 100 };
+                                inspector.add(
+                                    proc_id(pid, ppid, pid, 501, new_start, 42),
+                                    Some("/Users/u/respawn"),
+                                );
+                            }
+                        }
+                    }
+                    8 => {
+                        // Advance clock by 1..=3s.
+                        let delta = 1 + (next() % 3);
+                        now_secs += delta;
+                        now_inst += Duration::from_secs(delta);
+                        state.prune_exited(now_inst, PROGRAM_RESUME_EXIT_GRACE, &inspector);
+                    }
+                    9 => {
+                        // Toggle elevated status.
+                        inspector.elevated = !inspector.elevated;
+                    }
+                    _ => {
+                        now_secs += 1;
+                        now_inst += Duration::from_secs(1);
+                    }
+                }
+
+                // Universal invariants that MUST hold after EVERY transition:
+                // 1. Memory cap
+                assert!(state.records.len() <= MAX_RECORDS_PER_PANE);
+                // 2. Foreign (300) and wrong-UID (400) PIDs can NEVER enter records.
+                assert!(!state.records.contains_key(&300));
+                assert!(!state.records.contains_key(&400));
+                // 3. Elevated terminal NEVER yields a resume snapshot.
+                if inspector.elevated {
+                    assert!(state
+                        .select_record(now_inst, true, Some(200), &inspector)
+                        .is_none());
+                } else {
+                    // 4. Live selection always matches current UID and respects ancestor dominance
+                    // (if both live 200 and live 201 hold records, 201 must never beat 200).
+                    if let Some(snap) = state.select_record(now_inst, false, Some(200), &inspector)
+                    {
+                        assert_eq!(snap.uid, 501);
+                    }
+                    if state.records.contains_key(&200)
+                        && state.records.contains_key(&201)
+                        && inspector.identity(200).is_some()
+                        && inspector.identity(201).is_some()
+                        && is_record_alive(&state.records[&200], &inspector)
+                        && is_record_alive(&state.records[&201], &inspector)
+                        && !state.records.contains_key(&100)
+                        && !state.records.contains_key(&202)
+                    {
+                        let chosen = state
+                            .select_record(now_inst, false, Some(200), &inspector)
+                            .unwrap();
+                        assert_eq!(
+                            chosen.process_cwd, state.records[&200].process_cwd,
+                            "ep {episode} step {step}: ancestor 200 must beat descendant 201"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
