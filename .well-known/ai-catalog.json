@@ -1,0 +1,45 @@
+{
+  "specVersion": "1.0",
+  "host": {
+    "displayName": "Kaku",
+    "identifier": "did:web:kaku.fun"
+  },
+  "entries": [
+    {
+      "identifier": "urn:air:kaku.fun:llms",
+      "displayName": "Kaku Product Index (llms.txt)",
+      "type": "text/plain",
+      "url": "https://kaku.fun/llms.txt"
+    },
+    {
+      "identifier": "urn:air:kaku.fun:llms-full",
+      "displayName": "Kaku Full Docs (llms-full.txt)",
+      "type": "text/plain",
+      "url": "https://kaku.fun/llms-full.txt"
+    },
+    {
+      "identifier": "urn:air:kaku.fun:overview-md",
+      "displayName": "Kaku Markdown Overview",
+      "type": "text/markdown",
+      "url": "https://kaku.fun/index.md"
+    },
+    {
+      "identifier": "urn:air:kaku.fun:pricing-md",
+      "displayName": "Kaku Pricing & License (MIT)",
+      "type": "text/markdown",
+      "url": "https://kaku.fun/pricing.md"
+    },
+    {
+      "identifier": "urn:air:kaku.fun:agent-skills",
+      "displayName": "Kaku Agent Skills Index",
+      "type": "application/json",
+      "url": "https://kaku.fun/.well-known/agent-skills/index.json"
+    },
+    {
+      "identifier": "urn:air:kaku.fun:sitemap",
+      "displayName": "Kaku Sitemap",
+      "type": "application/xml",
+      "url": "https://kaku.fun/sitemap.xml"
+    }
+  ]
+}
