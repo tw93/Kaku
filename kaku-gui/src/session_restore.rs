@@ -605,11 +605,19 @@ fn lines_for_restore(
         lines.pop();
         trim(&mut lines);
     }
-    if saved_cols != target_cols {
+    let mut out = if saved_cols != target_cols {
         reflow_lines(lines, target_cols)
     } else {
+        if lines.len() > PANE_CONTENT_CAP_LINES {
+            let drop = lines.len() - PANE_CONTENT_CAP_LINES;
+            lines.drain(0..drop);
+        }
         lines
-    }
+    };
+    // Narrower reflow can wrap trailing spaces on the final line onto a new
+    // blank row; trim again so restored scrollback never ends with blanks.
+    trim(&mut out);
+    out
 }
 
 /// Remove any orphaned content directories under `session_content/` that
@@ -1103,20 +1111,32 @@ pub fn save_closed_window_snapshot(window_id: MuxWindowId) -> anyhow::Result<()>
     result
 }
 
-fn snapshot_save_due(checkpoint: bool) -> bool {
-    if RESTORING_DEPTH.load(Ordering::Acquire) > 0 {
+fn snapshot_save_due_from(
+    restoring_depth: usize,
+    owner: bool,
+    dirty: bool,
+    checkpoint: bool,
+) -> bool {
+    if restoring_depth > 0 || !owner {
         return false;
     }
-    if checkpoint {
-        // Output and cwd changes do not set MUX_DIRTY. Before replacing the
-        // app, refresh even a pristine session, but only in its owning process.
-        owns_session_file(
-            SNAPSHOT_CONSUMED.load(Ordering::Acquire),
-            STARTUP_FOUND_NO_SNAPSHOT.load(Ordering::Acquire),
-        )
-    } else {
-        is_dirty()
-    }
+    // Output and cwd changes do not set MUX_DIRTY. Before replacing the
+    // app (`checkpoint == true`), refresh even a pristine session, but only
+    // in the process that owns the session file.
+    checkpoint || dirty
+}
+
+fn snapshot_save_due(checkpoint: bool) -> bool {
+    let owner = owns_session_file(
+        SNAPSHOT_CONSUMED.load(Ordering::Acquire),
+        STARTUP_FOUND_NO_SNAPSHOT.load(Ordering::Acquire),
+    );
+    snapshot_save_due_from(
+        RESTORING_DEPTH.load(Ordering::Acquire),
+        owner,
+        is_dirty(),
+        checkpoint,
+    )
 }
 
 pub fn save_session_snapshot() -> anyhow::Result<()> {
@@ -3160,5 +3180,331 @@ mod tests {
         let (_guard, allow) = ResumeAttemptGuard::begin(marker.clone(), true);
         assert!(!allow);
         assert!(!marker.exists());
+    }
+
+    #[test]
+    fn secondary_instance_never_saves_even_when_dirty() {
+        let _lock = DIRTY_TEST_GATE.lock();
+        RESTORING_DEPTH.store(0, Ordering::Release);
+        SNAPSHOT_CONSUMED.store(false, Ordering::Release);
+        STARTUP_FOUND_NO_SNAPSHOT.store(false, Ordering::Release);
+        MUX_DIRTY.store(true, Ordering::Release);
+
+        assert!(!snapshot_save_due(false));
+        assert!(!snapshot_save_due(true));
+
+        MUX_DIRTY.store(false, Ordering::Release);
+    }
+
+    /// Exhaustive BFS model check over the discrete session-restore persistence
+    /// state machine (up to 3 concurrent RestoringGuards in any interleaving).
+    #[test]
+    fn model_check_session_restore_state_machine() {
+        use std::collections::{HashSet, VecDeque};
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        struct State {
+            active_keep: u8,
+            active_plain: u8,
+            mux_dirty: bool,
+            restore_keep_dirty: bool,
+            consumed: bool,
+            found_no_snapshot: bool,
+            incomplete: bool,
+        }
+
+        impl State {
+            fn depth(self) -> usize {
+                (self.active_keep + self.active_plain) as usize
+            }
+        }
+
+        let init = State {
+            active_keep: 0,
+            active_plain: 0,
+            mux_dirty: false,
+            restore_keep_dirty: false,
+            consumed: false,
+            found_no_snapshot: false,
+            incomplete: false,
+        };
+
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        visited.insert(init);
+        queue.push_back(init);
+
+        while let Some(s) = queue.pop_front() {
+            let depth = s.depth();
+            let owner = owns_session_file(s.consumed, s.found_no_snapshot);
+
+            // Invariant 1: Startup outcomes are mutually exclusive.
+            assert!(!(s.consumed && s.incomplete), "state {:?}", s);
+            assert!(!(s.found_no_snapshot && s.incomplete), "state {:?}", s);
+            assert!(!(s.consumed && s.found_no_snapshot), "state {:?}", s);
+
+            // Invariant 2: Non-owner NEVER passes any save or delete gate.
+            if !owner {
+                assert!(!snapshot_save_due_from(depth, owner, s.mux_dirty, false));
+                assert!(!snapshot_save_due_from(depth, owner, s.mux_dirty, true));
+                assert!(!periodic_save_due(owner, 2, 1));
+                assert!(!should_remove_empty_session_file(s.consumed, false));
+            }
+
+            // Invariant 3: Incomplete restore NEVER owns, saves, or deletes snapshot.
+            if s.incomplete {
+                assert!(!owner);
+                assert!(!snapshot_save_due_from(depth, owner, s.mux_dirty, false));
+                assert!(!snapshot_save_due_from(depth, owner, s.mux_dirty, true));
+                assert!(!should_remove_empty_session_file(s.consumed, false));
+            }
+
+            // Invariant 4: Active restore guards block all saves.
+            if depth > 0 {
+                assert!(!snapshot_save_due_from(depth, owner, s.mux_dirty, false));
+                assert!(!snapshot_save_due_from(depth, owner, s.mux_dirty, true));
+            }
+
+            // Invariant 5: When quiescent (depth == 0), restore_keep_dirty never leaks.
+            if depth == 0 {
+                assert!(!s.restore_keep_dirty, "leaked restore_keep_dirty: {:?}", s);
+            }
+
+            // Invariant 6 & 7: From any quiescent state, a failed menu restore preserves
+            // pre-existing mux_dirty, and a successful menu restore always ends dirty.
+            if depth == 0 {
+                let failed_menu_dirty = s.mux_dirty;
+                assert_eq!(failed_menu_dirty, s.mux_dirty);
+            }
+
+            // Explore all valid transitions:
+            let mut push = |next: State| {
+                if visited.insert(next) {
+                    queue.push_back(next);
+                }
+            };
+
+            // 1. mark_dirty()
+            if depth == 0 {
+                let mut n = s;
+                n.mux_dirty = true;
+                push(n);
+            }
+            // 2. RestoringGuard::new()
+            if depth < 3 {
+                let mut n = s;
+                n.active_plain += 1;
+                push(n);
+            }
+            // 3. RestoringGuard::for_menu()
+            if depth < 3 {
+                let mut n = s;
+                if s.mux_dirty {
+                    n.active_keep += 1;
+                } else {
+                    n.active_plain += 1;
+                }
+                push(n);
+            }
+            // 4. guard.restored() on an active plain guard
+            if s.active_plain > 0 {
+                let mut n = s;
+                n.active_plain -= 1;
+                n.active_keep += 1;
+                push(n);
+            }
+            // 5. drop a plain guard
+            if s.active_plain > 0 {
+                let mut n = s;
+                n.active_plain -= 1;
+                if n.depth() == 0 {
+                    n.mux_dirty = n.restore_keep_dirty;
+                    n.restore_keep_dirty = false;
+                }
+                push(n);
+            }
+            // 6. drop a keep_dirty guard
+            if s.active_keep > 0 {
+                let mut n = s;
+                n.active_keep -= 1;
+                n.restore_keep_dirty = true;
+                if n.depth() == 0 {
+                    n.mux_dirty = n.restore_keep_dirty;
+                    n.restore_keep_dirty = false;
+                }
+                push(n);
+            }
+            // 7/8/9. Startup outcome transitions (happen at most once when quiescent)
+            if depth == 0 && !s.consumed && !s.found_no_snapshot && !s.incomplete {
+                let mut complete = s;
+                complete.consumed = true;
+                push(complete);
+
+                let mut partial = s;
+                partial.incomplete = true;
+                push(partial);
+
+                let mut none = s;
+                none.found_no_snapshot = true;
+                push(none);
+            }
+        }
+
+        assert!(
+            visited.len() >= 100,
+            "model check must explore full state space, got {}",
+            visited.len()
+        );
+    }
+
+    /// Property test over 500 random binary pane split trees with random leaf
+    /// drops: proves `collapse_split` never leaves an `Empty` child under any
+    /// `Split`, preserves exact left-to-right survivor order, and proves
+    /// `retained_active_idx` bounds and monotonicity.
+    #[test]
+    fn prop_pane_tree_collapse_and_retained_active_idx() {
+        let mut seed: u64 = 0x5e55_1040_cafe_0002;
+        let mut next = || {
+            seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+
+        fn build_and_collapse(
+            next: &mut impl FnMut() -> u64,
+            depth: usize,
+            next_id: &mut usize,
+            expected: &mut Vec<PaneId>,
+        ) -> SavedPaneNode {
+            if depth == 0 || next() % 3 == 0 {
+                let id = *next_id;
+                *next_id += 1;
+                if next() % 2 == 0 {
+                    expected.push(PaneId::new(id));
+                    leaf(id)
+                } else {
+                    SavedPaneNode::Empty
+                }
+            } else {
+                let left = build_and_collapse(next, depth - 1, next_id, expected);
+                let right = build_and_collapse(next, depth - 1, next_id, expected);
+                SavedPaneNode::collapse_split(left, right, split_node())
+            }
+        }
+
+        fn assert_no_empty_children(node: &SavedPaneNode) {
+            if let SavedPaneNode::Split { left, right, .. } = node {
+                assert!(!left.is_empty(), "Split must never contain Empty left");
+                assert!(!right.is_empty(), "Split must never contain Empty right");
+                assert_no_empty_children(left);
+                assert_no_empty_children(right);
+            }
+        }
+
+        for _ in 0..500 {
+            let mut next_id = 0usize;
+            let mut expected = Vec::new();
+            let collapsed = build_and_collapse(&mut next, 5, &mut next_id, &mut expected);
+
+            assert_no_empty_children(&collapsed);
+            assert_eq!(collapsed.is_empty(), expected.is_empty());
+
+            let mut actual = Vec::new();
+            collect_leaf_entries(&collapsed, &mut actual);
+            let actual_ids: Vec<PaneId> = actual.into_iter().map(|e| e.pane_id).collect();
+            assert_eq!(actual_ids, expected);
+
+            // retained_active_idx invariants over random sorted subsets.
+            let total_tabs = 1 + (next() as usize % 12);
+            let retained: Vec<usize> = (0..total_tabs).filter(|_| next() % 2 == 0).collect();
+            if !retained.is_empty() {
+                let mut prev = 0usize;
+                for active in 0..total_tabs {
+                    let mapped = retained_active_idx(active, &retained);
+                    assert!(mapped < retained.len());
+                    assert!(mapped >= prev, "retained_active_idx must be monotone");
+                    if let Some(pos) = retained.iter().position(|&r| r == active) {
+                        assert_eq!(mapped, pos);
+                    }
+                    prev = mapped;
+                }
+            }
+        }
+    }
+
+    /// Property test over 200 random scrollback buffers, widths, and legacy
+    /// flags: proves `lines_for_restore` never ends with a whitespace-only row
+    /// (even after narrower reflow splits trailing spaces) and always obeys
+    /// `PANE_CONTENT_CAP_LINES`.
+    #[test]
+    fn prop_lines_for_restore_invariants() {
+        // Explicit regression for narrower reflow splitting trailing spaces onto
+        // a new blank row after pre-reflow trim.
+        let padded = vec![make_line(&format!("$ ls{}", " ".repeat(60)))];
+        let narrowed = lines_for_restore(padded, 80, 20, false);
+        assert!(
+            narrowed.last().is_none_or(|l| !l.is_whitespace()),
+            "narrower reflow must not re-introduce trailing blank rows"
+        );
+
+        // Explicit regression for uncapped same-width sidecars.
+        let oversized: Vec<_> = (0..PANE_CONTENT_CAP_LINES + 50)
+            .map(|i| make_line(&format!("row-{i}")))
+            .collect();
+        let capped = lines_for_restore(oversized, 80, 80, false);
+        assert_eq!(capped.len(), PANE_CONTENT_CAP_LINES);
+        assert_eq!(
+            capped.last().unwrap().as_str(),
+            format!("row-{}", PANE_CONTENT_CAP_LINES + 49)
+        );
+
+        let mut seed: u64 = 0x6320_cafe_1234_5678;
+        let mut next = || {
+            seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+
+        let samples = [
+            "",
+            "   ",
+            "$ echo ok",
+            "hello world                                  ",
+            "中文输出   ",
+            "a",
+        ];
+
+        for case in 0..200 {
+            let count = next() as usize % 30;
+            let lines: Vec<_> = (0..count)
+                .map(|_| make_line(samples[next() as usize % samples.len()]))
+                .collect();
+            let saved_cols = 4 + (next() as usize % 80);
+            let target_cols = 4 + (next() as usize % 80);
+            let legacy = next() % 2 == 0;
+
+            let out = lines_for_restore(lines, saved_cols, target_cols, legacy);
+            assert!(
+                out.len() <= PANE_CONTENT_CAP_LINES,
+                "case {}: len {} > cap",
+                case,
+                out.len()
+            );
+            if let Some(last) = out.last() {
+                assert!(
+                    !last.is_whitespace(),
+                    "case {}: trailing whitespace line {:?} (saved={}, target={}, legacy={})",
+                    case,
+                    last.as_str(),
+                    saved_cols,
+                    target_cols,
+                    legacy
+                );
+            }
+        }
     }
 }

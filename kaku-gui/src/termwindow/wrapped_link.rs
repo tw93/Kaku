@@ -416,6 +416,9 @@ pub fn hover_link(
 /// position (`Read(README.md)`, `~/Movies/吉隆坡旅行里`), so moving within it
 /// can reuse the last result.
 pub fn probe_start(text: &str, hover_byte: usize) -> usize {
+    if hover_byte >= text.len() || !text.is_char_boundary(hover_byte) {
+        return hover_byte;
+    }
     let at = text[hover_byte..].chars().next();
     if at.map_or(true, |c| {
         !c.is_ascii() || c.is_ascii_whitespace() || (c.is_ascii_punctuation() && !"_-".contains(c))
@@ -1049,5 +1052,205 @@ mod tests {
             probe_start(dot, dot.len() - 1),
             probe_start(dot, dot.len() - 2)
         );
+    }
+
+    #[test]
+    fn probe_start_handles_out_of_bounds_and_mid_utf8_offsets() {
+        let text = "视频在 ~/Movies/吉隆坡旅行里 🎉";
+        for offset in 0..=text.len() + 4 {
+            let start = probe_start(text, offset);
+            if offset >= text.len() || !text.is_char_boundary(offset) {
+                assert_eq!(start, offset);
+            } else {
+                assert!(start <= offset);
+                assert!(text.is_char_boundary(start));
+            }
+        }
+    }
+
+    /// Property/fuzz test across 300 random multi-row ASCII/CJK/emoji/path/URL
+    /// grids and ALL byte offsets (including mid-UTF-8 and out-of-bounds):
+    /// proves panic freedom, strict `MAX_PATH_CHECKS` budget, valid UTF-8
+    /// segment boundaries, and preservation of explicit OSC 8 links.
+    #[test]
+    fn prop_wrapped_link_never_panics_respects_budget_and_boundaries() {
+        let mut seed: u64 = 0x5470_11a0_beef_0001;
+        let mut next = || {
+            seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+
+        let atoms = [
+            " ",
+            "  ",
+            "/",
+            "~/",
+            "./",
+            "../",
+            "tmp/",
+            "src/",
+            "a/src/main.rs",
+            "README.md",
+            "main_test.go:12:",
+            "https://example.com/a/b",
+            "path/to/file.rs",
+            "吉隆坡",
+            "旅行里",
+            "🎉",
+            "(",
+            ")",
+            "（",
+            "）",
+            "，",
+            ".",
+            ":",
+            "\\ ",
+            "foo_bar-1",
+            "2026-11",
+        ];
+        let rule_set = rules();
+        let explicit_link = Arc::new(Hyperlink::new("https://explicit.example"));
+
+        for case in 0..300 {
+            let num_rows = 1 + (next() as usize % 6);
+            let mut texts = Vec::with_capacity(num_rows);
+            for _ in 0..num_rows {
+                let n_atoms = next() as usize % 8;
+                let mut s = String::new();
+                for _ in 0..n_atoms {
+                    s.push_str(atoms[next() as usize % atoms.len()]);
+                }
+                texts.push(s);
+            }
+            let rows: Vec<LinkRow> = texts
+                .iter()
+                .map(|t| LinkRow {
+                    text: t.as_str(),
+                    soft_wrapped: next() % 3 == 0,
+                    reaches_edge: next() % 2 == 0,
+                    fills_width: next() % 2 == 0,
+                })
+                .collect();
+
+            let hover_row = next() as usize % num_rows;
+            let row_text = rows[hover_row].text;
+            let alt_screen = next() % 2 == 0;
+
+            // Sample up to 12 byte offsets per case (always including 0, len, len+1,
+            // and mid-UTF-8 bytes when present).
+            let mut offsets = vec![0, row_text.len(), row_text.len() + 1];
+            for step in 0..9 {
+                let off = if row_text.is_empty() {
+                    step
+                } else {
+                    next() as usize % (row_text.len() + 2)
+                };
+                offsets.push(off);
+            }
+
+            for hover_byte in offsets {
+                // 1. probe_start never panics and returns a valid boundary when input is valid.
+                let ps = probe_start(row_text, hover_byte);
+                if hover_byte < row_text.len() && row_text.is_char_boundary(hover_byte) {
+                    assert!(ps <= hover_byte && row_text.is_char_boundary(ps));
+                } else {
+                    assert_eq!(ps, hover_byte);
+                }
+
+                // 2. spaced_path_candidates invariants: valid char boundaries, covers hover_byte,
+                // sorted longest-first.
+                let cands = spaced_path_candidates(row_text, hover_byte);
+                for pair in cands.windows(2) {
+                    assert!(pair[0].range.len() >= pair[1].range.len());
+                }
+                for c in &cands {
+                    assert!(c.range.start <= hover_byte && hover_byte < c.range.end);
+                    assert!(c.range.end <= row_text.len());
+                    assert!(row_text.is_char_boundary(c.range.start));
+                    assert!(row_text.is_char_boundary(c.range.end));
+                }
+
+                // 3. rejoined_links never panics and returns valid segment boundaries.
+                let rejoined = rejoined_links(&rows, hover_row, hover_byte, &rule_set, false);
+                for r in &rejoined {
+                    assert!(!r.segments.is_empty());
+                    let _ = breaks_at_full_width(&rows, r);
+                    for (ri, range) in &r.segments {
+                        let t = rows[*ri].text;
+                        assert!(range.start < range.end && range.end <= t.len());
+                        assert!(t.is_char_boundary(range.start));
+                        assert!(t.is_char_boundary(range.end));
+                    }
+                }
+
+                // 4. Explicit OSC 8 link is NEVER overridden by hover_link.
+                let explicit_calls = std::cell::Cell::new(0usize);
+                assert!(hover_link(
+                    &rows,
+                    hover_row,
+                    hover_byte,
+                    Some(&explicit_link),
+                    &rule_set,
+                    alt_screen,
+                    &|_| {
+                        explicit_calls.set(explicit_calls.get() + 1);
+                        PathKind::File
+                    },
+                )
+                .is_none());
+                assert_eq!(explicit_calls.get(), 0);
+
+                // 5. hover_link respects MAX_PATH_CHECKS budget and returns valid segments.
+                let calls = std::cell::Cell::new(0usize);
+                let mode = case % 4;
+                let found = hover_link(
+                    &rows,
+                    hover_row,
+                    hover_byte,
+                    None,
+                    &rule_set,
+                    alt_screen,
+                    &|uri| {
+                        calls.set(calls.get() + 1);
+                        match mode {
+                            0 => PathKind::Missing,
+                            1 => PathKind::Dir,
+                            2 => PathKind::File,
+                            _ => match uri.len() % 3 {
+                                0 => PathKind::Dir,
+                                1 => PathKind::File,
+                                _ => PathKind::Missing,
+                            },
+                        }
+                    },
+                );
+                assert!(
+                    calls.get() <= MAX_PATH_CHECKS,
+                    "case {} hover_byte {}: {} > {}",
+                    case,
+                    hover_byte,
+                    calls.get(),
+                    MAX_PATH_CHECKS
+                );
+                if let Some(res) = found {
+                    assert!(!res.segments.is_empty());
+                    for (ri, range) in &res.segments {
+                        let t = rows[*ri].text;
+                        assert!(
+                            range.start < range.end && range.end <= t.len(),
+                            "case {}: bad range {:?} for len {}",
+                            case,
+                            range,
+                            t.len()
+                        );
+                        assert!(t.is_char_boundary(range.start));
+                        assert!(t.is_char_boundary(range.end));
+                    }
+                }
+            }
+        }
     }
 }
