@@ -93,6 +93,7 @@ pub mod resize;
 mod selection;
 pub mod spawn;
 pub mod tab_rename;
+mod title_format;
 mod touch;
 pub mod webgpu;
 mod wrapped_link;
@@ -1196,6 +1197,9 @@ pub struct TermWindow {
     pending_output_invalidate: bool,
     status_update_queued: bool,
     title_update_queued: bool,
+    /// Inputs last passed to `format-tab-title` and `format-window-title`.
+    /// A matching pass skips both callbacks.
+    title_format_key: Option<title_format::TitleFormatKey>,
     cursor_blink_state: RefCell<ColorEase>,
     blink_state: RefCell<ColorEase>,
     rapid_blink_state: RefCell<ColorEase>,
@@ -1954,6 +1958,7 @@ impl TermWindow {
             pending_output_invalidate: false,
             status_update_queued: false,
             title_update_queued: false,
+            title_format_key: None,
             cursor_blink_state: RefCell::new(ColorEase::new(
                 config.cursor_blink_rate,
                 config.cursor_blink_ease_in,
@@ -3944,50 +3949,68 @@ impl TermWindow {
             Some(window) => window,
             _ => return,
         };
-        let tabs = self.get_tab_information();
-        let panes = self.get_pane_information();
-        let active_tab = tabs.iter().find(|t| t.is_active).cloned();
-        let active_pane = panes.iter().find(|p| p.is_active).cloned();
+        let num_tabs = window.len();
+        let key = self.capture_title_format_key(&window);
+        let inputs_changed = self.title_format_key.as_ref() != Some(&key);
 
-        let border = self.get_os_border();
-        let tab_bar_height = self.tab_bar_pixel_height().unwrap_or(0.);
-        let tab_bar_y = if self.config.tab_bar_at_bottom {
-            ((self.dimensions.pixel_height as f32) - (tab_bar_height + border.bottom.get() as f32))
-                .max(0.)
-        } else {
-            border.top.get() as f32
-        };
+        // Progress ticks and other alerts call this on every update. The
+        // callbacks serialize the whole config, so skip them when the values
+        // they read are unchanged. Agent title, menu state and tab-bar
+        // visibility still run below.
+        let formatted = if inputs_changed {
+            self.title_format_key = Some(key);
+            let tabs = self.get_tab_information();
+            let panes = self.get_pane_information();
+            let active_tab = tabs.iter().find(|t| t.is_active).cloned();
+            let active_pane = panes.iter().find(|p| p.is_active).cloned();
 
-        let new_tab_bar = TabBarState::new(
-            self.dimensions.pixel_width / self.render_metrics.cell_size.width.max(1) as usize,
-            self.mouse.tab_bar_mouse_column(
-                tab_bar_y,
-                tab_bar_height,
-                self.render_metrics.cell_size.width.max(1) as usize,
-                self.config.use_fancy_tab_bar,
-            ),
-            &tabs,
-            &panes,
-            self.layout_is_effective_fullscreen(),
-            self.config.resolved_palette.tab_bar.as_ref(),
-            &self.config,
-            &self.left_status,
-            &self.right_status,
-            self.touch_mode,
-        );
-        if new_tab_bar != self.tab_bar {
-            self.tab_bar = new_tab_bar;
-            self.invalidate_fancy_tab_bar();
-            self.invalidate_modal();
-            // A hidden tab bar draws nothing, so a title or progress change in
-            // it needs no repaint (#585). Showing the bar later relayouts and
-            // repaints through the visibility sync at the end of this function.
-            if self.show_tab_bar {
-                if let Some(window) = self.window.as_ref() {
-                    window.invalidate();
+            let border = self.get_os_border();
+            let tab_bar_height = self.tab_bar_pixel_height().unwrap_or(0.);
+            let tab_bar_y = if self.config.tab_bar_at_bottom {
+                ((self.dimensions.pixel_height as f32)
+                    - (tab_bar_height + border.bottom.get() as f32))
+                    .max(0.)
+            } else {
+                border.top.get() as f32
+            };
+
+            let new_tab_bar = TabBarState::new(
+                self.dimensions.pixel_width / self.render_metrics.cell_size.width.max(1) as usize,
+                self.mouse.tab_bar_mouse_column(
+                    tab_bar_y,
+                    tab_bar_height,
+                    self.render_metrics.cell_size.width.max(1) as usize,
+                    self.config.use_fancy_tab_bar,
+                ),
+                &tabs,
+                &panes,
+                self.layout_is_effective_fullscreen(),
+                self.config.resolved_palette.tab_bar.as_ref(),
+                &self.config,
+                &self.left_status,
+                &self.right_status,
+                self.touch_mode,
+            );
+            if new_tab_bar != self.tab_bar {
+                self.tab_bar = new_tab_bar;
+                self.invalidate_fancy_tab_bar();
+                self.invalidate_modal();
+                // A hidden tab bar draws nothing, so a title or progress change in
+                // it needs no repaint (#585). Showing the bar later relayouts and
+                // repaints through the visibility sync at the end of this function.
+                if self.show_tab_bar {
+                    if let Some(window) = self.window.as_ref() {
+                        window.invalidate();
+                    }
                 }
             }
-        }
+            Some((tabs, panes, active_tab, active_pane))
+        } else {
+            log::trace!(
+                "title inputs unchanged; skipping format-tab-title and format-window-title"
+            );
+            None
+        };
 
         let agent_title = self.active_agent_title();
         if agent_title != self.agent_title {
@@ -3997,13 +4020,45 @@ impl TermWindow {
             }
         }
 
-        let num_tabs = window.len();
         if num_tabs == 0 {
             return;
         }
         drop(window);
         self.sync_window_menu_states();
 
+        let title = formatted.map(|(tabs, panes, active_tab, active_pane)| {
+            self.format_window_title(num_tabs, tabs, panes, active_tab, active_pane)
+        });
+
+        if let Some(window) = self.window.as_ref().cloned() {
+            if let Some(title) = title {
+                if title != self.last_window_title {
+                    self.last_window_title = title.clone();
+                    window.set_title(&title);
+                }
+            }
+
+            // If the number of tabs changed and caused the tab bar to
+            // hide/show, then we'll need to resize things. We only update
+            // what's needed for tab bar visibility to avoid the stutter
+            // caused by a full config_was_reloaded() call.
+            if self.sync_tab_bar_visibility_for_window_state("update_title:sync_tab_bar") {
+                let dimensions = self.dimensions;
+                self.apply_dimensions(&dimensions, None, &window, true);
+                window.invalidate();
+            }
+        }
+        self.schedule_next_status_update();
+    }
+
+    fn format_window_title(
+        &self,
+        num_tabs: usize,
+        tabs: Vec<TabInformation>,
+        panes: Vec<PaneInformation>,
+        active_tab: Option<TabInformation>,
+        active_pane: Option<PaneInformation>,
+    ) -> String {
         let title = match config::run_immediate_with_lua_config(|lua| {
             if let Some(lua) = lua {
                 let tabs = lua.create_sequence_from(tabs.clone().into_iter())?;
@@ -4037,7 +4092,7 @@ impl TermWindow {
             }
         };
 
-        let title = match title {
+        match title {
             Some(title) => title,
             None => {
                 if let (Some(pos), Some(tab)) = (active_pane, active_tab) {
@@ -4056,25 +4111,7 @@ impl TermWindow {
                     "".to_string()
                 }
             }
-        };
-
-        if let Some(window) = self.window.as_ref().cloned() {
-            if title != self.last_window_title {
-                self.last_window_title = title.clone();
-                window.set_title(&title);
-            }
-
-            // If the number of tabs changed and caused the tab bar to
-            // hide/show, then we'll need to resize things. We only update
-            // what's needed for tab bar visibility to avoid the stutter
-            // caused by a full config_was_reloaded() call.
-            if self.sync_tab_bar_visibility_for_window_state("update_title:sync_tab_bar") {
-                let dimensions = self.dimensions;
-                self.apply_dimensions(&dimensions, None, &window, true);
-                window.invalidate();
-            }
         }
-        self.schedule_next_status_update();
     }
 
     fn schedule_next_status_update(&mut self) {
