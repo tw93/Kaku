@@ -1,16 +1,22 @@
 // Run with node --test; Playwright is a test-only dependency supplied by CI.
-const { test, before, after } = require('node:test');
+const { test, describe, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { chromium } = require('playwright');
 const root = path.resolve(__dirname, '../../..');
+const htmlTemplate = fs.readFileSync(process.env.KAKU_WEB_SOURCE || path.join(root, 'crates/kaku-remote/assets/web/index.html'), 'utf8')
+  .replace('term.registerLinkProvider({', 'term.registerLinkProvider(window.testLinkProvider = {')
+  .replace(/\}\)\(\);\s*<\/script>/, 'window.probe = {term, handle, attach, openPast, onHistory, pastScroll, sendFile, sendFiles, sendOnce, snapshots, download, get desktop() { return desktop; }, get webgl() { return webgl; }};\n})();\n</script>');
 let browser;
 const launchOptions = (args = []) => ({ args,
   ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE } : {}) });
 // Headless Chromium on a Mac gives WebGL2 only on Metal and with its GPU
 // blocklist off; without these the WebGL tests skip.
 const GPU_ARGS = ['--use-angle=metal', '--enable-gpu', '--ignore-gpu-blocklist'];
+// Every test opens its own isolated page and intercepts localhost:9988 in-page,
+// so running up to 3 concurrently uses the 3-vCPU CI runner without shared state.
+describe('kaku web terminal', { concurrency: 3 }, () => {
 // Most tests read the DOM renderer's rows, so this browser has no WebGL and
 // also covers the page's fallback; the WebGL test launches its own.
 before(async () => {
@@ -47,12 +53,9 @@ async function page(t, hash = '#t=fixture', options = {}, context = browser) {
     }
     window.WebSocket = Socket;
   });
-  const html = fs.readFileSync(process.env.KAKU_WEB_SOURCE || path.join(root, 'crates/kaku-remote/assets/web/index.html'), 'utf8')
-    .replace('term.registerLinkProvider({', 'term.registerLinkProvider(window.testLinkProvider = {')
-    .replace(/\}\)\(\);\s*<\/script>/, 'window.probe = {term, handle, attach, openPast, onHistory, pastScroll, sendFile, sendFiles, sendOnce, snapshots, download, get desktop() { return desktop; }, get webgl() { return webgl; }};\n})();\n</script>');
   await p.route('http://localhost:9988/**', route => {
     const name = new URL(route.request().url()).pathname.split('/').pop();
-    if (!name) return route.fulfill({ contentType: 'text/html', body: html });
+    if (!name) return route.fulfill({ contentType: 'text/html', body: htmlTemplate });
     const file = path.join(root, 'crates/kaku-remote/assets/web', name);
     return fs.existsSync(file) ? route.fulfill({ path: file }) : route.fulfill({ status: 404, body: '' });
   });
@@ -4015,4 +4018,5 @@ test('a phone raises the keyboard from the key row and a tap on the terminal is 
   const at = await p.evaluate(() => [document.querySelector('#keys .keyboard').getBoundingClientRect().left, document.querySelector('#keys').getBoundingClientRect().left]);
   assert.ok(at[0] - at[1] < 12, JSON.stringify(at));
   assert.deepEqual(errors, []);
+});
 });

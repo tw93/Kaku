@@ -46,7 +46,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: checks-${{ github.workflow }}-${{ github.ref }}
+  # Cancel superseded PR runs; never cancel main pushes so every commit keeps its run.
+  group: checks-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
 # Fast correctness gates that run on every push. Release-shaped build
@@ -127,9 +128,7 @@ jobs:
         uses: taiki-e/install-action@f092c064826410a38929a5791d2c0225b94432fe # nextest
 
       - name: Run tests
-        run: |
-          cargo nextest run --locked -E 'not test(shapecache::test::ligatures_jetbrains)'
-          cargo nextest run --locked -p wezterm-escape-parser
+        run: cargo nextest run --locked -E 'not test(shapecache::test::ligatures_jetbrains)'
 
   relay-check:
     name: Relay Build
@@ -244,6 +243,9 @@ jobs:
           python3 scripts/check_incidents.py
 
       - name: Shell integration smoke tests
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
           set -euo pipefail
           command -v fish >/dev/null || brew install fish
@@ -277,6 +279,9 @@ jobs:
           done
 
       - name: Startup measurement harness tests
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
           if ! command -v hyperfine >/dev/null 2>&1; then
             brew install hyperfine
@@ -284,6 +289,9 @@ jobs:
           bash scripts/test_startup.sh
 
       - name: Shell script lint (shellcheck)
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
           set -euo pipefail
           if ! command -v shellcheck >/dev/null 2>&1; then
@@ -307,6 +315,14 @@ jobs:
       - name: Startup script lint
         run: shellcheck scripts/measure_startup_kaku.sh scripts/bench_startup.sh scripts/check_startup_budget.sh scripts/test_startup.sh
 
+      - name: Cache Playwright and Chromium
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/kaku-browser
+            ~/Library/Caches/ms-playwright
+          key: playwright-${{ runner.os }}-1.48.2
+
       # The browser tests read only crates/kaku-remote/assets/web, so they run
       # last in this job instead of after the Rust tests, where a failure no
       # longer hides the checks above; they stay on macOS for the WebGL and
@@ -315,6 +331,8 @@ jobs:
         env:
           NODE_PATH: ${{ runner.temp }}/kaku-browser/node_modules
         run: |
-          npm install --prefix "$RUNNER_TEMP/kaku-browser" --no-save playwright@1.48.2
+          if [ ! -d "$RUNNER_TEMP/kaku-browser/node_modules/playwright" ]; then
+            npm install --prefix "$RUNNER_TEMP/kaku-browser" --no-save playwright@1.48.2
+          fi
           "$RUNNER_TEMP/kaku-browser/node_modules/.bin/playwright" install chromium
           node --test crates/kaku-remote/tests/web.test.cjs
