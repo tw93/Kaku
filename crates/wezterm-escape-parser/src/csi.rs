@@ -2112,6 +2112,14 @@ impl<'a> CSIParser<'a> {
                 top: OneBased::new(1),
                 bottom: OneBased::new(u32::max_value()),
             })),
+            [CsiParam::P(b';')] => Ok(self.advance_by(
+                1,
+                params,
+                CSI::Cursor(Cursor::SetTopAndBottomMargins {
+                    top: OneBased::new(1),
+                    bottom: OneBased::new(u32::max_value()),
+                }),
+            )),
             [p] => Ok(self.advance_by(
                 1,
                 params,
@@ -3291,6 +3299,18 @@ mod test {
             vec![CSI::Cursor(Cursor::Position {
                 line: OneBased::new(2),
                 col: OneBased::new(3)
+            })]
+        );
+    }
+
+    #[test]
+    fn empty_scroll_region_parameters_use_default_margins() {
+        let parsed: Vec<_> = CSI::parse(&[CsiParam::P(b';')], false, 'r').collect();
+        assert_eq!(
+            parsed,
+            vec![CSI::Cursor(Cursor::SetTopAndBottomMargins {
+                top: OneBased::new(1),
+                bottom: OneBased::new(u32::MAX),
             })]
         );
     }
