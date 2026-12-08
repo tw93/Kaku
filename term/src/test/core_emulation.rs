@@ -339,6 +339,72 @@ fn scroll_region_limits_cursor_vertical_movement() {
     );
 }
 
+#[test]
+fn agy_style_scroll_regions_move_only_the_selected_rows() {
+    let mut term = TestTerm::new(35, 12, 0);
+    term.print("\x1b[?1049h\x1b[?2026h\x1b[?7l");
+    for row in 1..=35 {
+        term.print(format!("\x1b[{row};1Hrow-{row:02}"));
+    }
+
+    // agy expands its activity area by scrolling rows 16-34 upward eight
+    // rows, then resets the margins before drawing the next frame.
+    let seqno = term.current_seqno();
+    term.print("\x1b[16;34r\x1b[34;1H\x1b[8S\x1b[;r");
+    let after_scroll_up: Vec<_> = term
+        .screen()
+        .visible_lines()
+        .iter()
+        .map(|line| line.as_str().trim_end().to_string())
+        .collect();
+    let mut expected_after_scroll_up: Vec<_> =
+        (1..=35).map(|row| format!("row-{row:02}")).collect();
+    for row in 16..=26 {
+        expected_after_scroll_up[row - 1] = format!("row-{:02}", row + 8);
+    }
+    for row in 27..=34 {
+        expected_after_scroll_up[row - 1].clear();
+    }
+    assert_eq!(after_scroll_up, expected_after_scroll_up);
+    term.assert_dirty_lines(
+        seqno,
+        &(15..34).collect::<Vec<_>>(),
+        Some("agy-style scroll-up dirties the full selected region"),
+    );
+
+    // The later frame contracts a slightly smaller region by scrolling rows
+    // 16-32 downward. Rows outside that region must retain their prior state.
+    let seqno = term.current_seqno();
+    term.print("\x1b[16;32r\x1b[16;1H\x1b[8T\x1b[;r\x1b[?7h\x1b[?2026l");
+    let after_scroll_down: Vec<_> = term
+        .screen()
+        .visible_lines()
+        .iter()
+        .map(|line| line.as_str().trim_end().to_string())
+        .collect();
+    let mut expected_after_scroll_down: Vec<_> =
+        (1..=35).map(|row| format!("row-{row:02}")).collect();
+    for row in 16..=23 {
+        expected_after_scroll_down[row - 1].clear();
+    }
+    for row in 33..=34 {
+        expected_after_scroll_down[row - 1].clear();
+    }
+    assert_eq!(after_scroll_down, expected_after_scroll_down);
+    term.assert_dirty_lines(
+        seqno,
+        &(15..32).collect::<Vec<_>>(),
+        Some("agy-style scroll-down dirties the full selected region"),
+    );
+}
+
+#[test]
+fn empty_scroll_region_parameters_restore_full_screen() {
+    let mut term = TestTerm::new(35, 10, 0);
+    term.print("\x1b[16;32r\x1b[;r\x1b[32;1H\n");
+    term.assert_cursor_pos(0, 32, Some("empty margins restore the full screen"), None);
+}
+
 // ─── Tab stops ────────────────────────────────────────────────────────────────
 
 #[test]
