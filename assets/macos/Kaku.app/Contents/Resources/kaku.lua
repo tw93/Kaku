@@ -3450,7 +3450,7 @@ local function launch_yazi(window, pane)
 
   local remote_target = resolve_remote_target_from_pane(pane)
   local yazi_cmd = nil
-  local send_command = "\x15y 2>/dev/null || yazi\r"
+  local send_command = "\x15type y >/dev/null 2>&1 && y || yazi\r"
   if not remote_target then
     sync_managed_yazi_theme(window)
 
@@ -3460,7 +3460,7 @@ local function launch_yazi(window, pane)
       return
     end
 
-    send_command = "\x15y 2>/dev/null || " .. yazi_cmd .. "\r"
+    send_command = "\x15type y >/dev/null 2>&1 && y || " .. yazi_cmd .. "\r"
   end
 
   -- A remote pane always types, so the new-tab path has a local yazi_cmd.

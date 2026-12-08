@@ -77,10 +77,12 @@ do
   local pane = { fg = '/bin/zsh', cwd = '/tmp/project' }
   launch_yazi(win, pane)
   assert(#state.launches == 0, 'a shell pane must not open a tab')
-  assert(state.sent[1].text == '\x15y 2>/dev/null || ' .. state.yazi .. '\r')
+  assert(state.sent[1].text == '\x15type y >/dev/null 2>&1 && y || ' .. state.yazi .. '\r')
   assert(state.sent[1].pane == pane and state.themes == 1 and state.layouts == 1)
+  launch_yazi(win, { fg = '-fish', cwd = '/tmp/project' })
+  assert(state.sent[2].text == '\x15type y >/dev/null 2>&1 && y || ' .. state.yazi .. '\r')
   launch_lazygit(win, { fg = '-fish' })
-  assert(state.sent[2].text == '\x15' .. state.lazygit .. '\r')
+  assert(state.sent[3].text == '\x15' .. state.lazygit .. '\r')
   assert(#state.launches == 0 and #state.toasts == 0)
 end
 
@@ -89,7 +91,7 @@ do
   local state, launch_yazi, launch_lazygit, _, window = fixture()
   local win = window(1, 10)
   launch_yazi(win, { fg = 'ssh', remote = 'user@server', cwd = '/remote' })
-  assert(state.sent[1].text == '\x15y 2>/dev/null || yazi\r', 'no local path for a remote shell')
+  assert(state.sent[1].text == '\x15type y >/dev/null 2>&1 && y || yazi\r', 'no local path for a remote shell')
   assert(state.themes == 0)
   for _, fg in ipairs({ '/opt/homebrew/bin/tmux', 'herdr' }) do
     launch_yazi(win, { fg = fg, cwd = '/tmp/project' })
