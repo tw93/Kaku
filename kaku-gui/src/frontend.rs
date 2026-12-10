@@ -368,6 +368,14 @@ fn run_kaku_update_in_tab(auto_confirm: bool) {
 /// destructive happens, so a stray click can no longer kill running tasks.
 /// Falls back to applying directly only when there is no GUI window to host
 /// the overlay.
+/// Bring the pane that raised a clicked notification to the front.
+pub fn activate_pane_from_notification(pane_id: usize) {
+    promise::spawn::spawn_into_main_thread(async move {
+        GuiFrontEnd::activate_pane_by_id(pane_id);
+    })
+    .detach();
+}
+
 pub fn confirm_and_apply_update() {
     promise::spawn::spawn_into_main_thread(async move {
         if let Some(fe) = try_front_end() {
