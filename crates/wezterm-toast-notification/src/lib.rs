@@ -67,7 +67,9 @@ pub(crate) fn invoke_update_callback() -> bool {
     }
 }
 
-static ACTIVATE_PANE_CALLBACK: Mutex<Option<Box<dyn Fn(usize) + Send>>> = Mutex::new(None);
+type ActivatePaneCallback = Box<dyn Fn(usize) + Send>;
+
+static ACTIVATE_PANE_CALLBACK: Mutex<Option<ActivatePaneCallback>> = Mutex::new(None);
 
 /// Called with the pane id when the user clicks a notification that a pane
 /// raised (see `ToastNotification::pane_id`).
