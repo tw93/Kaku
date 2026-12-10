@@ -2767,6 +2767,7 @@ impl TermWindow {
                             ),
                             url: None,
                             timeout: Some(Duration::from_secs(5)),
+                            pane_id: Some(pane_id.as_usize()),
                         }
                         .show();
                     }
@@ -2818,6 +2819,7 @@ impl TermWindow {
                             message: body,
                             url: None,
                             timeout: Some(Duration::from_secs(5)),
+                            pane_id: Some(pane_id.as_usize()),
                         }
                         .show();
                     }

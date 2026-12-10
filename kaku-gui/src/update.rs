@@ -757,6 +757,12 @@ pub fn start_update_checker() {
             crate::frontend::confirm_and_apply_update();
         });
 
+        // A click on a notification that a pane raised (OSC 9/777, bell)
+        // brings that pane, its tab and its window to the front.
+        wezterm_toast_notification::set_activate_pane_callback(|pane_id| {
+            crate::frontend::activate_pane_from_notification(pane_id);
+        });
+
         // Check if we just completed an update and show notification
         check_update_completed();
 

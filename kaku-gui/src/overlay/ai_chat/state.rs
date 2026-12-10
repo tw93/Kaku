@@ -634,6 +634,7 @@ fn send_unfocused_notification(title: &str, body: &str) {
         message: body.to_string(),
         url: None,
         timeout: Some(Duration::from_secs(6)),
+        pane_id: None,
     }
     .show();
 }

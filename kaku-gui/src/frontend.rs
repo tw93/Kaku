@@ -363,6 +363,14 @@ fn run_kaku_update_in_tab(auto_confirm: bool) {
     run_kaku_subcommand_in_new_tab("update", Some(&UPDATE_RUNNING), auto_confirm);
 }
 
+/// Bring the pane that raised a clicked notification to the front.
+pub fn activate_pane_from_notification(pane_id: usize) {
+    promise::spawn::spawn_into_main_thread(async move {
+        GuiFrontEnd::activate_pane_by_id(pane_id);
+    })
+    .detach();
+}
+
 /// Entry point for toast click and menu "Restart to Update". Routes to the
 /// front GUI window and shows a confirmation overlay before anything
 /// destructive happens, so a stray click can no longer kill running tasks.

@@ -131,8 +131,24 @@ define_class!(
             let action = response.actionIdentifier().to_string();
             let user_info = response.notification().request().content().userInfo();
             let url = user_info.valueForKey(ns_string!("url"));
+            let pane_id = user_info
+                .valueForKey(ns_string!("pane_id"))
+                .and_then(|v| v.downcast::<NSString>().ok())
+                .and_then(|v| parse_pane_id(&v.to_string()));
 
-            log::debug!("did_receive_notification -> action={action:?} url={url:?}");
+            log::debug!(
+                "did_receive_notification -> action={action:?} url={url:?} pane_id={pane_id:?}"
+            );
+
+            // A notification raised by a pane: a tap brings that pane, its
+            // tab and its window to the front.
+            if action == DEFAULT_ACTION_IDENTIFIER {
+                if let Some(pane_id) = pane_id {
+                    if !crate::invoke_activate_pane_callback(pane_id) {
+                        log::warn!("no activate-pane callback registered for pane {pane_id}");
+                    }
+                }
+            }
 
             // The category registers CustomDismissAction, so dismissing the
             // notification also reaches this handler; only an explicit tap
@@ -255,14 +271,24 @@ pub fn show_notif(toast: ToastNotification) -> Result<(), Box<dyn std::error::Er
         notif.setTitle(&NSString::from_str(&toast.title));
         notif.setBody(&NSString::from_str(&toast.message));
 
+        let mut info_keys: Vec<&NSString> = vec![];
+        let mut info_values: Vec<Retained<NSString>> = vec![];
         if let Some(url) = &toast.url {
-            let info =
-                NSDictionary::from_slices(&[ns_string!("url")], &[&*NSString::from_str(url)]);
+            info_keys.push(ns_string!("url"));
+            info_values.push(NSString::from_str(url));
+            notif.setCategoryIdentifier(ns_string!("SHOW_URL_ACTION"));
+        }
+        if let Some(pane_id) = toast.pane_id {
+            info_keys.push(ns_string!("pane_id"));
+            info_values.push(NSString::from_str(&pane_id.to_string()));
+        }
+        if !info_keys.is_empty() {
+            let values: Vec<&NSString> = info_values.iter().map(|v| &**v).collect();
+            let info = NSDictionary::from_slices(&info_keys, &values);
             notif.setUserInfo(
                 info.downcast_ref::<NSDictionary>()
                     .expect("is NSDictionary"),
             );
-            notif.setCategoryIdentifier(ns_string!("SHOW_URL_ACTION"));
         }
 
         let identifier = uuid::Uuid::new_v4().to_string();
@@ -318,6 +344,10 @@ fn action_opens_url(action: &str) -> bool {
     action == DEFAULT_ACTION_IDENTIFIER || action == SHOW_URL_ACTION_IDENTIFIER
 }
 
+fn parse_pane_id(value: &str) -> Option<usize> {
+    value.trim().parse().ok()
+}
+
 fn spawn_kaku_update() {
     if crate::invoke_update_callback() {
         log::info!("spawn_kaku_update: handled via registered callback");
@@ -357,6 +387,14 @@ fn spawn_kaku_update() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pane_id_from_user_info() {
+        assert_eq!(parse_pane_id("42"), Some(42));
+        assert_eq!(parse_pane_id(" 7 "), Some(7));
+        assert_eq!(parse_pane_id(""), None);
+        assert_eq!(parse_pane_id("abc"), None);
+    }
 
     #[test]
     fn blocked_notice_surfaces_once_per_launch() {
