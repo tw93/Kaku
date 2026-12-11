@@ -496,4 +496,18 @@ if ! grep -Fq "if not type -q g; and not abbr -q g" "$SHELL_DIR/setup_fish.sh"; 
   fail "setup_fish.sh did not guard 'abbr -a g git' against existing 'g' commands"
 fi
 
+# Issue #647: bundled fast-syntax-highlighting must clear chroma-git so typing
+# git commands does not spawn synchronous git subprocesses on every keystroke.
+fsh_chroma_state="$(
+  HOME="$tmp_home" zsh -f -c '
+    plugin_file="$HOME/.config/kaku/zsh/plugins/fast-syntax-highlighting/fast-syntax-highlighting.plugin.zsh"
+    printf "%s\n" "typeset -gA FAST_HIGHLIGHT" "FAST_HIGHLIGHT[chroma-git]=stub" "_zsh_highlight() { :; }" > "$plugin_file"
+    source "$HOME/.config/kaku/zsh/kaku.zsh" >/dev/null 2>&1 || true
+    (( ${+functions[fast_syntax_highlighting_defer]} )) && fast_syntax_highlighting_defer
+    print -r -- "chroma=${FAST_HIGHLIGHT[chroma-git]:-unset}"
+  '
+)"
+[[ "$fsh_chroma_state" == "chroma=unset" ]] \
+  || fail "expected bundled fast-syntax-highlighting setup to unset FAST_HIGHLIGHT[chroma-git], got: $fsh_chroma_state"
+
 echo "setup_zsh update-only smoke test passed"
