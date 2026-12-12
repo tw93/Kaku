@@ -993,13 +993,13 @@ impl<'a> Performer<'a> {
                 FinalTermSemanticPrompt::FreshLineAndStartPrompt { redraw, .. },
             ) => {
                 self.shell_redraws_prompt = redraw;
-                self.fresh_line();
-                self.pen.set_semantic_type(SemanticType::Prompt);
-                self.mark_prompt_start();
                 // Clear output_start so session restore knows no command is running;
                 // keep last_command_status because shells emit OSC 133;D;<status>
                 // immediately before OSC 133;A when returning to the prompt.
-                self.last_command_output_start = None;
+                self.finish_command_output();
+                self.fresh_line();
+                self.pen.set_semantic_type(SemanticType::Prompt);
+                self.mark_prompt_start();
                 self.drop_live_program_status();
             }
             OperatingSystemCommand::FinalTermSemanticPrompt(
@@ -1011,9 +1011,9 @@ impl<'a> Performer<'a> {
                 if let Some(redraw) = redraw {
                     self.shell_redraws_prompt = redraw;
                 }
+                self.finish_command_output();
                 self.pen.set_semantic_type(SemanticType::Prompt);
                 self.mark_prompt_start();
-                self.last_command_output_start = None;
                 self.drop_live_program_status();
             }
             OperatingSystemCommand::FinalTermSemanticPrompt(
@@ -1039,9 +1039,7 @@ impl<'a> Performer<'a> {
             ) => {
                 self.pen.set_semantic_type(SemanticType::Output);
                 self.last_command_status = None;
-                let screen = self.screen();
-                self.last_command_output_start =
-                    Some(screen.visible_row_to_stable_row(self.cursor.y));
+                self.begin_command_output();
             }
 
             OperatingSystemCommand::FinalTermSemanticPrompt(

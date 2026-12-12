@@ -740,10 +740,9 @@ impl SessionHandler {
                             let pane = mux
                                 .get_pane(pane_id)
                                 .ok_or_else(|| anyhow!("no such pane {}", pane_id))?;
-                            let zones = pane.get_semantic_zones()?;
                             let mut lines_and_indices = vec![];
                             let has_semantic_zones =
-                                match wezterm_term::last_command_output_zone(&zones) {
+                                match pane.get_last_command_output_zone()? {
                                     None => false,
                                     Some(None) => true,
                                     Some(Some(zone)) => {
@@ -751,6 +750,14 @@ impl SessionHandler {
                                             pane.get_lines(zone.start_y..zone.end_y + 1);
                                         for (idx, mut line) in lines.into_iter().enumerate() {
                                             let stable_row = first_row + idx as StableRowIndex;
+                                            // The zone can end mid-row, with a
+                                            // prompt drawn right after output
+                                            // that had no final newline.
+                                            if stable_row == zone.end_y && zone.end_x + 1 < line.len()
+                                            {
+                                                let seqno = line.current_seqno();
+                                                line.resize(zone.end_x + 1, seqno);
+                                            }
                                             line.compress_for_scrollback();
                                             lines_and_indices.push((stable_row, line));
                                         }

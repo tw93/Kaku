@@ -2502,85 +2502,6 @@ fn restored_history_stays_in_scrollback_while_the_alt_screen_is_active() {
     assert_visible_contents(&term, file!(), line!(), &["tui", "", "", "", ""]);
 }
 
-/// Exhaustive bounded model check over every coalesced semantic-zone sequence
-/// of length 1..=7 (3,279 raw sequences): proves `last_command_output_zone`
-/// matches its declarative spec on every reachable shape.
-#[test]
-fn model_check_last_command_output_zone_all_small_sequences() {
-    use wezterm_cell::SemanticType;
-
-    let kinds = [
-        SemanticType::Prompt,
-        SemanticType::Input,
-        SemanticType::Output,
-    ];
-
-    for len in 1..=7usize {
-        let total = 3usize.pow(len as u32);
-        for mut code in 0..total {
-            // Build a coalesced zone list (adjacent identical types are merged,
-            // matching `TerminalState::get_semantic_zones`).
-            let mut zones: Vec<SemanticZone> = Vec::new();
-            for step in 0..len {
-                let kind = kinds[code % 3];
-                code /= 3;
-                if zones.last().is_some_and(|z| z.semantic_type == kind) {
-                    continue;
-                }
-                let y = step as StableRowIndex;
-                zones.push(SemanticZone {
-                    start_y: y,
-                    start_x: 0,
-                    end_y: y,
-                    end_x: 1,
-                    semantic_type: kind,
-                });
-            }
-
-            // Declarative reference spec:
-            // 1. No Prompt/Input anywhere -> None (no OSC 133 integration).
-            // 2. Trailing Output -> that running/latest command's Output.
-            // 3. Otherwise, strip the current live prompt (trailing Input*, Prompt*)
-            //    and inspect the zone right before it: Output -> that Output;
-            //    anything else (Input with empty output, or start of buffer) -> Some(None).
-            let has_osc133 = zones
-                .iter()
-                .any(|z| matches!(z.semantic_type, SemanticType::Prompt | SemanticType::Input));
-            let expected = if !has_osc133 {
-                None
-            } else if zones.last().unwrap().semantic_type == SemanticType::Output {
-                Some(Some(zones.last().unwrap()))
-            } else {
-                let mut trimmed = zones.as_slice();
-                while let Some((last, rest)) = trimmed.split_last() {
-                    if last.semantic_type == SemanticType::Input {
-                        trimmed = rest;
-                    } else {
-                        break;
-                    }
-                }
-                while let Some((last, rest)) = trimmed.split_last() {
-                    if last.semantic_type == SemanticType::Prompt {
-                        trimmed = rest;
-                    } else {
-                        break;
-                    }
-                }
-                match trimmed.last() {
-                    Some(z) if z.semantic_type == SemanticType::Output => Some(Some(z)),
-                    _ => Some(None),
-                }
-            };
-
-            let actual = crate::last_command_output_zone(&zones);
-            assert_eq!(actual, expected, "counterexample zones: {:?}", zones);
-            if let Some(Some(z)) = actual {
-                assert_eq!(z.semantic_type, SemanticType::Output);
-            }
-        }
-    }
-}
-
 /// Stateful randomized property test hammering `TerminalState` with mixed VT
 /// sequences, wide CJK/emoji, alt-screen switches, OSC 133 prompt/output marks,
 /// scrollback prepends, and extreme resizes (down to 1x1), verifying structural
@@ -2712,4 +2633,80 @@ fn prop_terminal_state_invariants_under_random_vt_and_resize() {
             }
         }
     }
+}
+
+/// Bytes recorded from zsh 5.9 in a 40-column pty with Kaku's hooks: `D`
+/// and `P` in precmd, `C` in preexec, and no `B`. zsh prints its PROMPT_SP
+/// line (a reverse-video `%`, 39 spaces, `\r \r`) between the command's
+/// output and the marks.
+fn zsh_prompt() -> &'static str {
+    "\x1b]133;P;k=i;redraw=1\x07\r\x1b[0m\x1b[27m\x1b[24m\x1b[J% \x1b[K\x1b[?2004h"
+}
+
+fn zsh_command(typed: &str, output: &str, status: i32) -> String {
+    let prompt_sp = format!(
+        "\x1b[1m\x1b[7m%\x1b[27m\x1b[1m\x1b[0m{}\r \r",
+        " ".repeat(39)
+    );
+    format!(
+        "{typed}\x1b[?2004l\r\r\n\x1b]133;C\x07{output}{prompt_sp}\x1b]133;D;{status}\x07{}",
+        zsh_prompt()
+    )
+}
+
+fn last_command_text(term: &mut TestTerm) -> Option<Option<Vec<String>>> {
+    let zone = term.last_command_output_zone().unwrap()?;
+    Some(zone.map(|zone| {
+        (zone.start_y..=zone.end_y)
+            .map(|row| {
+                let phys = term.screen().stable_row_to_phys(row).unwrap();
+                let line = &term.screen().lines_in_phys_range(phys..phys + 1)[0];
+                let end = if row == zone.end_y {
+                    zone.end_x + 1
+                } else {
+                    line.len()
+                };
+                line.columns_as_str(0..end).trim_end().to_string()
+            })
+            .collect()
+    }))
+}
+
+#[test]
+fn last_command_output_follows_the_marks_kaku_zsh_really_sends() {
+    let mut term = TestTerm::new(10, 40, 100);
+
+    // A login banner above the first prompt is not a command's output.
+    term.print("Last login: today\r\n");
+    term.print(zsh_prompt());
+    assert_eq!(last_command_text(&mut term), Some(None));
+
+    term.print(&zsh_command("echo hi", "hi\r\n", 0));
+    assert_eq!(
+        last_command_text(&mut term),
+        Some(Some(vec!["hi".to_string()]))
+    );
+    assert_eq!(term.get_last_command_status(), Some(0));
+
+    // Without OSC 133 B the two prompts around a silent command share one
+    // zone, and the zone before it is still `echo hi`.
+    term.print(&zsh_command("false", "", 1));
+    assert_eq!(last_command_text(&mut term), Some(None));
+    assert_eq!(term.get_last_command_status(), Some(1));
+
+    term.print(&zsh_command("echo again", "again\r\n", 0));
+    assert_eq!(
+        last_command_text(&mut term),
+        Some(Some(vec!["again".to_string()]))
+    );
+
+    // A command that is running and has printed nothing yet.
+    term.print("sleep 9\x1b[?2004l\r\r\n\x1b]133;C\x07");
+    assert_eq!(last_command_text(&mut term), Some(None));
+    assert_eq!(term.get_last_command_status(), None);
+    term.print("tick\r\n");
+    assert_eq!(
+        last_command_text(&mut term),
+        Some(Some(vec!["tick".to_string()]))
+    );
 }

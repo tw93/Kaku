@@ -173,6 +173,19 @@ if command -v zsh >/dev/null 2>&1; then
   [[ "$semantic_marks" == $'\e]133;P;k=i;redraw=1\a\e]133;C\a' ]] \
     || fail "prompt and command did not send OSC 133 marks"
 
+  # D reports the status of a command that ran, once: get-text --last-command
+  # reads it. An empty Enter (precmd with no preexec) reports nothing.
+  semantic_status="$(HOME="$tmp_home" TERM=xterm-256color TERM_PROGRAM=Kaku zsh -dfc '
+    add-zsh-hook() { :; }
+    source "$HOME/.config/kaku/zsh/kaku.zsh" >/dev/null
+    _kaku_semantic_preexec
+    (exit 7)
+    _kaku_semantic_precmd
+    _kaku_semantic_precmd
+  ')" || fail "semantic prompt hooks failed around a command"
+  [[ "$semantic_status" == $'\e]133;C\a\e]133;D;7\a\e]133;P;k=i;redraw=1\a\e]133;P;k=i;redraw=1\a' ]] \
+    || fail "a finished command did not report its exit status exactly once"
+
   outside_marks="$(HOME="$tmp_home" TERM_PROGRAM=Apple_Terminal zsh -dfc '
     add-zsh-hook() { :; }
     source "$HOME/.config/kaku/zsh/kaku.zsh" >/dev/null

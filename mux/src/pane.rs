@@ -430,6 +430,13 @@ pub trait Pane: Downcast + Send + Sync {
         Ok(vec![])
     }
 
+    /// The output zone of the most recent command: `None` without OSC 133
+    /// marks, `Some(None)` when that command printed nothing.
+    fn get_last_command_output_zone(&self) -> anyhow::Result<Option<Option<SemanticZone>>> {
+        let zones = self.get_semantic_zones()?;
+        Ok(wezterm_term::last_command_output_zone(&zones).map(|zone| zone.copied()))
+    }
+
     /// Returns exit code of the last command from OSC 133 D, if available.
     fn get_last_command_status(&self) -> Option<i32> {
         None

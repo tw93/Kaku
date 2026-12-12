@@ -62,7 +62,7 @@ impl GetText {
                 .await?;
             if !resp.has_semantic_zones {
                 bail!(
-                    "pane {} has no OSC 133 command boundaries (ensure shell integration is enabled)",
+                    "pane {} has no OSC 133 command boundaries (shell integration is off, or the pane belongs to a remote domain)",
                     pane_id
                 );
             }

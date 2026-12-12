@@ -129,6 +129,11 @@ pub struct SemanticZone {
 ///   no output (or no command has run yet).
 /// - Returns `Some(Some(zone))` for the most recent command's `Output` zone
 ///   (including a currently running command whose output is the last zone).
+///
+/// Zones alone cannot tell a command that printed nothing from no command at
+/// all unless the shell marks its input (OSC 133 B). Callers with a terminal
+/// use `TerminalState::last_command_output_zone`, which also knows where the
+/// cursor was at OSC 133 C.
 pub fn last_command_output_zone(zones: &[SemanticZone]) -> Option<Option<&SemanticZone>> {
     if !zones
         .iter()

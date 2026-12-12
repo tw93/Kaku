@@ -478,6 +478,18 @@ pub struct TerminalState {
     /// Used to extract the output region when building AI context.
     last_command_output_start: Option<StableRowIndex>,
 
+    /// Cursor column at that OSC 133 C. With the row above it tells whether
+    /// the command has written anything.
+    last_command_output_col: usize,
+
+    /// The command that last returned to a prompt left the cursor where
+    /// OSC 133 C put it, so it wrote nothing.
+    last_command_was_silent: bool,
+
+    /// Some command has started (OSC 133 C) in this terminal. Until then the
+    /// text above the first prompt is a login banner, not command output.
+    command_start_seen: bool,
+
     /// Where the cursor was when the shell last marked a prompt start
     /// (OSC 133 A, N or P): the stable row and the column. Session restore
     /// saves the history above it.
@@ -683,6 +695,9 @@ impl TerminalState {
             primary_peek: false,
             last_command_status: None,
             last_command_output_start: None,
+            last_command_output_col: 0,
+            last_command_was_silent: false,
+            command_start_seen: false,
             last_prompt_start: None,
             shell_redraws_prompt: true,
         }
@@ -3078,6 +3093,53 @@ impl TerminalState {
 
     pub fn get_last_command_output_start(&self) -> Option<StableRowIndex> {
         self.last_command_output_start
+    }
+
+    /// The shell marked the start of command output (OSC 133 C).
+    pub(crate) fn begin_command_output(&mut self) {
+        let row = self.screen().visible_row_to_stable_row(self.cursor.y);
+        self.last_command_output_start = Some(row);
+        self.last_command_output_col = self.cursor.x;
+        self.last_command_was_silent = false;
+        self.command_start_seen = true;
+    }
+
+    /// The shell is back at a prompt. Call before the prompt moves the cursor.
+    pub(crate) fn finish_command_output(&mut self) {
+        if self.last_command_output_start.is_some() {
+            self.last_command_was_silent = self.cursor_at_command_output_start();
+        }
+        self.last_command_output_start = None;
+    }
+
+    fn cursor_at_command_output_start(&self) -> bool {
+        let Some(start) = self.last_command_output_start else {
+            return false;
+        };
+        self.screen().visible_row_to_stable_row(self.cursor.y) == start
+            && self.cursor.x == self.last_command_output_col
+    }
+
+    /// The output of the most recent command, as `last_command_output_zone`
+    /// reads it from the semantic zones, corrected by what the zones cannot
+    /// show. Kaku's zsh and fish hooks mark the prompt and the output start
+    /// but not the input (no OSC 133 B), so a command that prints nothing
+    /// leaves two prompts side by side in one zone, and the zone before them
+    /// is the previous command's output.
+    pub fn last_command_output_zone(&mut self) -> anyhow::Result<Option<Option<SemanticZone>>> {
+        let zones = self.get_semantic_zones()?;
+        let Some(zone) = crate::last_command_output_zone(&zones) else {
+            return Ok(None);
+        };
+        let silent = if self.last_command_output_start.is_some() {
+            self.cursor_at_command_output_start()
+        } else {
+            self.last_command_was_silent
+        };
+        if !self.command_start_seen || silent {
+            return Ok(Some(None));
+        }
+        Ok(Some(zone.copied()))
     }
 
     pub fn get_last_prompt_start(&self) -> Option<(StableRowIndex, usize)> {

@@ -941,6 +941,11 @@ end
 function __kaku_semantic_preexec --on-event fish_preexec
     printf '\033]133;C;\007'
 end
+# D carries the exit status for "kaku cli get-text --last-command --json".
+# fish_postexec does not fire for an empty command line.
+function __kaku_semantic_postexec --on-event fish_postexec
+    printf '\033]133;D;%s\007' $status
+end
 function __kaku_semantic_precmd --on-event fish_prompt
     # Recover input modes and the cursor abandoned by a crashed TUI or
     # disconnected SSH (#551).

@@ -1565,14 +1565,22 @@ fi
 # has already moved to a fresh line before precmd. Powerlevel10k's instant
 # prompt still captures stdout at the first precmd (#561); that prompt stays
 # unmarked unless p10k emits its own marks (POWERLEVEL9K_TERM_SHELL_INTEGRATION).
+# D carries the exit status of a command that ran, for
+# "kaku cli get-text --last-command --json"; an empty Enter sends none.
 _kaku_semantic_precmd() {
+    local last_status="\$?"
     (( \${+__p9k_instant_prompt_active} )) && return 0
     if [[ "\${TERM_PROGRAM:-}" == "Kaku" || ( -n "\${TMUX:-}" && -n "\${KAKU_SESSION:-}" ) ]]; then
+        if [[ "\${_kaku_semantic_command_ran:-0}" == "1" ]]; then
+            printf '\033]133;D;%s\007' "\$last_status"
+        fi
         printf '\033]133;P;k=i;redraw=1\007'
     fi
+    _kaku_semantic_command_ran=0
     return 0
 }
 _kaku_semantic_preexec() {
+    _kaku_semantic_command_ran=1
     if [[ "\${TERM_PROGRAM:-}" == "Kaku" || ( -n "\${TMUX:-}" && -n "\${KAKU_SESSION:-}" ) ]]; then
         printf '\033]133;C\007'
     fi

@@ -37,7 +37,7 @@ kaku cli list --format json                                       # every pane, 
 
 When a command needs the user's password, a browser login or a confirmation, do not ask them to copy it or run it through your own shell: open it in a new tab, which Kaku focuses, and say in your own pane what to do there.
 
-Run it now; the user only types what it asks for, the tab closes when it ends, focus returns to your pane, and `handoff` exits with the command's own exit code (2 on `--timeout`, 130 if the tab is closed early):
+Run it now; the user only types what it asks for, the tab closes when it ends, focus returns to your pane, and `handoff` exits with the command's own exit code (124 on `--timeout`, 130 if the tab is closed early or the command is interrupted with Ctrl+C):
 
 ```sh
 kaku cli handoff --timeout 15m -- gh auth login

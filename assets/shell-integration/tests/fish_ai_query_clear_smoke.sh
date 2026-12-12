@@ -64,6 +64,14 @@ if command -v fish >/dev/null 2>&1; then
   [[ "$mouse_reset" == $'\e[?1000;1002;1003;1004;1005;1006;1007;1016l\e[?25h\e]133;A\a' ]] \
     || fail "prompt did not reset stale mouse/focus reporting and show the cursor before its marker"
 
+  command_status="$(env HOME="$HOME" TERM_PROGRAM=Kaku "$fish_bin" --no-config -c '
+    source "$HOME/.config/kaku/fish/kaku.fish" >/dev/null
+    false
+    __kaku_semantic_postexec
+  ')"
+  [[ "$command_status" == $'\e]133;D;1\a' ]] \
+    || fail "a finished command did not report its exit status"
+
   outside_reset="$(env HOME="$HOME" TERM_PROGRAM=Apple_Terminal "$fish_bin" --no-config -c '
     source "$HOME/.config/kaku/fish/kaku.fish" >/dev/null
     set -gx TMUX ""

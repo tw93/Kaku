@@ -112,6 +112,8 @@ kaku cli handoff --type-only -- 'sudo make install'                 # type into 
 kaku cli get-text --pane-id 5 --last-command --json                 # last command's output and OSC 133 exit code
 ```
 
+`handoff` exits with the command's own code, 124 when `--timeout` passes first, and 130 when the tab is closed early or the command is interrupted with Ctrl+C. Run from outside Kaku it opens the tab in a new window. `--type-only` refuses text holding a newline or another control character, since that would press Enter.
+
 The [kaku skill](../skills/kaku/SKILL.md) teaches a coding agent to use these commands, including handing you a command that needs your password or login in a new tab. Install it for Claude Code, Codex and other agents:
 
 ```bash

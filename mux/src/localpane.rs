@@ -532,15 +532,16 @@ impl Pane for LocalPane {
         &self,
         for_shutdown: bool,
     ) -> Option<crate::program_resume::ProgramResumeSnapshot> {
-        #[cfg(unix)]
+        // Every pane is asked on every session save; most have no record.
+        if !self.program_resume.lock().has_records() {
+            return None;
+        }
         let fg_pgid = self
             .pty
             .lock()
             .process_group_leader()
             .and_then(|p| u32::try_from(p).ok())
             .filter(|&p| p > 0);
-        #[cfg(not(unix))]
-        let fg_pgid = None;
         self.program_resume
             .lock()
             .select_record_os(for_shutdown, fg_pgid)
@@ -749,8 +750,11 @@ impl Pane for LocalPane {
 
     fn running_stateful_process_names(&self) -> Vec<String> {
         let fg_pgid = self.pty.lock().process_group_leader().map(|p| p as u32);
+        // Every caller has just asked `can_close_without_prompting`, which
+        // read the process table fresh; a second full read per pane only
+        // delays the dialog.
         let Some(root) = self
-            .divine_process_list(CachePolicy::FetchImmediate)
+            .divine_process_list(CachePolicy::AllowStale)
             .map(|info| info.root.clone())
         else {
             return Vec::new();
@@ -761,6 +765,11 @@ impl Pane for LocalPane {
     fn get_semantic_zones(&self) -> anyhow::Result<Vec<SemanticZone>> {
         let mut term = self.terminal.lock();
         term.get_semantic_zones()
+    }
+
+    fn get_last_command_output_zone(&self) -> anyhow::Result<Option<Option<SemanticZone>>> {
+        let mut term = self.terminal.lock();
+        term.last_command_output_zone()
     }
 
     fn get_last_command_status(&self) -> Option<i32> {
@@ -1174,10 +1183,7 @@ impl LocalPane {
         resume_token: Option<crate::program_resume::ProgramResumeToken>,
     ) -> Self {
         let (process, signaller, pid) = split_child(process);
-        #[cfg(unix)]
         let tty_dev = crate::program_resume::tty_device_number(pty.tty_name().as_deref());
-        #[cfg(not(unix))]
-        let tty_dev = None;
         let program_resume =
             crate::program_resume::ProgramResumeState::new(resume_token, pid, tty_dev);
 

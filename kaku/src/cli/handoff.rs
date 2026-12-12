@@ -12,8 +12,12 @@ use std::time::{Duration, Instant};
 use wezterm_client::client::Client;
 use wezterm_term::StableRowIndex;
 
-const HANDOFF_POLL_INTERVAL: Duration = Duration::from_millis(100);
-const TIMEOUT_EXIT_CODE: i32 = 2;
+// Each poll is a ListPanes round trip answered on the GUI main thread, and a
+// handed-off login can run for minutes.
+const HANDOFF_POLL_INTERVAL: Duration = Duration::from_millis(250);
+// The `timeout(1)` convention, so a command that itself exits 2 is not read
+// as a timeout.
+const TIMEOUT_EXIT_CODE: i32 = 124;
 const CANCELLED_EXIT_CODE: i32 = 130;
 
 // Constant POSIX shell wrapper: user command arguments arrive strictly as
@@ -21,9 +25,14 @@ const CANCELLED_EXIT_CODE: i32 = 130;
 // Writes the command's exit status atomically to `$1` via `$2`, optionally
 // holds the pane open (`$3 == 1`) until the caller captures the last N lines
 // and closes it, then exits 0 so the tab closes cleanly under CloseOnCleanExit.
+//
+// Ctrl+C reaches the whole foreground process group. Without a handler the
+// wrapper dies with the command, no exit status is written, and the pane is
+// kept open as an unclean exit while the caller waits. A handler (not an
+// ignore, which the command would inherit) lets the wrapper outlive it.
 const HANDOFF_WRAPPER_SCRIPT: &str = concat!(
     r#"rc_file="$1"; rc_tmp="$2"; hold="$3"; shift 3; "#,
-    r#""$@"; rc=$?; "#,
+    r#"trap ':' INT; "$@"; rc=$?; trap - INT; "#,
     r#"printf '%d\n' "$rc" > "$rc_tmp" && mv -f "$rc_tmp" "$rc_file"; "#,
     r#"if [ "$hold" = "1" ]; then while :; do sleep 1; done; fi; "#,
     r#"exit 0"#,
@@ -62,7 +71,7 @@ pub struct Handoff {
     lines: Option<usize>,
 
     /// Give up after this duration (such as 90s or 15m), switch focus back to
-    /// the caller pane, and exit with code 2.
+    /// the caller pane, and exit with code 124.
     #[arg(long)]
     timeout: Option<humantime::Duration>,
 
@@ -75,15 +84,24 @@ pub struct Handoff {
     prog: Vec<OsString>,
 }
 
-fn format_type_only_command(prog: &[OsString]) -> String {
-    if prog.len() == 1 {
-        return prog[0].to_string_lossy().into_owned();
-    }
-    let parts: Vec<String> = prog
-        .iter()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
-    shell_words::join(parts)
+/// The text typed into the shell for `--type-only`. It is written as raw
+/// keystrokes, so a line break or any other control character in it would
+/// run the command (or edit the line) instead of leaving it for the user.
+fn format_type_only_command(prog: &[OsString]) -> anyhow::Result<String> {
+    let text = if prog.len() == 1 {
+        prog[0].to_string_lossy().into_owned()
+    } else {
+        let parts: Vec<String> = prog
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        shell_words::join(parts)
+    };
+    anyhow::ensure!(
+        !text.chars().any(char::is_control),
+        "--type-only cannot type a command that contains line breaks or control characters"
+    );
+    Ok(text)
 }
 
 fn build_handoff_wrapper_command(
@@ -201,6 +219,7 @@ impl Handoff {
         let size = config.initial_size(0, None);
 
         if self.type_only {
+            let text = format_type_only_command(&self.prog)?;
             let spawned = client
                 .spawn_v2(codec::SpawnV2 {
                     domain: SpawnTabDomain::DefaultDomain,
@@ -219,7 +238,6 @@ impl Handoff {
                     })
                     .await;
             }
-            let text = format_type_only_command(&self.prog);
             client
                 .write_to_pane(codec::WriteToPane {
                     pane_id: spawned.pane_id,
@@ -341,7 +359,7 @@ mod tests {
     #[test]
     fn type_only_command_preserves_single_string_and_quotes_multi_arg() {
         assert_eq!(
-            format_type_only_command(&[OsString::from("sudo make install")]),
+            format_type_only_command(&[OsString::from("sudo make install")]).unwrap(),
             "sudo make install"
         );
         assert_eq!(
@@ -350,9 +368,54 @@ mod tests {
                 OsString::from("commit"),
                 OsString::from("-m"),
                 OsString::from("fix bug"),
-            ]),
+            ])
+            .unwrap(),
             "git commit -m 'fix bug'"
         );
+    }
+
+    #[test]
+    fn type_only_refuses_text_that_would_press_enter() {
+        for text in ["rm -rf build\n", "echo hi\rdate", "ls \u{3}"] {
+            assert!(
+                format_type_only_command(&[OsString::from(text)]).is_err(),
+                "{:?}",
+                text
+            );
+        }
+        assert!(
+            format_type_only_command(&[OsString::from("printf"), OsString::from("a\nb"),]).is_err()
+        );
+    }
+
+    #[test]
+    fn wrapper_survives_ctrl_c_and_records_the_interrupted_status() {
+        use std::os::unix::process::CommandExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let rc_path = dir.path().join("exit_code");
+        let rc_tmp = dir.path().join("exit_code.tmp");
+        // The command signals its own process group, which is what the tty
+        // does on Ctrl+C: wrapper and command both receive SIGINT.
+        let cmd = build_handoff_wrapper_command(
+            &rc_path,
+            &rc_tmp,
+            false,
+            &[
+                OsString::from("/bin/sh"),
+                OsString::from("-c"),
+                OsString::from("kill -INT 0; sleep 5"),
+            ],
+        );
+        let argv = cmd.get_argv();
+        let status = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            // A group of its own, so the signal stays away from the test runner.
+            .process_group(0)
+            .status()
+            .unwrap();
+        assert!(status.success(), "wrapper must exit 0, got {:?}", status);
+        assert_eq!(read_exit_code(&rc_path), Some(130));
     }
 
     #[test]
