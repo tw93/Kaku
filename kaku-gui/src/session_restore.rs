@@ -1435,7 +1435,9 @@ fn delete_closed_window_file() {
 // has read the user's .zshrc by then.
 //
 // Both end in a login shell when the program cannot be found, so the pane and
-// its restored history stay.
+// its restored history stay. They first turn off `err_exit` / `set -e`, which
+// a user's rc file may have set: the lookups and `unfunction` return non-zero
+// in the normal case, and the shell would exit there and close the pane.
 //
 // The job scripts keep the wrapper alive to become that shell once the
 // program exits. With job control on, Ctrl+Z in the program made zsh drop the
@@ -1446,7 +1448,7 @@ fn delete_closed_window_file() {
 // then reach the wrapper too; the handlers keep it alive and are reset in
 // the subshell, so the program still gets the default action.
 const ZSH_RESUME_FIRST_SCRIPT: &str = concat!(
-    r#"__kaku_a0="$1"; shift; "#,
+    r#"builtin setopt no_err_exit no_err_return; __kaku_a0="$1"; shift; "#,
     r#"case "$__kaku_a0" in /*) __kaku_p="$__kaku_a0" ;; *) __kaku_p=$(builtin whence -p -- "$__kaku_a0" 2>/dev/null) ;; esac; "#,
     r#"if [ -n "$__kaku_p" ] && [ -x "$__kaku_p" ] && [ ! -d "$__kaku_p" ]; then "#,
     r#"builtin unfunction -- "$__kaku_p" 2>/dev/null; exec -a "$__kaku_a0" -- "$__kaku_p" "$@"; "#,
@@ -1454,7 +1456,7 @@ const ZSH_RESUME_FIRST_SCRIPT: &str = concat!(
 );
 
 const ZSH_RESUME_JOB_SCRIPT: &str = concat!(
-    r#"__kaku_a0="$1"; shift; "#,
+    r#"builtin setopt no_err_exit no_err_return; __kaku_a0="$1"; shift; "#,
     r#"case "$__kaku_a0" in /*) __kaku_p="$__kaku_a0" ;; *) __kaku_p=$(builtin whence -p -- "$__kaku_a0" 2>/dev/null) ;; esac; "#,
     r#"if [ -n "$__kaku_p" ] && [ -x "$__kaku_p" ] && [ ! -d "$__kaku_p" ]; then "#,
     r#"builtin unsetopt monitor; builtin trap : INT QUIT; "#,
@@ -1463,7 +1465,7 @@ const ZSH_RESUME_JOB_SCRIPT: &str = concat!(
 );
 
 const BASH_RESUME_FIRST_SCRIPT: &str = concat!(
-    r#"__kaku_a0="$1"; shift; "#,
+    r#"builtin set +e; __kaku_a0="$1"; shift; "#,
     r#"case "$__kaku_a0" in /*) __kaku_p="$__kaku_a0" ;; *) __kaku_p=$(builtin type -P -- "$__kaku_a0" 2>/dev/null) ;; esac; "#,
     r#"if [ -n "$__kaku_p" ] && [ -x "$__kaku_p" ] && [ ! -d "$__kaku_p" ]; then "#,
     r#"builtin exec -a "$__kaku_a0" "$__kaku_p" "$@"; "#,
@@ -1471,7 +1473,7 @@ const BASH_RESUME_FIRST_SCRIPT: &str = concat!(
 );
 
 const BASH_RESUME_JOB_SCRIPT: &str = concat!(
-    r#"__kaku_a0="$1"; shift; "#,
+    r#"builtin set +e; __kaku_a0="$1"; shift; "#,
     r#"case "$__kaku_a0" in /*) __kaku_p="$__kaku_a0" ;; *) __kaku_p=$(builtin type -P -- "$__kaku_a0" 2>/dev/null) ;; esac; "#,
     r#"if [ -n "$__kaku_p" ] && [ -x "$__kaku_p" ] && [ ! -d "$__kaku_p" ]; then "#,
     r#"builtin set +m; builtin trap : INT QUIT; "#,
@@ -3226,11 +3228,12 @@ mod tests {
     fn a_function_named_like_the_program_does_not_run_in_its_place() {
         // zsh runs a function whose name is the path being exec'd.
         let home = tempfile::tempdir().unwrap();
-        let rc = "function /bin/echo { print HIJACKED; }\n";
+        // err_exit would end the shell at the first non-zero status.
+        let rc = "setopt err_exit\nfunction /bin/echo { print HIJACKED; }\n";
         std::fs::write(home.path().join(".zshrc"), rc).unwrap();
         std::fs::write(
             home.path().join(".bashrc"),
-            "function /bin/echo { echo HIJACKED; }\n",
+            "set -e\nfunction /bin/echo { echo HIJACKED; }\n",
         )
         .unwrap();
         for shell in ["/bin/zsh", "/bin/bash"] {

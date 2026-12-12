@@ -648,7 +648,7 @@ test('Option+clicking an image path shows it over the page to zoom, sending the 
   // Hovering asks for a small preview 80 ms in. Let that request go first:
   // on a slow runner it landed after the clear below and was read as the
   // click's.
-  await p.waitForFunction(() => messages.some(m => m.type === 'download'));
+  await p.waitForFunction(() => messages.some(m => m.type === 'download'), null, { timeout: 3000 });
   await p.evaluate(() => { messages.length = 0; });
   await p.keyboard.down('Alt');
   await p.mouse.click(at[0], at[1]);
