@@ -2,6 +2,22 @@
 
 Stable Kaku releases, newest first. Nightly builds stay on GitHub. Subscribe with [RSS](https://kaku.fun/feed.xml).
 
+## V0.33.0 Encore 2026-12-12
+
+1. **Program Resume**: Programs that support the Program Resume Protocol come back in their own pane after Kaku restarts, and a resumed program that is interrupted or no longer installed leaves you in a shell in the same pane.
+2. **Hand a Command to You**: `kaku cli handoff` lets a coding agent open a new tab for a command that needs your password or login, wait for it, and get its exit code back.
+3. **Last Command Output**: `kaku cli get-text --last-command` returns only the output of the last command, and `--json` adds its exit code.
+4. **Notifications Jump to Their Pane**: Clicking a notification brings the pane that raised it to the front, together with its tab and window.
+5. **Faster Git Typing**: Typing `git checkout <branch>` and other git commands in zsh no longer pauses on every keystroke.
+6. **First Shell Starts Right Away**: On a fresh install the first zsh no longer waits on a download from GitHub before it runs commands.
+7. **Terminal and Shell Fixes**: Interactive CLIs that reset the scroll region no longer leave duplicate content behind, `Cmd + Shift + Y` in Fish opens Yazi without an unknown command error, a tab drag stops instead of moving another tab when the tabs change under it, and the close confirmation names Claude Code instead of its version number.
+
+[GitHub](https://github.com/tw93/Kaku/releases/tag/V0.33.0) · [DMG](https://github.com/tw93/Kaku/releases/download/V0.33.0/Kaku.dmg)
+
+Special thanks to @enf-alan and @darion-yaphet for their contributions to this release.
+
+---
+
 ## V0.32.0 Obsidian 2026-12-03
 
 1. **Pure Black Theme**: Pick `Pure Black` in `kaku config` or set `config.color_scheme = 'Pure Black'` for Kaku Dark's palette on a true black background, while `Auto` continues switching between Kaku Dark and Kaku Light.

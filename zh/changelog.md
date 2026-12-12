@@ -2,6 +2,22 @@
 
 Kaku 正式版更新，从新到旧。Nightly 仍在 GitHub，可以用 [RSS](https://kaku.fun/feed.xml) 订阅。
 
+## V0.33.0 Encore 2026-12-12
+
+1. **程序恢复**：支持 Program Resume Protocol 的程序会在 Kaku 重启后回到原来的分屏里继续运行，恢复后被中断或已经卸载的程序会把你留在同一个分屏的 shell 里。
+2. **把命令交到你手上**：编码助手可以用 `kaku cli handoff` 为需要你输入密码或登录的命令打开一个新标签页，等它结束后拿到退出码。
+3. **读取上一条命令的输出**：`kaku cli get-text --last-command` 只返回上一条命令的输出，加上 `--json` 还会带上退出码。
+4. **点击通知回到对应分屏**：点击通知会把发出它的分屏连同所在的标签页和窗口一起带到前台。
+5. **输入 git 命令不再卡顿**：在 zsh 里输入 `git checkout <branch>` 这类 git 命令时不会再每敲一个键都停顿。
+6. **首个 shell 立即可用**：全新安装后第一个 zsh 不会再等一次来自 GitHub 的下载才开始执行命令。
+7. **终端与 shell 修复**：重置滚动区域的交互式命令行工具不会再留下重复内容，Fish 里按 `Cmd + Shift + Y` 打开 Yazi 不再提示未知命令，拖动标签页途中标签变化时会停止拖动而不是移错标签，关闭确认里 Claude Code 显示为名称而不是版本号。
+
+[GitHub](https://github.com/tw93/Kaku/releases/tag/V0.33.0) · [DMG](https://github.com/tw93/Kaku/releases/download/V0.33.0/Kaku.dmg)
+
+Special thanks to @enf-alan and @darion-yaphet for their contributions to this release.
+
+---
+
 ## V0.32.0 Obsidian 2026-12-03
 
 1. **Pure Black 纯黑主题**：在 `kaku config` 中选择 `Pure Black` 或设置 `config.color_scheme = 'Pure Black'` 即可在纯黑背景上使用 Kaku Dark 配色，`Auto` 仍保持在 Kaku Dark 和 Kaku Light 之间自动切换。

@@ -5,8 +5,31 @@
 <link>https://kaku.fun/changelog</link>
 <description>Stable Kaku releases. Nightly builds are not included.</description>
 <language>en</language>
-<lastBuildDate>Thu, 03 Dec 2026 15:17:31 +0000</lastBuildDate>
+<lastBuildDate>Sat, 12 Dec 2026 13:56:09 +0000</lastBuildDate>
 <atom:link href="https://kaku.fun/feed.xml" rel="self" type="application/rss+xml"/>
+<item>
+<title>V0.33.0 Encore</title>
+<link>https://kaku.fun/changelog#v0.33.0</link>
+<guid isPermaLink="true">https://kaku.fun/changelog#v0.33.0</guid>
+<pubDate>Sat, 12 Dec 2026 13:56:09 +0000</pubDate>
+<description><![CDATA[<h2>Changelog</h2><ol>
+<li><b>Program Resume</b>: Programs that support the Program Resume Protocol come back in their own pane after Kaku restarts, and a resumed program that is interrupted or no longer installed leaves you in a shell in the same pane.</li>
+<li><b>Hand a Command to You</b>: <code>kaku cli handoff</code> lets a coding agent open a new tab for a command that needs your password or login, wait for it, and get its exit code back.</li>
+<li><b>Last Command Output</b>: <code>kaku cli get-text --last-command</code> returns only the output of the last command, and <code>--json</code> adds its exit code.</li>
+<li><b>Notifications Jump to Their Pane</b>: Clicking a notification brings the pane that raised it to the front, together with its tab and window.</li>
+<li><b>Faster Git Typing</b>: Typing <code>git checkout &lt;branch&gt;</code> and other git commands in zsh no longer pauses on every keystroke.</li>
+<li><b>First Shell Starts Right Away</b>: On a fresh install the first zsh no longer waits on a download from GitHub before it runs commands.</li>
+<li><b>Terminal and Shell Fixes</b>: Interactive CLIs that reset the scroll region no longer leave duplicate content behind, <code>Cmd + Shift + Y</code> in Fish opens Yazi without an unknown command error, a tab drag stops instead of moving another tab when the tabs change under it, and the close confirmation names Claude Code instead of its version number.</li>
+</ol><h2>更新日志</h2><ol>
+<li><b>程序恢复</b>：支持 Program Resume Protocol 的程序会在 Kaku 重启后回到原来的分屏里继续运行，恢复后被中断或已经卸载的程序会把你留在同一个分屏的 shell 里。</li>
+<li><b>把命令交到你手上</b>：编码助手可以用 <code>kaku cli handoff</code> 为需要你输入密码或登录的命令打开一个新标签页，等它结束后拿到退出码。</li>
+<li><b>读取上一条命令的输出</b>：<code>kaku cli get-text --last-command</code> 只返回上一条命令的输出，加上 <code>--json</code> 还会带上退出码。</li>
+<li><b>点击通知回到对应分屏</b>：点击通知会把发出它的分屏连同所在的标签页和窗口一起带到前台。</li>
+<li><b>输入 git 命令不再卡顿</b>：在 zsh 里输入 <code>git checkout &lt;branch&gt;</code> 这类 git 命令时不会再每敲一个键都停顿。</li>
+<li><b>首个 shell 立即可用</b>：全新安装后第一个 zsh 不会再等一次来自 GitHub 的下载才开始执行命令。</li>
+<li><b>终端与 shell 修复</b>：重置滚动区域的交互式命令行工具不会再留下重复内容，Fish 里按 <code>Cmd + Shift + Y</code> 打开 Yazi 不再提示未知命令，拖动标签页途中标签变化时会停止拖动而不是移错标签，关闭确认里 Claude Code 显示为名称而不是版本号。</li>
+</ol><p>Special thanks to @enf-alan and @darion-yaphet for their contributions to this release.</p>]]></description>
+</item>
 <item>
 <title>V0.32.0 Obsidian</title>
 <link>https://kaku.fun/changelog#v0.32.0</link>

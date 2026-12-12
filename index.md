@@ -9,7 +9,7 @@ This is the markdown twin of <https://kaku.fun>. Every page on this site has one
 - **Source:** <https://github.com/tw93/Kaku> (MIT)
 - **Platform:** macOS only. Windows and Linux are not supported.
 - **Price:** free, no account, no paid tier (<https://kaku.fun/pricing.md>)
-- **Latest version:** 0.32.0
+- **Latest version:** 0.33.0
 - **Author:** Tw93 (<https://tw93.fun>), who also built Pake and Mole
 
 - **Mouse actions:** Right-click to paste, search, open AI chat, or split and close panes; right-click a tab or click the + button to open a new tab; Cmd+Click opens URLs and file paths, including URLs automatically wrapped by the terminal.
