@@ -67,10 +67,12 @@ if command -v fish >/dev/null 2>&1; then
   command_status="$(env HOME="$HOME" TERM_PROGRAM=Kaku "$fish_bin" --no-config -c '
     source "$HOME/.config/kaku/fish/kaku.fish" >/dev/null
     false
-    __kaku_semantic_postexec
+    emit fish_postexec false
   ')"
+  # Through the event, as an interactive fish fires it: the handler has to be
+  # registered for fish_postexec and see the command's status there.
   [[ "$command_status" == $'\e]133;D;1\a' ]] \
-    || fail "a finished command did not report its exit status"
+    || fail "a finished command did not report its exit status through fish_postexec"
 
   outside_reset="$(env HOME="$HOME" TERM_PROGRAM=Apple_Terminal "$fish_bin" --no-config -c '
     source "$HOME/.config/kaku/fish/kaku.fish" >/dev/null
