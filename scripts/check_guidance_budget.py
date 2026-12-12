@@ -27,9 +27,9 @@ ROOT = Path(__file__).resolve().parent.parent
 HARD_CAP = 140_000
 TARGET = 60_000
 CEILINGS = {
-    ".claude/rules/remote.md": 45_046,
-    "AGENTS.md": 24_974,
-    "kaku-gui/AGENTS.md": 19_535,
+    ".claude/rules/remote.md": 42_381,
+    "AGENTS.md": 24_530,
+    "kaku-gui/AGENTS.md": 19_529,
 }
 
 
