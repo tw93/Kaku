@@ -1005,6 +1005,7 @@ fn main() {
     if let Err(e) = run() {
         terminate_with_error(e);
     }
+    session_restore::clear_resume_marker_on_exit();
     if config::configuration().restore_previous_session {
         if let Err(err) = session_restore::save_session_checkpoint() {
             log::warn!("failed to save session snapshot on exit: {err:#}");

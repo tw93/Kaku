@@ -261,6 +261,16 @@ impl ProgramResumeState {
             return HandleOutcome::Ignored;
         }
 
+        // A timestamp only stops an older report from being replayed, and one
+        // older than the window is refused above. Keep those of live records
+        // and of the window; the rest grew by one for every run of a tool
+        // that registers on start and clears on exit, for the pane's life.
+        let records = &self.records;
+        self.last_accepted_time.retain(|pid, time| {
+            records.contains_key(pid)
+                || time.saturating_add(PROGRAM_RESUME_TIME_WINDOW_SECS) >= now_secs
+        });
+
         // If the PID was reused by a different process since we last accepted
         // a report for it, clear the stale record and monotonic timestamp.
         if let Some(owner_pid) = packet.owner_pid {
@@ -865,6 +875,51 @@ mod tests {
         assert!(!state.has_records());
     }
 
+    #[test]
+    fn accepted_times_do_not_outlive_their_record_and_the_replay_window() {
+        let token = ProgramResumeToken::generate().unwrap();
+        let mut inspector = MockInspector::new(501);
+        inspector.add(proc_id(100, 1, 100, 501, 10, 42), Some("/Users/u"));
+        let mut state = ProgramResumeState::new(Some(token.clone()), Some(100), Some(42));
+        let t0 = Instant::now();
+        let start = 1_795_543_200u64;
+
+        // A tool that registers on start and clears on exit, run 500 times
+        // under fresh pids, a few seconds apart.
+        for run in 0..500u64 {
+            let pid = 1000 + run as u32;
+            let now = start + run * 5;
+            inspector.add(proc_id(pid, 100, pid, 501, now, 42), Some("/Users/u"));
+            let resume = sign(&format!("pid={pid}:time={now}:argv=bnZpbQ=="), &token);
+            assert!(state
+                .handle_packet(&resume, now, t0, &inspector)
+                .state_changed());
+            let clear = sign(&format!("pid={pid}:time={}:clear=1", now + 1), &token);
+            state.handle_packet(&clear, now + 1, t0, &inspector);
+            inspector.remove(pid);
+        }
+        assert!(!state.has_records());
+        // Only the runs inside the last 60 seconds are still remembered.
+        assert!(
+            state.last_accepted_time.len() <= 13,
+            "{} timestamps kept",
+            state.last_accepted_time.len()
+        );
+
+        // Inside the window a cleared pid still refuses an older report.
+        let last_pid = 1499;
+        let last_now = start + 499 * 5;
+        inspector.add(proc_id(last_pid, 100, last_pid, 501, last_now, 42), None);
+        let replay = sign(
+            &format!("pid={last_pid}:time={last_now}:argv=bnZpbQ=="),
+            &token,
+        );
+        assert_eq!(
+            state.handle_packet(&replay, last_now + 2, t0, &inspector),
+            HandleOutcome::Ignored
+        );
+    }
+
     /// Stateful randomized model check verifying all 5 OSC 7577 security and
     /// lifetime invariants across 150 episodes x 40 adversarial transitions.
     #[test]
@@ -899,8 +954,10 @@ mod tests {
             for step in 0..40 {
                 let pid = pids[next() as usize % pids.len()];
                 let action = next() % 11;
-                let before_keys: HashSet<u32> = state.records.keys().copied().collect();
+                // Selecting prunes exited records, so take the keys after it:
+                // the "zero state change" checks below must not span a prune.
                 let before_live = state.select_record(now_inst, false, Some(200), &inspector);
+                let before_keys: HashSet<u32> = state.records.keys().copied().collect();
 
                 match action {
                     0 | 1 => {

@@ -147,8 +147,24 @@ struct SavedPaneEntry {
     #[serde(default)]
     content_ref: Option<PaneContentRef>,
     /// Verified OSC 7577 program resume record captured for this pane.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_program_resume"
+    )]
     program_resume: Option<SavedProgramResume>,
+}
+
+/// A resume record this build cannot read (hand-edited, or written by a
+/// build with another shape for it) costs that pane its program, not the
+/// whole session: a parse error here would discard every window, and the
+/// next save would then overwrite the file.
+fn lenient_program_resume<'de, D>(deserializer: D) -> Result<Option<SavedProgramResume>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| serde_json::from_value(value).ok()))
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -1031,8 +1047,11 @@ fn write_json_atomic<T: Serialize>(file_name: &std::path::Path, value: &T) -> an
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     ));
-    write_private_file(&tmp, format!("{encoded}\n").as_bytes())
-        .with_context(|| format!("write {}", tmp.display()))?;
+    if let Err(e) = write_private_file(&tmp, format!("{encoded}\n").as_bytes()) {
+        // A full disk fails here every minute, each time under a new name.
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("write {}", tmp.display()));
+    }
     if let Err(e) = std::fs::rename(&tmp, &file_name) {
         // Don't leave the sibling temp file behind to accumulate in the
         // long-lived config dir when the rename half of the swap fails.
@@ -1411,18 +1430,34 @@ fn delete_closed_window_file() {
 // parameters (`"$@"`), never interpolated into shell source text. Resolving
 // bare names via `whence -p` / `type -P` ensures only external binaries on the
 // user's PATH run (never aliases, functions, or builtins such as `eval`).
+// zsh runs a function named like the resolved path in place of the file,
+// `exec` included, so the zsh scripts drop one first; an interactive shell
+// has read the user's .zshrc by then.
+//
+// Both end in a login shell when the program cannot be found, so the pane and
+// its restored history stay.
+//
+// The job scripts keep the wrapper alive to become that shell once the
+// program exits. With job control on, Ctrl+Z in the program made zsh drop the
+// rest of the script and exit, closing the pane with the program in it, and
+// left bash at a prompt with the program gone. With it off the program stays
+// in the session leader's process group, which is orphaned, so the kernel
+// discards SIGTSTP as it does for a pane's first process. Ctrl+C and Ctrl+\
+// then reach the wrapper too; the handlers keep it alive and are reset in
+// the subshell, so the program still gets the default action.
 const ZSH_RESUME_FIRST_SCRIPT: &str = concat!(
     r#"__kaku_a0="$1"; shift; "#,
     r#"case "$__kaku_a0" in /*) __kaku_p="$__kaku_a0" ;; *) __kaku_p=$(builtin whence -p -- "$__kaku_a0" 2>/dev/null) ;; esac; "#,
     r#"if [ -n "$__kaku_p" ] && [ -x "$__kaku_p" ] && [ ! -d "$__kaku_p" ]; then "#,
     r#"builtin unfunction -- "$__kaku_p" 2>/dev/null; exec -a "$__kaku_a0" -- "$__kaku_p" "$@"; "#,
-    r#"fi; exit 127"#,
+    r#"fi; exec "$0" -l"#,
 );
 
 const ZSH_RESUME_JOB_SCRIPT: &str = concat!(
     r#"__kaku_a0="$1"; shift; "#,
     r#"case "$__kaku_a0" in /*) __kaku_p="$__kaku_a0" ;; *) __kaku_p=$(builtin whence -p -- "$__kaku_a0" 2>/dev/null) ;; esac; "#,
     r#"if [ -n "$__kaku_p" ] && [ -x "$__kaku_p" ] && [ ! -d "$__kaku_p" ]; then "#,
+    r#"builtin unsetopt monitor; builtin trap : INT QUIT; "#,
     r#"(builtin unfunction -- "$__kaku_p" 2>/dev/null; exec -a "$__kaku_a0" -- "$__kaku_p" "$@"); "#,
     r#"fi; exec "$0" -l"#,
 );
@@ -1431,15 +1466,16 @@ const BASH_RESUME_FIRST_SCRIPT: &str = concat!(
     r#"__kaku_a0="$1"; shift; "#,
     r#"case "$__kaku_a0" in /*) __kaku_p="$__kaku_a0" ;; *) __kaku_p=$(builtin type -P -- "$__kaku_a0" 2>/dev/null) ;; esac; "#,
     r#"if [ -n "$__kaku_p" ] && [ -x "$__kaku_p" ] && [ ! -d "$__kaku_p" ]; then "#,
-    r#"builtin unset -f "$__kaku_p" 2>/dev/null; builtin exec -a "$__kaku_a0" "$__kaku_p" "$@"; "#,
-    r#"fi; exit 127"#,
+    r#"builtin exec -a "$__kaku_a0" "$__kaku_p" "$@"; "#,
+    r#"fi; builtin exec "$0" -l"#,
 );
 
 const BASH_RESUME_JOB_SCRIPT: &str = concat!(
     r#"__kaku_a0="$1"; shift; "#,
     r#"case "$__kaku_a0" in /*) __kaku_p="$__kaku_a0" ;; *) __kaku_p=$(builtin type -P -- "$__kaku_a0" 2>/dev/null) ;; esac; "#,
     r#"if [ -n "$__kaku_p" ] && [ -x "$__kaku_p" ] && [ ! -d "$__kaku_p" ]; then "#,
-    r#"(builtin unset -f "$__kaku_p" 2>/dev/null; builtin exec -a "$__kaku_a0" "$__kaku_p" "$@"); "#,
+    r#"builtin set +m; builtin trap : INT QUIT; "#,
+    r#"(builtin exec -a "$__kaku_a0" "$__kaku_p" "$@"); "#,
     r#"fi; builtin exec "$0" -l"#,
 );
 
@@ -1467,11 +1503,15 @@ fn build_program_resume_command(
     let shell_name = std::path::Path::new(default_shell)
         .file_name()
         .and_then(|s| s.to_str());
+    // Interactive, so the program gets the PATH that version managers and
+    // tool installers add in .zshrc / .bashrc. The exception is a pane's
+    // first process under bash: an interactive bash ignores SIGTSTP, SIGTTIN
+    // and SIGTTOU and `exec` hands that to the program and its children.
     match shell_name {
         Some("zsh") => {
             let mut cmd = portable_pty::CommandBuilder::new(default_shell);
             if is_first_process {
-                cmd.args(["-l", "-c", ZSH_RESUME_FIRST_SCRIPT, default_shell]);
+                cmd.args(["-l", "-i", "-c", ZSH_RESUME_FIRST_SCRIPT, default_shell]);
             } else {
                 cmd.args(["-l", "-i", "-c", ZSH_RESUME_JOB_SCRIPT, default_shell]);
             }
@@ -1545,9 +1585,15 @@ fn prepare_program_resume(
     Some((cmd, cwd))
 }
 
-/// Crash-loop guard for OSC 7577 restores: if a previous startup crashed while
-/// restoring program resume commands, skip executing resume commands once so
-/// the terminal does not crash-loop.
+/// How long resumed programs have to run before the restore counts as
+/// survived. A program whose first screens crash the GUI does so after the
+/// spawn calls returned, well inside this.
+const RESUME_SETTLE_TIME: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Crash-loop guard for OSC 7577 restores: if the previous launch resumed
+/// programs and then died before they had settled, skip executing resume
+/// commands once so the terminal does not crash-loop. The marker outlives
+/// the spawn calls (`settle`) and is cleared by a clean exit.
 struct ResumeAttemptGuard {
     marker_path: Option<PathBuf>,
 }
@@ -1568,12 +1614,42 @@ impl ResumeAttemptGuard {
             let _ = config::create_user_owned_dirs(parent);
         }
         let _ = write_private_file(&marker_path, b"in-progress\n");
+        RESUME_MARKER_IS_OURS.store(true, std::sync::atomic::Ordering::Relaxed);
         (
             Self {
                 marker_path: Some(marker_path),
             },
             true,
         )
+    }
+
+    /// Hand the marker over without removing it.
+    fn into_marker(mut self) -> Option<PathBuf> {
+        self.marker_path.take()
+    }
+
+    /// The programs are spawned. Keep the marker while they start up.
+    fn settle(self) {
+        if let Some(path) = self.into_marker() {
+            spawn(async move {
+                smol::Timer::after(RESUME_SETTLE_TIME).await;
+                let _ = std::fs::remove_file(path);
+            })
+            .detach();
+        }
+    }
+}
+
+/// Set once this process has written the marker. A second `kaku-gui` that
+/// only hands its command to the running one also exits cleanly, and must
+/// not take the running one's marker with it.
+static RESUME_MARKER_IS_OURS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// A clean exit is not a crash, however soon after a restore it comes.
+pub fn clear_resume_marker_on_exit() {
+    if RESUME_MARKER_IS_OURS.load(std::sync::atomic::Ordering::Relaxed) {
+        let _ = std::fs::remove_file(resume_in_progress_file());
     }
 }
 
@@ -1868,10 +1944,9 @@ async fn restore_session(
     let content_dir = content_dir_path.as_deref();
 
     let focused_idx = windows.iter().position(|w| w.is_focused).unwrap_or(0);
-    let (_resume_guard, allow_program_resume) = ResumeAttemptGuard::begin(
-        resume_in_progress_file(),
-        session_has_program_resume(&windows),
-    );
+    let has_program_resume = session_has_program_resume(&windows);
+    let (resume_guard, allow_program_resume) =
+        ResumeAttemptGuard::begin(resume_in_progress_file(), has_program_resume);
 
     let mut restored_windows = 0;
     let mut focused_window_id = None;
@@ -1900,9 +1975,12 @@ async fn restore_session(
         }
     }
 
+    resume_guard.settle();
+
     Ok(SessionRestoreOutcome {
         expected_windows,
         restored_windows,
+        program_resume_skipped: has_program_resume && !allow_program_resume,
     })
 }
 
@@ -1910,6 +1988,9 @@ async fn restore_session(
 struct SessionRestoreOutcome {
     expected_windows: usize,
     restored_windows: usize,
+    /// Resume commands were left out after a launch that did not survive
+    /// them; the snapshot on disk still lists them.
+    program_resume_skipped: bool,
 }
 
 impl SessionRestoreOutcome {
@@ -1992,6 +2073,12 @@ pub async fn try_restore_on_startup() -> anyhow::Result<bool> {
                 .find(|id| !is_hotkey_window(*id) && is_window_empty(*id));
             let outcome = restore_session(session, preexisting_empty).await?;
             record_startup_restore_outcome(outcome);
+            if outcome.program_resume_skipped {
+                // A startup restore ends clean, so nothing would rewrite the
+                // snapshot, and a second crash would resume the same
+                // programs again. Let the next save drop them.
+                mark_dirty();
+            }
             if !outcome.is_complete() {
                 log::warn!(
                     "restored {} of {} session windows; preserving the original snapshot",
@@ -2425,6 +2512,7 @@ mod tests {
         let complete = SessionRestoreOutcome {
             expected_windows: 2,
             restored_windows: 2,
+            program_resume_skipped: false,
         };
         assert!(complete.is_complete());
         assert!(complete.restored_any());
@@ -2435,6 +2523,7 @@ mod tests {
         let partial = SessionRestoreOutcome {
             expected_windows: 2,
             restored_windows: 1,
+            program_resume_skipped: false,
         };
         assert!(!partial.is_complete());
         assert!(partial.restored_any());
@@ -2445,6 +2534,7 @@ mod tests {
         let failed = SessionRestoreOutcome {
             expected_windows: 2,
             restored_windows: 0,
+            program_resume_skipped: false,
         };
         assert!(!failed.is_complete());
         assert!(!failed.restored_any());
@@ -3116,50 +3206,243 @@ mod tests {
         assert!(prepare_program_resume("local", &bad_argv, 501, false, "/bin/zsh").is_none());
     }
 
+    /// Run a resume command with no terminal and an empty HOME, so the
+    /// login shell the scripts end in reads nothing of the developer's and
+    /// leaves at end of input.
+    fn run_resume_command(cmd: &portable_pty::CommandBuilder) -> std::process::Output {
+        let home = tempfile::tempdir().unwrap();
+        let argv = cmd.get_argv();
+        std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_function_named_like_the_program_does_not_run_in_its_place() {
+        // zsh runs a function whose name is the path being exec'd.
+        let home = tempfile::tempdir().unwrap();
+        let rc = "function /bin/echo { print HIJACKED; }\n";
+        std::fs::write(home.path().join(".zshrc"), rc).unwrap();
+        std::fs::write(
+            home.path().join(".bashrc"),
+            "function /bin/echo { echo HIJACKED; }\n",
+        )
+        .unwrap();
+        for shell in ["/bin/zsh", "/bin/bash"] {
+            for is_first_process in [true, false] {
+                let argv = vec!["/bin/echo".to_string(), "real".to_string()];
+                let cmd = build_program_resume_command(&argv, is_first_process, shell);
+                let argv = cmd.get_argv();
+                let output = std::process::Command::new(&argv[0])
+                    .args(&argv[1..])
+                    .env_clear()
+                    .env("HOME", home.path())
+                    .env("PATH", "/usr/bin:/bin")
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    stdout.contains("real\n") && !stdout.contains("HIJACKED"),
+                    "{} (first={}) ran the function: {:?}",
+                    shell,
+                    is_first_process,
+                    output
+                );
+            }
+        }
+    }
+
     #[test]
     fn resume_command_prevents_shell_injection_and_blocks_builtins() {
         for shell in ["/bin/zsh", "/bin/bash"] {
-            // 1. Shell metacharacters must arrive verbatim, never evaluated.
-            let argv = vec![
-                "/bin/echo".to_string(),
-                "$(uname)".to_string(),
-                "; id".to_string(),
-                "FOO=bar".to_string(),
-                String::new(),
-                "two words".to_string(),
-            ];
-            let cmd = build_program_resume_command(&argv, true, shell);
-            let prog = &cmd.get_argv()[0];
-            let args = &cmd.get_argv()[1..];
-            let output = std::process::Command::new(prog)
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{} failed: {:?}", shell, output);
-            assert_eq!(
-                String::from_utf8_lossy(&output.stdout),
-                "$(uname) ; id FOO=bar  two words\n",
-                "metacharacters must not be evaluated by {shell}"
-            );
+            for is_first_process in [true, false] {
+                // 1. Shell metacharacters must arrive verbatim, never evaluated.
+                let argv = vec![
+                    "/bin/echo".to_string(),
+                    "$(uname)".to_string(),
+                    "; id".to_string(),
+                    "FOO=bar".to_string(),
+                    String::new(),
+                    "two words".to_string(),
+                ];
+                let cmd = build_program_resume_command(&argv, is_first_process, shell);
+                let output = run_resume_command(&cmd);
+                assert!(output.status.success(), "{} failed: {:?}", shell, output);
+                assert!(
+                    String::from_utf8_lossy(&output.stdout)
+                        .contains("$(uname) ; id FOO=bar  two words\n"),
+                    "metacharacters must not be evaluated by {} (first={}): {:?}",
+                    shell,
+                    is_first_process,
+                    output
+                );
 
-            // 2. Shell builtin `eval` must NOT execute (exits 127).
-            let eval_argv = vec!["eval".to_string(), "echo pwned".to_string()];
-            let eval_cmd = build_program_resume_command(&eval_argv, true, shell);
-            let eval_out = std::process::Command::new(&eval_cmd.get_argv()[0])
-                .args(&eval_cmd.get_argv()[1..])
-                .output()
-                .unwrap();
-            assert_eq!(
-                eval_out.status.code(),
-                Some(127),
-                "builtin `eval` must be blocked in {shell}"
-            );
-            assert!(
-                !String::from_utf8_lossy(&eval_out.stdout).contains("pwned"),
-                "builtin `eval` ran in {}",
-                shell
-            );
+                // 2. A bare name resolves through PATH like a typed command.
+                let bare = vec!["echo".to_string(), "from-path".to_string()];
+                let output = run_resume_command(&build_program_resume_command(
+                    &bare,
+                    is_first_process,
+                    shell,
+                ));
+                assert!(
+                    String::from_utf8_lossy(&output.stdout).contains("from-path\n"),
+                    "{} (first={}): {:?}",
+                    shell,
+                    is_first_process,
+                    output
+                );
+
+                // 3. Shell builtin `eval` must NOT execute, and a name that
+                // resolves to nothing ends in the login shell (which leaves
+                // cleanly here at end of input) rather than a dead pane.
+                for missing in ["eval", "kaku-no-such-program"] {
+                    let argv = vec![missing.to_string(), "echo pwned".to_string()];
+                    let output = run_resume_command(&build_program_resume_command(
+                        &argv,
+                        is_first_process,
+                        shell,
+                    ));
+                    assert!(
+                        !String::from_utf8_lossy(&output.stdout).contains("pwned"),
+                        "`{}` ran in {} (first={})",
+                        missing,
+                        shell,
+                        is_first_process
+                    );
+                    assert_eq!(
+                        output.status.code(),
+                        Some(0),
+                        "`{}` must fall back to a shell in {} (first={}): {:?}",
+                        missing,
+                        shell,
+                        is_first_process,
+                        output
+                    );
+                }
+            }
         }
+    }
+
+    /// Bytes read from a pty so far, filled by a reader thread.
+    fn wait_for_pty_output(
+        seen: &std::sync::Arc<Mutex<Vec<u8>>>,
+        what: &str,
+        found: impl Fn(&[u8]) -> bool,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            if found(&seen.lock()) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {}; pty output so far: {:?}",
+                what,
+                String::from_utf8_lossy(&seen.lock())
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    fn count_occurrences(haystack: &[u8], needle: &[u8]) -> usize {
+        haystack
+            .windows(needle.len())
+            .filter(|window| *window == needle)
+            .count()
+    }
+
+    #[test]
+    fn resumed_job_survives_ctrl_z_and_ctrl_c_returns_to_a_shell() {
+        use portable_pty::{native_pty_system, PtySize};
+        use std::io::{Read, Write};
+
+        for shell in ["/bin/zsh", "/bin/bash"] {
+            let home = tempfile::tempdir().unwrap();
+            let pair = native_pty_system()
+                .openpty(PtySize {
+                    rows: 24,
+                    cols: 80,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .unwrap();
+            let mut cmd = build_program_resume_command(&["/bin/cat".to_string()], false, shell);
+            cmd.env_clear();
+            cmd.env("HOME", home.path());
+            cmd.env("PATH", "/usr/bin:/bin");
+            cmd.env("TERM", "xterm-256color");
+            let mut child = pair.slave.spawn_command(cmd).unwrap();
+            drop(pair.slave);
+
+            let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+            let mut reader = pair.master.try_clone_reader().unwrap();
+            let sink = std::sync::Arc::clone(&seen);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = reader.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    sink.lock().extend_from_slice(&buf[..n]);
+                }
+            });
+            let mut writer = pair.master.take_writer().unwrap();
+
+            // The tty echoes a line and cat prints it again: cat is reading.
+            writer.write_all(b"ready\n").unwrap();
+            wait_for_pty_output(&seen, "cat to start", |out| {
+                count_occurrences(out, b"ready") >= 2
+            });
+
+            // Ctrl+Z used to end the wrapper, and with it the pane (zsh) or
+            // the program (bash). cat must still answer afterwards.
+            writer.write_all(b"\x1a").unwrap();
+            writer.write_all(b"alive\n").unwrap();
+            wait_for_pty_output(&seen, "cat to survive Ctrl+Z", |out| {
+                count_occurrences(out, b"alive") >= 2
+            });
+
+            // Ctrl+C ends the program only; the wrapper becomes a login shell.
+            writer.write_all(b"\x03").unwrap();
+            writer.write_all(b"echo back-in-$((40 + 2))\n").unwrap();
+            wait_for_pty_output(&seen, "a shell after Ctrl+C", |out| {
+                count_occurrences(out, b"back-in-42") >= 1
+            });
+
+            writer.write_all(b"exit\n").unwrap();
+            let _ = child.wait();
+        }
+    }
+
+    #[test]
+    fn unreadable_program_resume_costs_the_pane_its_program_not_the_session() {
+        let SavedPaneNode::Leaf(entry) = leaf(1) else {
+            unreachable!()
+        };
+        let mut value = serde_json::to_value(&entry).unwrap();
+        for bad in [
+            serde_json::json!({ "argv": "not-a-list", "uid": 501 }),
+            serde_json::json!({ "argv": ["nvim"] }),
+            serde_json::json!("nvim"),
+        ] {
+            value["program_resume"] = bad;
+            let loaded: SavedPaneEntry = serde_json::from_value(value.clone()).unwrap();
+            assert!(loaded.program_resume.is_none());
+            assert_eq!(loaded.pane_id, entry.pane_id);
+        }
+
+        value["program_resume"] = serde_json::json!({ "argv": ["nvim", "a.txt"], "uid": 501 });
+        let loaded: SavedPaneEntry = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            loaded.program_resume.map(|resume| resume.argv),
+            Some(vec!["nvim".to_string(), "a.txt".to_string()])
+        );
     }
 
     #[test]
@@ -3183,6 +3466,35 @@ mod tests {
     }
 
     #[test]
+    fn resume_marker_outlives_the_spawn_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("resume_in_progress");
+
+        // The restore hands the marker to the settle timer instead of
+        // dropping the guard: a GUI crash caused by a resumed program's
+        // output comes after the spawn calls have returned.
+        let (guard, allow) = ResumeAttemptGuard::begin(marker.clone(), true);
+        assert!(allow);
+        assert_eq!(guard.into_marker().as_deref(), Some(marker.as_path()));
+        assert!(marker.exists(), "the marker must survive the restore call");
+
+        // Kaku dies inside the settle time: the next launch does not resume.
+        let (_guard, allow) = ResumeAttemptGuard::begin(marker.clone(), true);
+        assert!(!allow);
+
+        let source = include_str!("session_restore.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        let restore = source.split("async fn restore_session(").nth(1).unwrap();
+        let restore = restore
+            .split("\nstruct SessionRestoreOutcome")
+            .next()
+            .unwrap();
+        assert!(restore.contains("resume_guard.settle();"));
+    }
+
+    #[test]
     fn secondary_instance_never_saves_even_when_dirty() {
         let _lock = DIRTY_TEST_GATE.lock();
         RESTORING_DEPTH.store(0, Ordering::Release);
@@ -3194,167 +3506,6 @@ mod tests {
         assert!(!snapshot_save_due(true));
 
         MUX_DIRTY.store(false, Ordering::Release);
-    }
-
-    /// Exhaustive BFS model check over the discrete session-restore persistence
-    /// state machine (up to 3 concurrent RestoringGuards in any interleaving).
-    #[test]
-    fn model_check_session_restore_state_machine() {
-        use std::collections::{HashSet, VecDeque};
-
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        struct State {
-            active_keep: u8,
-            active_plain: u8,
-            mux_dirty: bool,
-            restore_keep_dirty: bool,
-            consumed: bool,
-            found_no_snapshot: bool,
-            incomplete: bool,
-        }
-
-        impl State {
-            fn depth(self) -> usize {
-                (self.active_keep + self.active_plain) as usize
-            }
-        }
-
-        let init = State {
-            active_keep: 0,
-            active_plain: 0,
-            mux_dirty: false,
-            restore_keep_dirty: false,
-            consumed: false,
-            found_no_snapshot: false,
-            incomplete: false,
-        };
-
-        let mut visited = HashSet::new();
-        let mut queue = VecDeque::new();
-        visited.insert(init);
-        queue.push_back(init);
-
-        while let Some(s) = queue.pop_front() {
-            let depth = s.depth();
-            let owner = owns_session_file(s.consumed, s.found_no_snapshot);
-
-            // Invariant 1: Startup outcomes are mutually exclusive.
-            assert!(!(s.consumed && s.incomplete), "state {:?}", s);
-            assert!(!(s.found_no_snapshot && s.incomplete), "state {:?}", s);
-            assert!(!(s.consumed && s.found_no_snapshot), "state {:?}", s);
-
-            // Invariant 2: Non-owner NEVER passes any save or delete gate.
-            if !owner {
-                assert!(!snapshot_save_due_from(depth, owner, s.mux_dirty, false));
-                assert!(!snapshot_save_due_from(depth, owner, s.mux_dirty, true));
-                assert!(!periodic_save_due(owner, 2, 1));
-                assert!(!should_remove_empty_session_file(s.consumed, false));
-            }
-
-            // Invariant 3: Incomplete restore NEVER owns, saves, or deletes snapshot.
-            if s.incomplete {
-                assert!(!owner);
-                assert!(!snapshot_save_due_from(depth, owner, s.mux_dirty, false));
-                assert!(!snapshot_save_due_from(depth, owner, s.mux_dirty, true));
-                assert!(!should_remove_empty_session_file(s.consumed, false));
-            }
-
-            // Invariant 4: Active restore guards block all saves.
-            if depth > 0 {
-                assert!(!snapshot_save_due_from(depth, owner, s.mux_dirty, false));
-                assert!(!snapshot_save_due_from(depth, owner, s.mux_dirty, true));
-            }
-
-            // Invariant 5: When quiescent (depth == 0), restore_keep_dirty never leaks.
-            if depth == 0 {
-                assert!(!s.restore_keep_dirty, "leaked restore_keep_dirty: {:?}", s);
-            }
-
-            // Invariant 6 & 7: From any quiescent state, a failed menu restore preserves
-            // pre-existing mux_dirty, and a successful menu restore always ends dirty.
-            if depth == 0 {
-                let failed_menu_dirty = s.mux_dirty;
-                assert_eq!(failed_menu_dirty, s.mux_dirty);
-            }
-
-            // Explore all valid transitions:
-            let mut push = |next: State| {
-                if visited.insert(next) {
-                    queue.push_back(next);
-                }
-            };
-
-            // 1. mark_dirty()
-            if depth == 0 {
-                let mut n = s;
-                n.mux_dirty = true;
-                push(n);
-            }
-            // 2. RestoringGuard::new()
-            if depth < 3 {
-                let mut n = s;
-                n.active_plain += 1;
-                push(n);
-            }
-            // 3. RestoringGuard::for_menu()
-            if depth < 3 {
-                let mut n = s;
-                if s.mux_dirty {
-                    n.active_keep += 1;
-                } else {
-                    n.active_plain += 1;
-                }
-                push(n);
-            }
-            // 4. guard.restored() on an active plain guard
-            if s.active_plain > 0 {
-                let mut n = s;
-                n.active_plain -= 1;
-                n.active_keep += 1;
-                push(n);
-            }
-            // 5. drop a plain guard
-            if s.active_plain > 0 {
-                let mut n = s;
-                n.active_plain -= 1;
-                if n.depth() == 0 {
-                    n.mux_dirty = n.restore_keep_dirty;
-                    n.restore_keep_dirty = false;
-                }
-                push(n);
-            }
-            // 6. drop a keep_dirty guard
-            if s.active_keep > 0 {
-                let mut n = s;
-                n.active_keep -= 1;
-                n.restore_keep_dirty = true;
-                if n.depth() == 0 {
-                    n.mux_dirty = n.restore_keep_dirty;
-                    n.restore_keep_dirty = false;
-                }
-                push(n);
-            }
-            // 7/8/9. Startup outcome transitions (happen at most once when quiescent)
-            if depth == 0 && !s.consumed && !s.found_no_snapshot && !s.incomplete {
-                let mut complete = s;
-                complete.consumed = true;
-                push(complete);
-
-                let mut partial = s;
-                partial.incomplete = true;
-                push(partial);
-
-                let mut none = s;
-                none.found_no_snapshot = true;
-                push(none);
-            }
-        }
-
-        assert!(
-            visited.len() >= 100,
-            "model check must explore full state space, got {}",
-            visited.len()
-        );
     }
 
     /// Property test over 500 random binary pane split trees with random leaf

@@ -625,7 +625,6 @@ impl Domain for LocalDomain {
         // elevated sessions.
         let resume_token = if self.is_local_pty
             && self.resolve_exec_domain().is_none()
-            && !Path::new("/.flatpak-info").exists()
             && !crate::program_resume::is_current_process_elevated()
         {
             match crate::program_resume::ProgramResumeToken::generate() {

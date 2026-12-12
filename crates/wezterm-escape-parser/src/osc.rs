@@ -1546,6 +1546,8 @@ fn parse_program_resume_report(
     Ok(ProgramResumeReport { pid, time, action })
 }
 
+// Kaku only reads reports; the encoder exists for the round-trip tests.
+#[cfg(test)]
 impl ProgramResumeReport {
     /// Encode this report's canonical body prior to `:mac=<hex>`.
     pub fn encode_signed_body(&self) -> String {
