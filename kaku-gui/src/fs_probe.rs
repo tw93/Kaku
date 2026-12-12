@@ -179,7 +179,7 @@ impl Probe {
         let wait = wait.saturating_sub(spent);
         let (tx, rx) = std::sync::mpsc::channel();
         let owned = path.to_path_buf();
-        std::thread::spawn(move || {
+        crate::thread_util::spawn_with_pool(move || {
             let kind = check(&owned);
             RESULTS.lock().unwrap().push((owned, mount, kind));
             tx.send(kind).ok();

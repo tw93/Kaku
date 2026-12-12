@@ -354,7 +354,7 @@ impl PipeReader {
     fn spawn(mut pipe: impl Read + Send + 'static) -> Self {
         let buffer = Arc::new(Mutex::new((Vec::new(), false)));
         let shared = Arc::clone(&buffer);
-        std::thread::spawn(move || {
+        crate::thread_util::spawn_with_pool(move || {
             let mut chunk = [0u8; 4096];
             loop {
                 match pipe.read(&mut chunk) {
@@ -424,6 +424,9 @@ fn run_with_timeout(
     if cwd.is_dir() {
         command.current_dir(cwd);
     }
+    // A group of its own: scp runs ssh as a child, and the timeout below has
+    // to end both.
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
     let mut child = command
         .args(args)
         .env("PATH", child_path())
@@ -448,6 +451,15 @@ fn run_with_timeout(
         }
         let elapsed = started.elapsed();
         if elapsed > timeout {
+            // Killing scp alone left its ssh (waiting on a key touch, say)
+            // running as an orphan that held the pipes open.
+            if let Ok(group) = <libc::pid_t as std::convert::TryFrom<u32>>::try_from(child.id()) {
+                // SAFETY: `group` is the process group created for this
+                // child above, and the child has not been reaped yet.
+                unsafe {
+                    libc::killpg(group, libc::SIGKILL);
+                }
+            }
             child.kill().ok();
             child.wait().ok();
             anyhow::bail!("timed out after {}s", timeout.as_secs());
@@ -464,6 +476,44 @@ fn run_with_timeout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_timeout_ends_the_helper_and_what_it_started() {
+        // scp runs ssh as a child. Stand in for the pair with a shell that
+        // starts a long sleep and records its pid.
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let args = vec![
+            "-c".to_string(),
+            "sleep 60 & echo $! > \"$0\"; wait".to_string(),
+            pid_file.to_string_lossy().into_owned(),
+        ];
+        let err = run_with_timeout(
+            Path::new("/bin/sh"),
+            &args,
+            dir.path(),
+            Duration::from_millis(400),
+            || {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{:#}", err);
+
+        let grandchild: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // SAFETY: signal 0 only asks whether the process exists.
+        while unsafe { libc::kill(grandchild, 0) } == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the helper's child {} outlived the timeout",
+                grandchild
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 
     fn target(args: &[&str]) -> Option<SshTarget> {
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();

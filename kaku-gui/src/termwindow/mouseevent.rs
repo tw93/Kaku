@@ -47,6 +47,14 @@ fn clear_stale_tab_drag(state: &mut Option<super::TabDragState>, event: &MouseEv
     false
 }
 
+/// Whether a tab drag still describes the window. The reorder moves the
+/// active tab and reads slot positions taken at the press, so once a keyboard
+/// tab switch, a tab closing with its shell or a new tab changes either, the
+/// drag would move some other tab; it ends instead.
+fn tab_drag_is_current(dragged: usize, tabs_at_press: usize, active: usize, tabs: usize) -> bool {
+    dragged == active && tabs_at_press == tabs
+}
+
 /// How long a displaced neighbor takes to slide into its new slot.
 const TAB_SWAP_SLIDE_MS: u64 = 180;
 /// How long a released tab takes to slide from the pointer into its slot.
@@ -717,6 +725,7 @@ impl super::TermWindow {
         );
         self.tab_drag_state = Some(super::TabDragState {
             tab_idx,
+            tab_count: self.last_tab_index().map_or(0, |last| last + 1),
             start_event,
             has_dragged: false,
             drag_offset_x: 0.0,
@@ -802,6 +811,17 @@ impl super::TermWindow {
         };
 
         if event.mouse_buttons != WMB::LEFT {
+            return false;
+        }
+
+        let window_now = Mux::get()
+            .get_window(self.mux_window_id)
+            .map(|window| (window.get_active_idx(), window.len()));
+        if !window_now.is_some_and(|(active, tabs)| {
+            tab_drag_is_current(state.tab_idx, state.tab_count, active, tabs)
+        }) {
+            context.set_cursor(Some(MouseCursor::Arrow));
+            context.invalidate();
             return false;
         }
 
@@ -2815,6 +2835,17 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_drag_ends_when_the_window_changed_under_it() {
+        // Still the pressed tab, same tab count.
+        assert!(super::tab_drag_is_current(2, 4, 2, 4));
+        // Cmd+1 during the drag: the active tab is no longer the dragged one.
+        assert!(!super::tab_drag_is_current(2, 4, 0, 4));
+        // A tab closed with its shell, or a new tab opened.
+        assert!(!super::tab_drag_is_current(2, 4, 2, 3));
+        assert!(!super::tab_drag_is_current(2, 4, 2, 5));
+    }
+
+    #[test]
     fn tab_bar_hover_preserves_fancy_title_callback_coordinates() {
         let mouse = super::MouseInputState {
             last_mouse_coords: (7, 0),
@@ -2829,6 +2860,7 @@ mod tests {
     fn pending_tab_drag() -> Option<crate::termwindow::TabDragState> {
         Some(crate::termwindow::TabDragState {
             tab_idx: 1,
+            tab_count: 3,
             start_event: drag_event((20, 10), (20, 10), (0, 0)),
             has_dragged: true,
             drag_offset_x: 12.0,

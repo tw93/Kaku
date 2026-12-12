@@ -1060,6 +1060,8 @@ struct SplitDragState {
 /// State tracked during a live tab drag-reorder gesture.
 struct TabDragState {
     tab_idx: usize,
+    /// Tabs in the window at the press; see `mouseevent::tab_drag_is_current`.
+    tab_count: usize,
     start_event: MouseEvent,
     has_dragged: bool,
     /// Where the dragged tab is drawn, relative to its current slot.
@@ -3604,7 +3606,10 @@ impl TermWindow {
             self.apply_dimensions(&dimensions, None, &window, true);
             self.update_scrollbar();
             // Rebuild tab bar state synchronously so tab bar colors match the
-            // new palette in the same invalidate cycle as pane colors.
+            // new palette in the same invalidate cycle as pane colors. A
+            // per-window override keeps the global config generation, so the
+            // cached title inputs would compare equal and skip the rebuild.
+            self.title_format_key = None;
             self.update_title_impl();
             window.config_did_change(&config);
             self.quad_generation += 1;
@@ -7264,6 +7269,20 @@ mod tests {
             .next()
             .unwrap();
         assert!(reload.contains("window_configuration(self.window_state"));
+    }
+
+    #[test]
+    fn config_reload_drops_the_cached_title_inputs() {
+        // `ConfigHandle::overridden` reuses the global generation, so
+        // `window:set_config_overrides` leaves `TitleFormatKey` equal. The
+        // reload has to forget the key before it rebuilds the tab bar.
+        let source = include_str!("mod.rs").split("#[cfg(test)]").next().unwrap();
+        let reload = source.split("fn config_was_reloaded_impl(").nth(1).unwrap();
+        let reload = reload.split("\n    fn ").next().unwrap();
+        let (before_rebuild, _) = reload
+            .split_once("self.update_title_impl();")
+            .expect("reload rebuilds the tab bar");
+        assert!(before_rebuild.contains("self.title_format_key = None;"));
     }
 
     #[test]

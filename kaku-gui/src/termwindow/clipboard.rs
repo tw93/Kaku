@@ -253,7 +253,7 @@ impl TermWindow {
         };
         let pane = pane.clone();
         self.ssh_pastes_in_flight += 1;
-        std::thread::spawn(move || {
+        crate::thread_util::spawn_with_pool(move || {
             // One toast for a slow paste, whether the configuration check or
             // the upload is what takes long.
             let noticed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

@@ -82,8 +82,8 @@ impl LocalProcessInfo {
         let mut names = HashSet::new();
 
         fn flatten(item: &LocalProcessInfo, names: &mut HashSet<String>) {
-            if let Some(exe) = item.executable.file_name() {
-                names.insert(exe.to_string_lossy().into_owned());
+            if let Some(name) = executable_display_name(&item.executable) {
+                names.insert(name);
             }
             for proc in item.children.values() {
                 flatten(proc, names);
@@ -103,8 +103,8 @@ impl LocalProcessInfo {
 
         fn flatten(item: &LocalProcessInfo, pgid: u32, names: &mut HashSet<String>) {
             if item.pgid == pgid {
-                if let Some(exe) = item.executable.file_name() {
-                    names.insert(exe.to_string_lossy().into_owned());
+                if let Some(name) = executable_display_name(&item.executable) {
+                    names.insert(name);
                 }
             }
             for proc in item.children.values() {
@@ -117,9 +117,52 @@ impl LocalProcessInfo {
     }
 }
 
+/// The name a person knows an executable by. Tools that install each
+/// release side by side name the file after the release
+/// (`~/.local/share/claude/versions/2.1.346`), and the product is the
+/// directory above `versions`.
+fn executable_display_name(path: &std::path::Path) -> Option<String> {
+    let file = path.file_name()?.to_string_lossy();
+    let is_version = file.starts_with(|c: char| c.is_ascii_digit())
+        && file.chars().all(|c| c.is_ascii_digit() || c == '.');
+    if is_version {
+        let versions = path.parent()?;
+        if versions.file_name().is_some_and(|dir| dir == "versions") {
+            if let Some(product) = versions.parent().and_then(|dir| dir.file_name()) {
+                return Some(product.to_string_lossy().into_owned());
+            }
+        }
+    }
+    Some(file.into_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_versioned_install_is_named_after_its_product() {
+        let mut claude = proc(7, 7, "claude", vec![]);
+        claude.executable = PathBuf::from("/Users/u/.local/share/claude/versions/2.1.346");
+        let tree = proc(1, 1, "zsh", vec![claude]);
+        assert_eq!(
+            tree.flatten_to_exe_names(),
+            HashSet::from(["zsh".to_string(), "claude".to_string()])
+        );
+        assert_eq!(
+            tree.flatten_to_exe_names_in_group(7),
+            HashSet::from(["claude".to_string()])
+        );
+        // A version-looking name anywhere else stays what it is.
+        assert_eq!(
+            executable_display_name(std::path::Path::new("/opt/tools/3.12")),
+            Some("3.12".to_string())
+        );
+        assert_eq!(
+            executable_display_name(std::path::Path::new("/usr/bin/python3.12")),
+            Some("python3.12".to_string())
+        );
+    }
 
     fn proc(pid: u32, pgid: u32, exe: &str, children: Vec<LocalProcessInfo>) -> LocalProcessInfo {
         LocalProcessInfo {
