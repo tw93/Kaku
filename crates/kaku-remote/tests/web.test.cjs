@@ -16,6 +16,9 @@ const launchOptions = (args = []) => ({ args,
 const GPU_ARGS = ['--use-angle=metal', '--enable-gpu', '--ignore-gpu-blocklist'];
 // Every test opens its own isolated page and intercepts localhost:9988 in-page,
 // so running up to 3 concurrently uses the 3-vCPU CI runner without shared state.
+// Three pages at once stretch every timing, so wait for the event a test is about
+// (the load, the request, the erase), never for a fixed time or for state that
+// already holds before it: three tests failed that way on main (2026-12-07 to 12).
 describe('kaku web terminal', { concurrency: 3 }, () => {
 // Most tests read the DOM renderer's rows, so this browser has no WebGL and
 // also covers the page's fallback; the WebGL test launches its own.
@@ -253,7 +256,9 @@ test('a pairing link proves itself once and the device signs in afterwards', asy
   const context = await browser.newContext();
   t.after(() => context.close());
   const { p, errors } = await page(t, pairingLink(mac, secret), {}, context);
-  assert.equal(await p.evaluate(() => location.hash), '');
+  // The page erases the secret as it starts; page() only waits 100 ms, which
+  // parallel CI outran, so wait for the erase rather than read it at once.
+  await p.waitForFunction(() => location.hash === '');
   // Nothing is kept before Kaku admits the browser.
   assert.equal(await storedDevice(p), null);
   const first = await handshake(p, mac, { secret });
@@ -322,7 +327,7 @@ test('a link from earlier Kaku with the key in it still pairs', async t => {
   const context = await browser.newContext();
   t.after(() => context.close());
   const { p, errors } = await page(t, legacyLink(mac, secret), {}, context);
-  assert.equal(await p.evaluate(() => location.hash), '');
+  await p.waitForFunction(() => location.hash === '');
   const first = await handshake(p, mac, { secret, tag: null });
   assert.equal(first.signed, true);
   assert.equal(first.paired, true);
@@ -2273,7 +2278,11 @@ test('a page open across an update reloads into the new one on reconnect, once',
   await p.route('http://localhost:9988/', route => route.request().resourceType() === 'fetch'
     ? route.fulfill({ contentType: 'text/html', body: served })
     : route.fallback());
+  // Wait for the reload itself: window.probe already exists on the old page, so
+  // waiting for it alone returned before the reload under parallel CI load.
+  const reloaded = p.waitForEvent('load');
   await reconnect();
+  await reloaded;
   await p.waitForFunction(() => window.probe);
   assert.equal(loads, 1, 'a changed script reloads the page');
   await p.evaluate(() => connections.at(-1).onmessage({ data: '{"type":"pong"}' }));
