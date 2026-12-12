@@ -127,8 +127,14 @@ jobs:
       - name: Install cargo-nextest
         uses: taiki-e/install-action@f092c064826410a38929a5791d2c0225b94432fe # nextest
 
+      # The second run is not a repeat: the workspace run builds
+      # wezterm-escape-parser with the std feature its dependents turn on, and
+      # alone it builds with none, which is the only no_std build of its
+      # parser and tests anywhere in CI (`make test` runs the same pair).
       - name: Run tests
-        run: cargo nextest run --locked -E 'not test(shapecache::test::ligatures_jetbrains)'
+        run: |
+          cargo nextest run --locked -E 'not test(shapecache::test::ligatures_jetbrains)'
+          cargo nextest run --locked -p wezterm-escape-parser
 
   relay-check:
     name: Relay Build
