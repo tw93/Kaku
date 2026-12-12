@@ -523,4 +523,24 @@ fsh_chroma_state="$(
 [[ "$fsh_chroma_state" == "chroma=unset" ]] \
   || fail "expected bundled fast-syntax-highlighting setup to unset FAST_HIGHLIGHT[chroma-git], got: $fsh_chroma_state"
 
+# The plugin downloads its secondary theme with an untimed curl on first load;
+# without network the first shell hung. The bundled copy must be in place
+# before the plugin is sourced, so the plugin's own guard finds it.
+fsh_seed_state="$(
+  HOME="$tmp_home" XDG_CACHE_HOME="$tmp_home/fsh-cache" zsh -f -c '
+    plugin_dir="$HOME/.config/kaku/zsh/plugins/fast-syntax-highlighting"
+    mkdir -p "$plugin_dir/share"
+    print -r -- "# bundled free theme" > "$plugin_dir/share/free_theme.zsh"
+    printf "%s\n" \
+      "_zsh_highlight() { :; }" \
+      "[[ -e \$XDG_CACHE_HOME/fsh/secondary_theme.zsh ]] && print -r -- seeded-before-source" \
+      > "$plugin_dir/fast-syntax-highlighting.plugin.zsh"
+    source "$HOME/.config/kaku/zsh/kaku.zsh" >/dev/null 2>&1 || true
+    (( ${+functions[fast_syntax_highlighting_defer]} )) && fast_syntax_highlighting_defer
+    print -r -- "theme=$(<"$XDG_CACHE_HOME/fsh/secondary_theme.zsh")"
+  '
+)"
+[[ "$fsh_seed_state" == *"seeded-before-source"* && "$fsh_seed_state" == *"theme=# bundled free theme"* ]] \
+  || fail "expected the bundled secondary theme in place before fast-syntax-highlighting loads, got: $fsh_seed_state"
+
 echo "setup_zsh update-only smoke test passed"

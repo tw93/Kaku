@@ -1509,7 +1509,26 @@ fi
 if ! (( \${+functions[_zsh_highlight]} )) && [[ -f "\$KAKU_ZSH_DIR/plugins/fast-syntax-highlighting/fast-syntax-highlighting.plugin.zsh" ]]; then
     # Defer loading until first prompt display
     fast_syntax_highlighting_defer() {
-        source "\$KAKU_ZSH_DIR/plugins/fast-syntax-highlighting/fast-syntax-highlighting.plugin.zsh"
+        # On its first load the plugin fetches share/free_theme.zsh from
+        # GitHub's master branch with a curl that has no timeout, to source
+        # it later as its secondary theme. Where raw.githubusercontent.com
+        # is unreachable, the first shell hung for minutes and ran nothing
+        # typed into it. Put the bundled copy of that file where the plugin
+        # looks, resolving its work directory the way it does, so it never
+        # goes to the network.
+        local kaku_fsh_plugin="\$KAKU_ZSH_DIR/plugins/fast-syntax-highlighting"
+        local kaku_fsh_work="\${FAST_WORK_DIR:-\${XDG_CACHE_HOME:-\$HOME/.cache}/fast-syntax-highlighting}"
+        kaku_fsh_work="\${~kaku_fsh_work}"
+        if [[ ! -w "\$kaku_fsh_work" ]]; then
+            kaku_fsh_work="\${XDG_CACHE_HOME:-\$HOME/.cache}/fsh"
+            command mkdir -p "\$kaku_fsh_work" 2>/dev/null
+        fi
+        if [[ ! -e "\$kaku_fsh_work/secondary_theme.zsh" ]]; then
+            command cp "\$kaku_fsh_plugin/share/free_theme.zsh" "\$kaku_fsh_work/secondary_theme.zsh" 2>/dev/null \\
+                || : > "\$kaku_fsh_work/secondary_theme.zsh"
+        fi
+
+        source "\$kaku_fsh_plugin/fast-syntax-highlighting.plugin.zsh"
 
         # Override comment color: fsh default (fg=8) is invisible on dark backgrounds.
         typeset -gA FAST_HIGHLIGHT_STYLES
