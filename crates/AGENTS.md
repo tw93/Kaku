@@ -23,7 +23,7 @@ Key groups:
 - When shared cache helpers affect startup, verify the GUI consumer and avoid invalidating hot-path caches unnecessarily.
 - `wezterm-escape-parser` ProgramStatus accepts whitespace around key/value pairs and skips lexically malformed optional pairs without losing valid state. Preserve decoded-text control-character and size checks; permissive pair parsing must not weaken those boundaries. Regressions live in `src/osc.rs` (`program_status_trims_pair_whitespace`, `program_status_skips_malformed_optional_pairs`, and `program_status`).
 
-The web terminal, relay and desktop view package are in `.claude/rules/remote.md` at the repository root, loaded on reading those crates.
+The web terminal and relay are in `.claude/rules/remote.md` at the repository root, loaded on reading those crates.
 
 ## Cross-References
 

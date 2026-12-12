@@ -3,8 +3,7 @@
 //! travel inside the session, so through the relay they are sealed end to
 //! end and carry each side's DTLS fingerprint; the relay cannot put itself
 //! in the middle. Once the channel opens, the session's interactive replies
-//! and the desktop view's pictures take it, and page messages arriving on it
-//! join the relay's. Files stay on the relay. If the channel closes, both
+//! take it, and page messages arriving on it join the relay's. Files stay on the relay. If the channel closes, both
 //! go back to the relay.
 //!
 //! Every relay hop costs a round trip to the relay's region; a direct path
@@ -29,7 +28,7 @@ use tokio::sync::mpsc;
 /// keyframe is larger than some browsers take in one data channel message.
 const PIECE: usize = 16 * 1024;
 /// Data the channel may hold unsent before the session waits, so a slow path
-/// pushes back on the desktop's frame window instead of piling up here.
+/// pushes back on the session instead of piling up here.
 const MAX_BUFFERED: usize = 1024 * 1024;
 /// How long a direct path may take to open before the page's offer is
 /// dropped and the relay carries on alone.
@@ -49,7 +48,7 @@ const PUBLIC_STUN: &[&str] = &[
 const STUN_WAIT: Duration = Duration::from_millis(800);
 const STUN_MAGIC: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
 
-/// A message for the page: text (JSON) or a desktop picture.
+/// A message for the page: text (JSON) or a binary one.
 type Outgoing = (bool, Vec<u8>);
 
 /// The open direct path: its number, which the page's messages about it
@@ -83,10 +82,11 @@ fn control(text: &str) -> Option<Control> {
         .filter(|c| c.kind.starts_with("rtc_"))
 }
 
-/// Told to the helper whenever the pictures move to the other path: those
-/// still on the old one may never arrive, and its round trip says nothing
-/// about the new one.
-const PATH_CHANGED: &str = r#"{"type":"desktop_keyframe","path_changed":true}"#;
+/// Put on the session's inbox whenever its messages move to the other path:
+/// what was still on the old one may never arrive. The terminal session has
+/// nothing to redo (the page asks again itself), so it reads this as a
+/// message it does not know.
+const PATH_CHANGED: &str = r#"{"type":"path_changed"}"#;
 
 /// The last message a lane sends by the relay before it moves to path `id`,
 /// so the page takes what comes on the path only after what was already on

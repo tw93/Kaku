@@ -74,10 +74,10 @@ const PENDING_BYTES: usize = 16 << 10;
 /// the Mac's own timeout ends a socket that never proves itself well before.
 const PENDING_LIMIT: Duration = Duration::from_secs(11 * 60);
 /// Bytes per second one Mac's link carries in each direction, with a burst.
-/// 24 Mbps sustained is above what the desktop view's H.264 pictures and a
-/// 50 MB download need (a download's 256 KB window is the slower limit over
-/// most links), and the burst lets a whole file through at line speed; what
-/// it stops is a Mac and its own browser using the relay as a 150 Mbps pipe.
+/// 24 Mbps sustained is above what a 50 MB download needs (a download's
+/// 256 KB window is the slower limit over most links), and the burst lets a
+/// whole file through at line speed; what it stops is a Mac and its own
+/// browser using the relay as a 150 Mbps pipe.
 /// A link starts with only `HOST_RATE_START`, so reconnecting does not buy a
 /// fresh burst. Over the rate the relay reads that side more slowly instead
 /// of dropping it.
@@ -172,10 +172,6 @@ fn page_file(name: &str) -> Option<(&'static str, &'static [u8])> {
         "xterm-unicode11.js" => (
             "text/javascript; charset=utf-8",
             include_bytes!("../../kaku-remote/assets/web/xterm-unicode11.js"),
-        ),
-        "desktop.js" => (
-            "text/javascript; charset=utf-8",
-            include_bytes!("../../kaku-remote/assets/web/desktop.js"),
         ),
         "xterm.css" => (
             "text/css; charset=utf-8",

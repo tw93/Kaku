@@ -589,8 +589,8 @@
   };
   let notThisMac = null;
   let linkExpired = null;
-  // A desktop picture comes as one binary message: a zero byte, the length
-  // of its JSON header, the header, then the video bytes.
+  // A binary message: a zero byte, the length of its JSON header, the
+  // header, then any bytes after it. Kaku sends none today.
   const unpackFrame = (bytes) => {
     const len = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(1);
     const msg = JSON.parse(dec.decode(bytes.subarray(5, 5 + len)));
@@ -1178,9 +1178,9 @@
   setInterval(densityChanged, 2000);
   // Coming back to the page means using it here: claim the tab's size again,
   // in case the Mac took it back meanwhile.
-  const reclaim = () => { if (desktop?.active) return; macSized = false; claimed = ""; fit(); };
-  // Typing here after the Mac took the tab back (its own keys or clicks,
-  // the desktop view's among them) claims it again, as a click or coming
+  const reclaim = () => { macSized = false; claimed = ""; fit(); };
+  // Typing here after the Mac took the tab back (its own keys or clicks)
+  // claims it again, as a click or coming
   // back to the page does; otherwise the grid stayed the Mac window's size
   // until the next click.
   const takeBack = () => { if (macSized) reclaim(); };
@@ -1866,7 +1866,6 @@
   const showHistoryButton = () => { historyBtn.style.display = serverScrolled || pastOpen ? "block" : "none"; };
 
   stage.addEventListener("wheel", (ev) => {
-    if (desktop?.active) return;
     ev.preventDefault();
     ev.stopPropagation();
     const lineHeight = rowHeight();
@@ -1933,7 +1932,6 @@
   const fingerGap = (t) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
   let stoppedFling = false;
   stage.addEventListener("touchstart", (ev) => {
-    if (desktop?.active) return;
     stoppedFling = flingFrame !== 0;
     cancelAnimationFrame(flingFrame);
     flingFrame = 0;
@@ -1950,7 +1948,6 @@
     touchAt = performance.now();
   }, { passive: true, capture: true });
   stage.addEventListener("touchmove", (ev) => {
-    if (desktop?.active) return;
     if (pinchFrom && ev.touches.length === 2) {
       ev.preventDefault();
       pinchRatio = Math.max(0.5, Math.min(2, fingerGap(ev.touches) / pinchFrom));
@@ -1972,7 +1969,6 @@
     scrollInput(dy);
   }, { passive: false, capture: true });
   stage.addEventListener("touchend", (ev) => {
-    if (desktop?.active) return;
     if (pinchFrom) {
       if (ev.touches.length) return;
       pinchFrom = 0;
@@ -2004,7 +2000,6 @@
   // pinch preview and the drag, or the next one-finger touchend would apply
   // the stale pinch scale.
   stage.addEventListener("touchcancel", () => {
-    if (desktop?.active) return;
     pinchFrom = 0;
     pinchRatio = 1;
     termEl.style.transform = "";
@@ -2342,13 +2337,12 @@
         if (navigator.keyboard && navigator.keyboard.lock) return navigator.keyboard.lock(LOCKED_KEYS);
       }).catch(() => {}).finally(refocus);
     });
-    // The system's own full-screen keys do the same in the terminal; in the
-    // desktop view they go to the Mac, for its own windows.
+    // The system's own full-screen keys do the same in the terminal.
     window.addEventListener("keydown", (ev) => {
       const keys = IS_MAC
         ? ev.code === "KeyF" && ev.metaKey && ev.ctrlKey && !ev.altKey && !ev.shiftKey
         : ev.code === "F11" && !ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey;
-      if (!keys || desktop?.active) return;
+      if (!keys) return;
       ev.preventDefault();
       ev.stopImmediatePropagation();
       if (!ev.repeat) fs.click();
@@ -2904,35 +2898,8 @@
   };
 
   let copyOnSelect = true;
-  // Kaku Desktop: the Mac's own screen, offered when Kaku has its helper.
-  // Its code loads only then, from desktop.js.
-  let desktop = null;
-  let desktopLoading = false;
-  const loadDesktop = () => {
-    if (desktopLoading) return;
-    desktopLoading = true;
-    const script = document.createElement("script");
-    script.src = "assets/desktop.js";
-    script.onload = () => {
-      desktop = window.KakuDesktop.init({
-        send, toolsEl, stageEl: document.getElementById("stage"), isMac: IS_MAC, touch: TOUCH, toast, focusTerminal: () => { refocus(); reclaim(); }, terminalKeys: LOCKED_KEYS,
-        beforeEnter: () => {
-          stopScrolling();
-          closePast();
-          pinchFrom = 0;
-          pinchRatio = 1;
-          termEl.style.transform = "";
-        },
-      });
-    };
-    script.onerror = () => { desktopLoading = false; };
-    document.head.append(script);
-  };
-
   const onConfig = (cfg) => {
     verifyDigest = !!cfg.verify_digest;
-    if (cfg.desktop) loadDesktop();
-    desktop?.sessionStarted();
     if (typeof cfg.compose_right_option === "boolean") composeOption = { left: !!cfg.compose_left_option, right: cfg.compose_right_option };
     copyOnSelect = cfg.copy_on_select !== false;
     const theme = {};
@@ -3770,7 +3737,7 @@
     }
     return null;
   };
-  const sendOnce = async (file, name, socket, transfer, target, paste) => {
+  const sendOnce = async (file, name, socket, transfer, target) => {
     const id = ++uploadSeq;
     let finishLost;
     const lost = new Promise(resolve => { finishLost = () => resolve(null); });
@@ -3785,7 +3752,7 @@
       } finally { clearTimeout(timer); }
     };
     try {
-      send({ type: "upload_start", id, name, size: file.size, transfer, pane_id: target, paste });
+      send({ type: "upload_start", id, name, size: file.size, transfer, pane_id: target });
       // Small writes yield between chunks without shrinking the 512 KB
       // acknowledged window. Await encryption so it cannot bypass the socket
       // queue limit; unrelated input keeps its place in the same ordered chain.
@@ -3817,7 +3784,7 @@
     }
   };
   // Resolves to where the file landed on the Mac, once it did.
-  const sendFile = async (file, name, target = paneId, paste = true) => {
+  const sendFile = async (file, name, target = paneId) => {
     if (file.size > 50 * 1024 * 1024) { toast(`${name} is larger than 50 MB`); return; }
     const transfer = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -3826,7 +3793,7 @@
       if (!socket) break;
       let result;
       try {
-        result = await sendOnce(file, name, socket, transfer, target, paste);
+        result = await sendOnce(file, name, socket, transfer, target);
       } catch (_) {
         // The file could not be read (moved, or on a share that dropped).
         toast(`${name} was not sent because it could not be read.`);
@@ -3844,17 +3811,10 @@
     const ext = (file.type.split("/")[1] || "png").replace("jpeg", "jpg");
     return `pasted-${stamp}.${ext}`;
   };
-  // Dropped on the Mac's screen, files paste no path into a pane; Finder
-  // shows them once they all arrived.
-  const sendFiles = async (files, pasted, onDesktop = false) => {
+  const sendFiles = async (files, pasted) => {
     const target = paneId;
-    const landed = [];
-    for (const f of files) {
-      const path = await sendFile(f, pasted ? pastedName(f) : f.name, target, !onDesktop);
-      if (path) landed.push(path);
-    }
-    if (!onDesktop) refocus();
-    else if (landed.length && desktop?.active) send({ type: "desktop_reveal", paths: landed });
+    for (const f of files) await sendFile(f, pasted ? pastedName(f) : f.name, target);
+    refocus();
   };
   stage.addEventListener("dragover", (ev) => {
     if (![...(ev.dataTransfer?.types || [])].includes("Files")) return;
@@ -3867,7 +3827,7 @@
     const files = [...(ev.dataTransfer?.files || [])];
     if (!files.length) return;
     ev.preventDefault();
-    sendFiles(files, false, !!desktop?.active);
+    sendFiles(files, false);
   });
 
   const handle = (msg) => {
@@ -3883,7 +3843,6 @@
     else if (msg.type === "history") onHistory(msg);
     else if (msg.type.startsWith("file_")) onFile(msg);
     else if (msg.type === "paths_exist") pathQuestions.get(msg.id)?.(msg.exists);
-    else if (msg.type.startsWith("desktop_")) desktop?.handle(msg);
     else if (msg.type === "upload_ack") { const a = uploadAcks.get(msg.id); if (a) a(msg.received); }
     else if (msg.type === "uploaded") { const w = uploadWaiters.get(msg.id); if (w) { uploadWaiters.delete(msg.id); w(msg); } }
     else if (msg.type === "closed") {
@@ -3957,8 +3916,7 @@
   };
   // ── Direct path ──
   // Beside the relay, a WebRTC data channel straight to the Mac, offered
-  // once Kaku says it answers one (`direct`, or `desktop` from the private
-  // builds that had it first). The offer and answer go through
+  // once Kaku says it answers one (`direct`). The offer and answer go through
   // the sealed session, so the DTLS fingerprints in them are the Mac's and
   // this page's own. Once open, small messages and everything Kaku sends
   // interactively take it; files stay on the relay. `?p2p` tries it on a
@@ -3995,7 +3953,6 @@
     // Pieces still on the path are gone: start the screen over.
     sayHello();
     if (paneId !== null) send({ type: "attach", pane_id: paneId });
-    desktop?.resync?.();
     if (performance.now() - path.openedAt > 60000) directRetries = 0;
     if (directRetries >= DIRECT_RETRY_S.length) return;
     clearTimeout(directRetryTimer);
@@ -4139,7 +4096,7 @@
       if (msg.type === "rtc_answer") { answered(socket, msg); return; }
       if (msg.type === "rtc_ready") { laneReady(socket, msg); return; }
       if (msg.type === "rtc_closed") { directClosed(socket, msg); return; }
-      if (msg.type === "config" && (msg.direct || msg.desktop) && (relay || DIRECT_FORCED)) openDirect(socket, (m) => onMessage(socket, m));
+      if (msg.type === "config" && msg.direct && (relay || DIRECT_FORCED)) openDirect(socket, (m) => onMessage(socket, m));
       lastHeard = Date.now();
       if (msg.type === "config" || msg.type === "tabs" || msg.type === "frame" || msg.type === "pong") {
         clearTimeout(handshakeTimer);

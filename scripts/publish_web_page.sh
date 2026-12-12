@@ -18,7 +18,7 @@ WEB="$ROOT/crates/kaku-remote/assets/web"
 
 OUT="$(mktemp -d "${TMPDIR:-/tmp}/kaku-web.XXXXXX")"
 mkdir -p "$OUT/assets"
-for name in xterm.js xterm-webgl.js xterm-unicode11.js desktop.js xterm.css icon.png \
+for name in xterm.js xterm-webgl.js xterm-unicode11.js xterm.css icon.png \
 	icon-192.png icon-512.png icon-maskable.png manifest.webmanifest \
 	LICENSE-xterm LICENSE-xterm-webgl LICENSE-xterm-unicode11 \
 	font-regular.woff2 font-medium.woff2 font-symbols.woff2; do

@@ -104,7 +104,7 @@ For TUI display corruption after interactive CLIs re-render prompts or selection
 Claude Code loads each `.claude/rules/*.md` when a file matching its `paths:` is read. On another runtime, read the matching file before working there.
 
 - `.claude/rules/tab-bar.md`: read before proposing any control in the tab bar; it records what was tried and rejected.
-- `.claude/rules/remote.md`: web terminal, relay and the desktop view package. Read it before proposing any remote access design; registration tokens and pairing QR codes were rejected.
+- `.claude/rules/remote.md`: web terminal and relay. Read it before proposing any remote access design; registration tokens and pairing QR codes were rejected.
 - `.claude/rules/ci.md` (`.github/workflows/**`): CI jobs, the docs-only path filter, runner limits, Build Validation and the `release.sh` preflight that reads them.
 - `.claude/rules/shell-integration.md` (`assets/shell-integration/**`): Starship prompt scope and its duplicated predicate, generated-zsh escaping and the compinit cache. Read it before editing any installer.
 - `.claude/rules/bundle.md` (`scripts/build.sh`, `kaku-gui/src/main.rs`, `crates/procinfo/src/macos.rs`, and the scripts that exec the CLI): the one-binary bundle layout. Read it before proposing a separate CLI binary or bundling `Frameworks/`.
@@ -129,7 +129,7 @@ Files under `.claude/` are gitignored; add a new rule or reference with `git add
 
 For GUI or rendering issues, read `kaku-gui/AGENTS.md` first and verify with `make app`, not only `make dev`.
 
-The maintainer's installed `/Applications/Kaku.app` is the private package with the remote desktop view (2026-10-26). A request to replace their local app means building that package from current main: build the helper in Release first, then build the private package with `PROFILE=release-opt CARGO_FEATURES=kaku-gui/desktop KAKU_DESKTOP_HELPER=<helper-executable> OUT_DIR=dist/private ./scripts/build.sh --app-only --native-arch`. The build checks helper architecture and signs it before the main executable. Check that `Contents/MacOS/kaku-desktop` is in the bundle before the swap; never swap in a Release, Nightly or plain `build.sh` package, since that removes the desktop view. The feature itself is described in `.claude/rules/remote.md`.
+A request to replace the maintainer's installed `/Applications/Kaku.app` means building the app from current main with `PROFILE=release-opt ./scripts/build.sh --app-only --native-arch`, the same features Release ships. The private package with the remote desktop view is gone (removed 2026-12-12, see `.claude/rules/remote.md`).
 
 Restarting Kaku (2026-10-14, narrowed 2026-10-21): run `scripts/restart_kaku.sh` only when the maintainer asks for a restart in the current message (重启 Kaku). Swapping a new build into `/Applications`, or an earlier request in the session, is not a request to restart: finish the swap, then ask and wait, since the restart ends the maintainer's own windows and any agent session inside Kaku. An agent session running inside Kaku ends with it, so write the reply first, tell the maintainer to reopen the session with `claude -c` (or the equivalent), and make the script the last action. Its log is `~/Library/Logs/kaku-restart.log`.
 

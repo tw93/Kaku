@@ -13,8 +13,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 mod awake;
-#[cfg(feature = "desktop")]
-mod desktop;
 mod fonts;
 mod p2p;
 mod pairing;
@@ -66,10 +64,6 @@ struct ConfigInfo {
     font_families: Vec<String>,
     /// Files of those families the user installed, for the page to fetch.
     font_files: Vec<fonts::FontFile>,
-    /// The Mac's screen can be shown in the page (the `desktop` feature,
-    /// with its helper installed). Left out when false.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    desktop: bool,
     /// This Kaku answers the page's offer of a direct path beside the
     /// relay; a page talking to an older one offers nothing.
     direct: bool,
@@ -146,7 +140,6 @@ fn config_info() -> ConfigInfo {
         font_family,
         font_families: page_fonts.families,
         font_files: page_fonts.files,
-        desktop: desktop_available(),
         direct: true,
         verify_digest: true,
         font_size: cfg.font_size,
@@ -916,12 +909,3 @@ mod host_guard_tests {
     }
 }
 
-#[cfg(feature = "desktop")]
-fn desktop_available() -> bool {
-    desktop::available()
-}
-
-#[cfg(not(feature = "desktop"))]
-fn desktop_available() -> bool {
-    false
-}

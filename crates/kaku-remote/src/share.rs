@@ -532,8 +532,8 @@ struct PageCaps {
     deflate: bool,
 }
 
-/// First byte of a deflated message; JSON starts with `{` and a desktop
-/// picture with 0, which stays as it is, being video already.
+/// First byte of a deflated message; JSON starts with `{` and a binary
+/// message with 0, which stays as it is.
 const DEFLATED: u8 = 1;
 
 /// A text message for a page that inflates: `DEFLATED`, then the message

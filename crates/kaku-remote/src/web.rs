@@ -39,8 +39,6 @@ const XTERM_WEBGL_JS: &str = include_str!("../assets/web/xterm-webgl.js");
 /// @xterm/addon-unicode11 0.8.0 (MIT, npm integrity verified): Unicode 11
 /// character widths, so emoji take the two cells Kaku gives them.
 const XTERM_UNICODE11_JS: &str = include_str!("../assets/web/xterm-unicode11.js");
-/// The desktop view, loaded by the page only when Kaku offers it.
-const DESKTOP_JS: &str = include_str!("../assets/web/desktop.js");
 // Kaku's bundled terminal font: Regular for text, Medium for bold, matching
 // the dark-theme weights in the bundled kaku.lua, and the icons of its
 // bundled Symbols Nerd Font. WOFF2 from scripts/build_web_fonts.py.
@@ -326,7 +324,6 @@ pub(crate) fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
             "text/javascript; charset=utf-8",
             XTERM_UNICODE11_JS.as_bytes(),
         ),
-        "assets/desktop.js" => ("text/javascript; charset=utf-8", DESKTOP_JS.as_bytes()),
         "assets/font-regular.woff2" => ("font/woff2", FONT_REGULAR),
         "assets/font-medium.woff2" => ("font/woff2", FONT_MEDIUM),
         "assets/font-symbols.woff2" => ("font/woff2", FONT_SYMBOLS),
@@ -563,9 +560,6 @@ enum WebClientMsg {
         transfer: String,
         #[serde(default)]
         pane_id: Option<usize>,
-        /// Paste the saved path into the pane; the desktop view keeps it out.
-        #[serde(default = "yes")]
-        paste: bool,
     },
     UploadCancel {
         id: u32,
@@ -1259,14 +1253,10 @@ impl UploadReply {
     }
 }
 
-fn yes() -> bool {
-    true
-}
-
 /// The pane an upload's path is pasted into: the one the page named, else
-/// the attached one, and none for a file dropped on the desktop view.
-fn upload_target(pane_id: Option<usize>, paste: bool, attached: Option<usize>) -> Option<usize> {
-    paste.then(|| pane_id.or(attached)).flatten()
+/// the attached one.
+fn upload_target(pane_id: Option<usize>, attached: Option<usize>) -> Option<usize> {
+    pane_id.or(attached)
 }
 
 /// Apply one upload message; a reply only when the upload finished or failed.
@@ -1297,9 +1287,8 @@ fn handle_upload(
             size,
             transfer,
             pane_id,
-            paste,
         } => {
-            let target = upload_target(*pane_id, *paste, attached);
+            let target = upload_target(*pane_id, attached);
             if !transfer.is_empty()
                 && (transfer.len() != 32 || !transfer.bytes().all(|b| b.is_ascii_hexdigit()))
             {
@@ -2813,8 +2802,9 @@ fn request_tabs(reply: mpsc::Sender<Vec<TabInfo>>) {
 
 /// One browser, whatever carries its messages: the local WebSocket or the
 /// relay tunnel. `inbox` yields the page's JSON messages and `outbox` takes
-/// ours; `frames` takes the desktop view's pictures as binary messages. The
-/// session ends when either side goes away.
+/// ours; `frames` is a binary lane beside it that nothing sends on since the
+/// Mac-screen view was removed, so it is dropped at once. The session ends
+/// when either side goes away.
 pub(crate) async fn run_session(
     mut inbox: mpsc::Receiver<String>,
     outbox: crate::queue::Sender<String>,
@@ -2823,15 +2813,8 @@ pub(crate) async fn run_session(
 ) {
     let _awake = crate::awake::Awake::hold();
     let (direct_inbox, outbox, frames) = crate::p2p::wrap(inbox, outbox, frames);
-    #[cfg(feature = "desktop")]
-    {
-        inbox = crate::desktop::tap(direct_inbox, outbox.clone(), frames);
-    }
-    #[cfg(not(feature = "desktop"))]
-    {
-        inbox = direct_inbox;
-        drop(frames);
-    }
+    inbox = direct_inbox;
+    drop(frames);
     if let Some(json) = encode(&WebServerMsg::Config(&crate::config_info())) {
         if outbox.send(json).await.is_err() {
             return;
@@ -4364,14 +4347,16 @@ mod tests {
     }
 
     #[test]
-    fn a_desktop_upload_pastes_nowhere() {
-        let msg: WebClientMsg =
-            serde_json::from_str(r#"{"type":"upload_start","id":1,"name":"a","size":1}"#).unwrap();
-        assert!(matches!(msg, WebClientMsg::UploadStart { paste: true, .. }));
-        assert_eq!(upload_target(None, true, Some(9)), Some(9));
-        assert_eq!(upload_target(Some(4), true, Some(9)), Some(4));
-        assert_eq!(upload_target(Some(4), false, Some(9)), None);
-        assert_eq!(upload_target(None, false, Some(9)), None);
+    fn an_upload_pastes_into_the_named_pane_else_the_attached_one() {
+        // A page cached from before still sends `paste`; it is ignored.
+        let msg: WebClientMsg = serde_json::from_str(
+            r#"{"type":"upload_start","id":1,"name":"a","size":1,"paste":true}"#,
+        )
+        .unwrap();
+        assert!(matches!(msg, WebClientMsg::UploadStart { id: 1, .. }));
+        assert_eq!(upload_target(None, Some(9)), Some(9));
+        assert_eq!(upload_target(Some(4), Some(9)), Some(4));
+        assert_eq!(upload_target(None, None), None);
     }
 
     #[test]
@@ -4408,7 +4393,6 @@ mod tests {
                 size: 0,
                 transfer: transfer.clone(),
                 pane_id: Some(42),
-                paste: true,
             },
             &mut reconnected,
             Some(99),
@@ -4427,7 +4411,6 @@ mod tests {
                 size: 0,
                 transfer: transfer.clone(),
                 pane_id: Some(42),
-                paste: true,
             },
             &mut reconnected,
             Some(99),
