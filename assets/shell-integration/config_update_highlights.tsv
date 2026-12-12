@@ -126,3 +126,5 @@
 48	在 ssh 会话里按 Cmd+V 可以直接粘贴截图
 49	Pick Pure Black in kaku config, and see running apps before closing or quitting
 49	在 kaku config 中可选 Pure Black 纯黑主题，关闭或退出前会列出正在运行的程序
+50	Typing git commands in zsh no longer lags, and agents can read a command's exit code
+50	在 zsh 里输入 git 命令不再卡顿，编码助手可以读到命令的退出码
