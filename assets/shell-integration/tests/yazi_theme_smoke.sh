@@ -216,6 +216,28 @@ output="$(
 assert_file_contains 'dark = "kaku-light"' "$theme_light"
 assert_file_contains 'light = "kaku-light"' "$theme_light"
 
+home_white="$tmp_dir/home-white"
+mkdir -p "$home_white/.config/kaku"
+cat <<'EOF' >"$home_white/.config/kaku/kaku.lua"
+local wezterm = require 'wezterm'
+local config = wezterm.config_builder()
+config.color_scheme = 'Pure White'
+return config
+EOF
+
+run_setup "$home_white"
+
+wrapper_white="$home_white/.config/kaku/${shell_variant}/bin/yazi"
+theme_white="$home_white/.config/yazi/theme.toml"
+output="$(
+  HOME="$home_white" \
+  PATH="$home_white/.config/kaku/${shell_variant}/bin:$tmp_dir/realbin:$PATH" \
+  "$wrapper_white" --version
+)"
+[[ "$output" == "real-yazi --version" ]]
+assert_file_contains 'dark = "kaku-light"' "$theme_white"
+assert_file_contains 'light = "kaku-light"' "$theme_white"
+
 # Fresh configs must use the #:schema comment yazi supports, never a $schema key
 # (yazi >= 26.5.6 rejects the key and fails to start, see issue #457).
 keymap_new="$home_new/.config/yazi/keymap.toml"

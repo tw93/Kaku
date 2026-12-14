@@ -77,8 +77,8 @@ local user_has_custom_window_frame = false
 -- First explicit color_scheme selection found in the user config, recorded
 -- here so the theme probe below (is_user_light_theme) does not have to
 -- re-read the same file. Values: nil = user config not scanned,
--- 'none' = scanned with no explicit selection, or 'light' | 'dark' | 'black'
--- | 'auto'.
+-- 'none' = scanned with no explicit selection, or 'light' | 'white' | 'dark'
+-- | 'black' | 'auto'.
 local user_theme_selection = nil
 
 -- Single scan of the user config (runs once at load time).
@@ -106,6 +106,8 @@ do
         if user_theme_selection == 'none' and trimmed:match('^config%.color_scheme%s*=') then
           if trimmed:match("^config%.color_scheme%s*=%s*['\"]Kaku Light['\"]") then
             user_theme_selection = 'light'
+          elseif trimmed:match("^config%.color_scheme%s*=%s*['\"]Pure White['\"]") then
+            user_theme_selection = 'white'
           elseif trimmed:match("^config%.color_scheme%s*=%s*['\"]Kaku Dark['\"]") then
             user_theme_selection = 'dark'
           elseif trimmed:match("^config%.color_scheme%s*=%s*['\"]Pure Black['\"]") then
@@ -2513,7 +2515,7 @@ local kaku_yazi_theme_marker_end = "# ===== End Kaku Yazi Flavor (managed) =====
 local function current_yazi_flavor(window)
   local overrides = window and window:get_config_overrides() or {}
   local scheme = resolve_kaku_color_scheme(overrides.color_scheme or config.color_scheme)
-  return scheme == 'Kaku Light' and 'kaku-light' or 'kaku-dark'
+  return (scheme == 'Kaku Light' or scheme == 'Pure White') and 'kaku-light' or 'kaku-dark'
 end
 
 local function strip_managed_yazi_theme_block(content)
@@ -3592,6 +3594,15 @@ local KAKU = {
   PURE_BLACK = '#000000',
   PURE_SURFACE = '#111017',
   PURE_SURFACE_ACTIVE = '#1c1a24',
+  -- Pure White: Kaku Light on a pure white ground with neutral surfaces.
+  PURE_WHITE = '#FFFFFF',
+  PURE_WHITE_INACTIVE_BG = '#F7F7F7',
+  PURE_WHITE_SURFACE = '#F2F2F2',
+  PURE_WHITE_SURFACE_ACTIVE = '#E5E5E5',
+  PURE_WHITE_BORDER = '#E5E5E5',
+  PURE_WHITE_INACTIVE_BORDER = '#EBEBEB',
+  PURE_WHITE_SPLIT = '#DCDCDC',
+  PURE_WHITE_SCROLLBAR = '#C8C8C8',
   GREEN = '#58d8ad',
   ORANGE = '#daae76',
   PINK = '#d383da',
@@ -4399,7 +4410,7 @@ local function is_user_light_theme()
     -- User config missing or unreadable.
     return false
   end
-  if user_theme_selection == 'light' then
+  if user_theme_selection == 'light' or user_theme_selection == 'white' then
     return true
   end
   if user_theme_selection == 'dark' or user_theme_selection == 'black' then
@@ -4495,7 +4506,7 @@ wezterm.on('window-config-reloaded', function(window, pane)
   end
   local overrides = window:get_config_overrides() or {}
   local scheme = resolve_kaku_color_scheme(overrides.color_scheme or config.color_scheme)
-  local is_light = scheme == 'Kaku Light'
+  local is_light = scheme == 'Kaku Light' or scheme == 'Pure White'
   sync_claude_code_theme(is_light)
   local overrides_changed = false
 
@@ -4875,6 +4886,44 @@ config.color_schemes['Kaku Light'] = {
   },
 }
 
+-- ===== Pure White Theme =====
+-- Kaku Light on a pure white ground with neutral stepped surfaces instead of
+-- warm cream.
+config.color_schemes['Pure White'] = (function()
+  local function copy(value)
+    if type(value) ~= 'table' then
+      return value
+    end
+    local out = {}
+    for key, item in pairs(value) do
+      out[key] = copy(item)
+    end
+    return out
+  end
+  local scheme = copy(config.color_schemes['Kaku Light'])
+  scheme.background = KAKU.PURE_WHITE
+  scheme.cursor_fg = KAKU.PURE_WHITE
+  scheme.selection_bg = KAKU.PURE_WHITE_SURFACE_ACTIVE
+  scheme.scrollbar_thumb = KAKU.PURE_WHITE_SCROLLBAR
+  scheme.split = KAKU.PURE_WHITE_SPLIT
+  scheme.color_overrides['#575653'] = KAKU.PURE_WHITE_SURFACE
+  scheme.color_overrides['#585754'] = KAKU.PURE_WHITE_SURFACE
+  scheme.color_overrides['#225FA6'] = KAKU.PURE_WHITE_SURFACE
+  scheme.color_overrides['#1C6C66'] = KAKU.PURE_WHITE_SURFACE
+  scheme.color_overrides['#536907'] = KAKU.PURE_WHITE_SURFACE
+  scheme.color_overrides['#8E6B02'] = KAKU.PURE_WHITE_SURFACE
+  scheme.color_overrides['#403E3C'] = KAKU.PURE_WHITE_SURFACE_ACTIVE
+  local tab_bar = scheme.tab_bar
+  tab_bar.background = KAKU.PURE_WHITE
+  tab_bar.inactive_tab_edge = KAKU.PURE_WHITE
+  tab_bar.active_tab.bg_color = KAKU.PURE_WHITE_SURFACE_ACTIVE
+  tab_bar.inactive_tab.bg_color = KAKU.PURE_WHITE
+  tab_bar.inactive_tab_hover.bg_color = KAKU.PURE_WHITE_SURFACE
+  tab_bar.new_tab.bg_color = KAKU.PURE_WHITE
+  tab_bar.new_tab_hover.bg_color = KAKU.PURE_WHITE_SURFACE
+  return scheme
+end)()
+
 -- Legacy alias for compatibility
 config.color_schemes['Kaku Theme'] = config.color_schemes['Kaku Dark']
 config.color_scheme = resolve_kaku_color_scheme(config.color_scheme)
@@ -4903,6 +4952,23 @@ get_window_frame_colors = function(scheme)
       border_right_color = '#E8E1D0',
       border_top_color = '#FFFCF0',
       border_bottom_color = '#E8E1D0',
+    }
+  elseif scheme == 'Pure White' then
+    return {
+      active_titlebar_bg = KAKU.PURE_WHITE,
+      inactive_titlebar_bg = KAKU.PURE_WHITE_INACTIVE_BG,
+      active_titlebar_fg = '#100F0F',
+      inactive_titlebar_fg = '#575653',
+      active_titlebar_border_bottom = KAKU.PURE_WHITE_BORDER,
+      inactive_titlebar_border_bottom = KAKU.PURE_WHITE_INACTIVE_BORDER,
+      border_left_width = 1,
+      border_right_width = 1,
+      border_top_height = 1,
+      border_bottom_height = 1,
+      border_left_color = KAKU.PURE_WHITE_BORDER,
+      border_right_color = KAKU.PURE_WHITE_BORDER,
+      border_top_color = KAKU.PURE_WHITE,
+      border_bottom_color = KAKU.PURE_WHITE_BORDER,
     }
   else
     local ground = scheme == 'Pure Black' and KAKU.PURE_BLACK or KAKU.BLACK
@@ -4934,8 +5000,9 @@ do
     -- colors painted on the first frame, producing a visible light strip at the
     -- top until window-config-reloaded re-runs build_managed_window_frame.
     config.window_frame = (function()
-      local initial_scheme = initial_is_light_theme and 'Kaku Light'
-        or (user_theme_selection == 'black' and 'Pure Black' or 'Kaku Dark')
+      local initial_scheme = user_theme_selection == 'white' and 'Pure White'
+        or (initial_is_light_theme and 'Kaku Light'
+        or (user_theme_selection == 'black' and 'Pure Black' or 'Kaku Dark'))
       local window_frame_colors = get_window_frame_colors(initial_scheme)
       return {
         font = wezterm.font({ family = 'JetBrains Mono', weight = 'Regular' }),

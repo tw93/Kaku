@@ -201,7 +201,13 @@ pub fn build_default_schemes() -> HashMap<String, Palette> {
 
 /// Scheme names that Kaku defines itself. Settings lists them under their fixed
 /// labels, so [`user_color_schemes`] never reports them.
-const KAKU_OWN_SCHEMES: [&str; 4] = ["Kaku Dark", "Pure Black", "Kaku Light", "Kaku Theme"];
+const KAKU_OWN_SCHEMES: [&str; 5] = [
+    "Kaku Dark",
+    "Pure Black",
+    "Kaku Light",
+    "Pure White",
+    "Kaku Theme",
+];
 
 /// Names of the color schemes the user provides.
 ///
@@ -815,7 +821,7 @@ else
 end
 
 -- New installs start in Kaku Dark. Pick another theme in Settings, or change this line:
--- 'Kaku Light', 'Pure Black', or 'Auto' to follow macOS appearance.
+-- 'Kaku Light', 'Pure White', 'Pure Black', or 'Auto' to follow macOS appearance.
 config.color_scheme = 'Kaku Dark'
 
 -- User overrides:
@@ -954,7 +960,13 @@ mod tests {
         let palettes: std::collections::HashMap<String, crate::Palette> = lua.load(format!(
             "local config = {{ color_schemes = {{}} }}\nlocal KAKU = {{{constants}\n}}\n{schemes}\nreturn config.color_schemes"
         )).eval().expect("bundled palette literals");
-        for name in ["Kaku Dark", "Pure Black", "Kaku Light", "Kaku Theme"] {
+        for name in [
+            "Kaku Dark",
+            "Pure Black",
+            "Kaku Light",
+            "Pure White",
+            "Kaku Theme",
+        ] {
             let expected = palettes.get(name).expect("bundled Kaku palette");
             assert_eq!(
                 crate::ColorSchemeRegistry::new().get(name),
@@ -970,6 +982,7 @@ mod tests {
             ("Kaku Dark", (0x15, 0x14, 0x1b)),
             ("Pure Black", (0x00, 0x00, 0x00)),
             ("Kaku Light", (0xff, 0xfc, 0xf0)),
+            ("Pure White", (0xff, 0xff, 0xff)),
             ("Kaku Theme", (0x15, 0x14, 0x1b)),
         ] {
             let mut config = crate::Config::default();

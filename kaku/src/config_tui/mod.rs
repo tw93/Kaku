@@ -330,7 +330,13 @@ fn theme_choices() -> Vec<String> {
 /// Appends discovered scheme names after the fixed labels, dropping duplicates
 /// so a scheme that shares a label cannot appear twice.
 fn merge_theme_choices(discovered: Vec<String>) -> Vec<String> {
-    let mut labels = choices(&["Auto", "Kaku Dark", "Pure Black", "Kaku Light"]);
+    let mut labels = choices(&[
+        "Auto",
+        "Kaku Dark",
+        "Pure Black",
+        "Kaku Light",
+        "Pure White",
+    ]);
     for name in discovered {
         if !labels.iter().any(|existing| existing == &name) {
             labels.push(name);
@@ -1793,6 +1799,7 @@ mod tests {
                 "Kaku Dark",
                 "Pure Black",
                 "Kaku Light",
+                "Pure White",
                 "Example Dark"
             ])
         );
@@ -1807,6 +1814,7 @@ mod tests {
                 "Kaku Dark",
                 "Pure Black",
                 "Kaku Light",
+                "Pure White",
                 "Example Dark",
             ]),
         );
@@ -1816,7 +1824,7 @@ mod tests {
             .position(|f| f.lua_key == "color_scheme")
             .expect("color_scheme field to exist");
         app.mode = Mode::Selecting;
-        app.select_index = 4;
+        app.select_index = 5;
         app.confirm_select();
 
         assert_eq!(theme_field(&app).value, "Example Dark");
@@ -1853,7 +1861,14 @@ mod tests {
                 .expect("write config");
             let mut app = App::with_theme_choices(
                 config_path.clone(),
-                choices(&["Auto", "Kaku Dark", "Pure Black", "Kaku Light", name]),
+                choices(&[
+                    "Auto",
+                    "Kaku Dark",
+                    "Pure Black",
+                    "Kaku Light",
+                    "Pure White",
+                    name,
+                ]),
             );
             app.load_config();
             let idx = app

@@ -176,7 +176,7 @@ resolve_kaku_flavor_from_config() {
 			' "$config_file"
 		)"
 		if [[ -n "$scheme_line" ]]; then
-			if [[ "$scheme_line" == *"Kaku Light"* ]]; then
+			if [[ "$scheme_line" == *"Kaku Light"* || "$scheme_line" == *"Pure White"* ]]; then
 				printf '%s\n' "kaku-light"
 				return
 			fi
@@ -388,7 +388,7 @@ resolve_kaku_flavor_from_config() {
 			' "$config_file"
 		)"
 		if [[ -n "$scheme_line" ]]; then
-			if [[ "$scheme_line" == *"Kaku Light"* ]]; then
+			if [[ "$scheme_line" == *"Kaku Light"* || "$scheme_line" == *"Pure White"* ]]; then
 				printf '%s\n' "kaku-light"
 				return
 			fi

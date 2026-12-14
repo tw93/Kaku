@@ -129,7 +129,7 @@ Install lazygit with `brew install lazygit` or via `kaku init`.
 
 Press `Cmd + Shift + Y` to launch yazi in the current pane. The shell wrapper `y` also launches yazi and syncs the shell working directory on exit. When another program such as Codex or vim is running in the pane, yazi opens in a new tab in the pane's directory instead of typing into that program, and closing that tab returns to the tab you came from.
 
-**Theme sync**: Kaku automatically updates `~/.config/yazi/theme.toml` to match the active color scheme (Kaku Dark or Kaku Light). No manual yazi theme setup needed.
+**Theme sync**: Kaku automatically updates `~/.config/yazi/theme.toml` to match the active color scheme (dark themes use `kaku-dark`, while Kaku Light and Pure White use `kaku-light`). No manual yazi theme setup needed.
 
 Install yazi with `brew install yazi` or via `kaku init`.
 

@@ -176,6 +176,14 @@ fn light_palette() -> ThemePalette {
     }
 }
 
+/// Kaku Light's accents on the Pure White theme's pure white ground.
+fn white_palette() -> ThemePalette {
+    ThemePalette {
+        bg: rgb("#FFFFFF"),
+        ..light_palette()
+    }
+}
+
 fn cached_theme(palette: ThemePalette) -> CachedTheme {
     CachedTheme {
         palette,
@@ -231,6 +239,7 @@ fn builtin_kaku_theme(config: &Config) -> Option<CachedTheme> {
             return Some(cached_theme(dark));
         }
         Some("Kaku Light") => return Some(cached_theme(light)),
+        Some("Pure White") => return Some(cached_theme(white_palette())),
         Some("Pure Black") => return Some(cached_theme(black_palette())),
         _ => {}
     }
@@ -273,10 +282,13 @@ fn parse_color_scheme_selection_line(line: &str) -> Option<ColorSchemeSelection>
     }
 
     let rhs = color_scheme_assignment_rhs(trimmed)?;
-    if rhs_starts_with_quoted_literal(rhs, "Kaku Light") {
+    if rhs_starts_with_quoted_literal(rhs, "Kaku Light")
+        || rhs_starts_with_quoted_literal(rhs, "Pure White")
+    {
         return Some(ColorSchemeSelection::Light);
     }
     if rhs_starts_with_quoted_literal(rhs, "Kaku Dark")
+        || rhs_starts_with_quoted_literal(rhs, "Pure Black")
         || rhs_starts_with_quoted_literal(rhs, "Kaku Theme")
     {
         return Some(ColorSchemeSelection::Dark);
@@ -446,8 +458,8 @@ mod tests {
     use super::{
         appearance_sensitive_theme, builtin_kaku_theme, cached_theme, color_distance,
         color_scheme_selection_from_content, dark_palette, has_enough_separation,
-        is_current_theme_cache_hit, luminance, parse_color_scheme_selection_line, pick_visible,
-        rgb, ColorSchemeSelection,
+        is_current_theme_cache_hit, light_palette, luminance, parse_color_scheme_selection_line,
+        pick_visible, rgb, ColorSchemeSelection,
     };
 
     /// A user palette wins over `color_scheme` in the terminal, so Settings must
@@ -462,6 +474,17 @@ mod tests {
         assert!(!palette.is_light);
         assert_eq!(palette.primary, dark_palette().primary);
         assert_eq!(palette.text, dark_palette().text);
+    }
+
+    #[test]
+    fn kaku_pure_white_settings_sit_on_pure_white_with_light_accents() {
+        let mut config = config::Config::default_config();
+        config.color_scheme = Some("Pure White".to_string());
+        let palette = builtin_kaku_theme(&config).expect("Pure White").palette;
+        assert_eq!(palette.bg, rgb("#FFFFFF"));
+        assert!(palette.is_light);
+        assert_eq!(palette.primary, light_palette().primary);
+        assert_eq!(palette.text, light_palette().text);
     }
 
     #[test]
@@ -510,7 +533,15 @@ mod tests {
             Some(ColorSchemeSelection::Light)
         );
         assert_eq!(
+            parse_color_scheme_selection_line("config.color_scheme = 'Pure White'"),
+            Some(ColorSchemeSelection::Light)
+        );
+        assert_eq!(
             parse_color_scheme_selection_line("config.color_scheme = \"Kaku Dark\""),
+            Some(ColorSchemeSelection::Dark)
+        );
+        assert_eq!(
+            parse_color_scheme_selection_line("config.color_scheme = 'Pure Black'"),
             Some(ColorSchemeSelection::Dark)
         );
         assert_eq!(
