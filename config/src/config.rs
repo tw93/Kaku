@@ -520,6 +520,10 @@ pub struct Config {
     #[dynamic(default)]
     pub macos_global_hotkey_mode: MacosGlobalHotkeyMode,
 
+    /// Stacking and usable screen bounds for the dedicated drawer only.
+    #[dynamic(default)]
+    pub macos_global_hotkey_window_level: MacosGlobalHotkeyWindowLevel,
+
     #[dynamic(
         default = "default_hotkey_height_percent",
         validate = "validate_hotkey_height_percent"
@@ -2751,10 +2755,22 @@ mod tests {
             defaults.macos_global_hotkey_mode,
             super::MacosGlobalHotkeyMode::Drawer
         );
+        assert_eq!(
+            defaults.macos_global_hotkey_window_level,
+            super::MacosGlobalHotkeyWindowLevel::AboveMenuBar
+        );
         assert_eq!(defaults.macos_global_hotkey_height_percent, 100.0 / 3.0);
         assert_eq!(defaults.macos_global_hotkey_animation_duration_ms, 200);
         assert!(defaults.macos_global_hotkey_hide_on_focus_loss);
         assert_eq!(defaults.macos_global_hotkey_extend_behind_notch, None);
+        let floating = hotkey_overrides("return {macos_global_hotkey_window_level='Floating'}");
+        let config = super::Config::from_dynamic(&floating, Default::default()).unwrap();
+        assert_eq!(
+            config.macos_global_hotkey_window_level,
+            super::MacosGlobalHotkeyWindowLevel::Floating
+        );
+        let invalid = hotkey_overrides("return {macos_global_hotkey_window_level='Unknown'}");
+        assert!(super::Config::from_dynamic(&invalid, Default::default()).is_err());
         for mode in ["Drawer", "Ordinary"] {
             let value = hotkey_overrides(&format!("return {{macos_global_hotkey_mode='{mode}',macos_global_hotkey_height_percent=100,macos_global_hotkey_animation_duration_ms=0,macos_global_hotkey_hide_on_focus_loss=false,macos_global_hotkey_extend_behind_notch=false}}"));
             let config = super::Config::from_dynamic(&value, Default::default()).unwrap();
@@ -4166,6 +4182,13 @@ pub enum MacosGlobalHotkeyMode {
     #[default]
     Drawer,
     Ordinary,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, FromDynamic, ToDynamic)]
+pub enum MacosGlobalHotkeyWindowLevel {
+    #[default]
+    AboveMenuBar,
+    Floating,
 }
 
 impl Default for WindowPadding {

@@ -27,7 +27,7 @@ use cocoa::foundation::{
     NSUInteger,
 };
 use config::window::WindowLevel;
-use config::{is_light_color, ConfigHandle, RgbaColor, SrgbaTuple};
+use config::{is_light_color, ConfigHandle, MacosGlobalHotkeyWindowLevel, RgbaColor, SrgbaTuple};
 use core_foundation::base::{CFTypeID, TCFType};
 use core_foundation::bundle::{CFBundleGetBundleWithIdentifier, CFBundleGetFunctionPointerForName};
 use core_foundation::data::{CFData, CFDataGetBytePtr, CFDataRef};
@@ -773,8 +773,11 @@ fn hotkey_panel_style_mask(mask: NSWindowStyleMask) -> NSWindowStyleMask {
         | NSWindowStyleMask::NSFullSizeContentViewWindowMask
 }
 
-fn hotkey_window_level() -> NSWindowLevel {
+fn hotkey_window_level(level: MacosGlobalHotkeyWindowLevel) -> NSWindowLevel {
     use objc2_core_graphics::{CGWindowLevelForKey, CGWindowLevelKey};
+    if level == MacosGlobalHotkeyWindowLevel::Floating {
+        return window_level_to_nswindow_level(WindowLevel::AlwaysOnTop);
+    }
     // Cover both the menu bar and status items, but leave system popups above us.
     i64::from(
         CGWindowLevelForKey(CGWindowLevelKey::MainMenuWindowLevelKey)
@@ -1295,15 +1298,21 @@ impl WindowedScreenState {
     }
 }
 
-fn hotkey_panel_frame(screen: ScreenGeometry, height_percent: f64) -> NSRect {
-    // AppKit points, not backing pixels. The drawer covers the menu bar area.
-    let height = screen.frame.size.height * height_percent / 100.;
+fn hotkey_bounds(screen: ScreenGeometry, level: MacosGlobalHotkeyWindowLevel) -> NSRect {
+    match level {
+        MacosGlobalHotkeyWindowLevel::AboveMenuBar => screen.frame,
+        MacosGlobalHotkeyWindowLevel::Floating => screen.visible_frame,
+    }
+}
+
+fn hotkey_panel_frame(bounds: NSRect, height_percent: f64) -> NSRect {
+    let height = bounds.size.height * height_percent / 100.;
     NSRect::new(
         NSPoint::new(
-            screen.frame.origin.x,
-            screen.frame.origin.y + screen.frame.size.height - height,
+            bounds.origin.x,
+            bounds.origin.y + bounds.size.height - height,
         ),
-        NSSize::new(screen.frame.size.width, height),
+        NSSize::new(bounds.size.width, height),
     )
 }
 
@@ -2419,7 +2428,11 @@ impl WindowOps for Window {
                 .map(|view| view.simple_fullscreen_active.get())
                 .unwrap_or(false);
 
+        // The floating drawer already starts below the menu bar in visibleFrame.
         let should_apply_notch_padding = (simple_full_screen || hotkey_panel)
+            && (!hotkey_panel
+                || config.macos_global_hotkey_window_level
+                    == MacosGlobalHotkeyWindowLevel::AboveMenuBar)
             && !native_full_screen
             && !hotkey_extend_behind_notch(
                 hotkey_panel,
@@ -3053,7 +3066,7 @@ impl WindowInner {
                                 let simple_fullscreen = inner.is_fullscreen();
                                 let hotkey_panel = is_hotkey_panel(*inner.window);
                                 let adjusted = if hotkey_panel {
-                                    hotkey_panel_frame(screen, inner.drawer_height_percent())
+                                    inner.drawer_frame(screen)
                                 } else {
                                     frame_after_display_topology_change(
                                         frame,
@@ -3262,7 +3275,9 @@ impl WindowInner {
                 panel.setResizeIncrements_(increments);
                 let _: () = msg_send![*panel, registerForDraggedTypes:
                     NSArray::arrayWithObject(nil, appkit::NSFilenamesPboardType)];
-                panel.setLevel_(hotkey_window_level());
+                panel.setLevel_(hotkey_window_level(
+                    self.config.macos_global_hotkey_window_level,
+                ));
                 panel.setCollectionBehavior_(hotkey_collection_behavior(
                     self.window.collectionBehavior(),
                     macos_version_major(),
@@ -3296,9 +3311,11 @@ impl WindowInner {
         }
     }
 
-    /// A nonactivating panel can take keyboard focus without activating Kaku
-    /// or leaving the foreground app's fullscreen Space. Keep the same NSView
-    /// (and Metal surface) when installing the terminal's native panel host.
+    fn drawer_frame(&self, screen: ScreenGeometry) -> NSRect {
+        let bounds = hotkey_bounds(screen, self.config.macos_global_hotkey_window_level);
+        hotkey_panel_frame(bounds, self.drawer_height_percent())
+    }
+
     /// The height the drawer opens at: the user's last drag, else the config.
     fn drawer_height_percent(&self) -> f64 {
         WindowView::get_this(unsafe { &**self.view })
@@ -3306,6 +3323,9 @@ impl WindowInner {
             .unwrap_or(self.config.macos_global_hotkey_height_percent)
     }
 
+    /// A nonactivating panel can take keyboard focus without activating Kaku
+    /// or leaving the foreground app's fullscreen Space. Keep the same NSView
+    /// (and Metal surface) when installing the terminal's native panel host.
     pub(crate) fn show_global_hotkey_window(&mut self) {
         if self.defer_hotkey_visibility(true) {
             return;
@@ -3315,7 +3335,7 @@ impl WindowInner {
             if let Some(geometry) =
                 hotkey_screen_geometry(self.config.macos_global_hotkey_follow_mouse)
             {
-                let frame = hotkey_panel_frame(geometry, self.drawer_height_percent());
+                let frame = self.drawer_frame(geometry);
                 self.animate_hotkey_slide(frame, geometry.frame, true);
             }
             // Cmd+H may have hidden the app independently of the hotkey.
@@ -3638,7 +3658,7 @@ impl WindowInner {
     fn set_window_level(&mut self, level: WindowLevel) {
         unsafe {
             let level = if self.dedicated_hotkey {
-                hotkey_window_level()
+                hotkey_window_level(self.config.macos_global_hotkey_window_level)
             } else {
                 window_level_to_nswindow_level(level)
             };
@@ -3826,9 +3846,12 @@ impl WindowInner {
     fn config_did_change(&mut self, config: &ConfigHandle) {
         let dpi_changed =
             self.config.dpi != config.dpi || self.config.dpi_by_screen != config.dpi_by_screen;
+        let panel_level_changed =
+            self.config.macos_global_hotkey_window_level != config.macos_global_hotkey_window_level;
         let panel_layout_changed = is_hotkey_panel(*self.window)
-            && (self.config.macos_global_hotkey_height_percent
-                != config.macos_global_hotkey_height_percent
+            && (panel_level_changed
+                || self.config.macos_global_hotkey_height_percent
+                    != config.macos_global_hotkey_height_percent
                 || hotkey_extend_behind_notch(
                     true,
                     self.config.macos_global_hotkey_extend_behind_notch,
@@ -3869,8 +3892,14 @@ impl WindowInner {
         self.apply_decorations();
         if panel_layout_changed {
             self.cancel_hotkey_slide();
+            if panel_level_changed {
+                unsafe {
+                    self.window
+                        .setLevel_(hotkey_window_level(config.macos_global_hotkey_window_level));
+                }
+            }
             if let Some(screen) = screen_geometry_for_window(*self.window) {
-                let frame = hotkey_panel_frame(screen, self.drawer_height_percent());
+                let frame = self.drawer_frame(screen);
                 unsafe {
                     self.window.setFrame_display_(frame, NO);
                 }
@@ -5982,7 +6011,7 @@ mod tests {
             visible_frame: NSRect::new(NSPoint::new(-1200., 900.), NSSize::new(1200., 850.)),
         };
         for percent in [10., 50., 100.] {
-            let frame = hotkey_panel_frame(screen, percent);
+            let frame = hotkey_panel_frame(screen.frame, percent);
             assert_eq!(frame.size.height, 900. * percent / 100.);
             assert_eq!(frame.size.width, 1200.);
             assert_eq!(frame.origin.x, -1200.);
@@ -6161,15 +6190,15 @@ mod tests {
         let reload = production_method(source, "fn config_did_change(&mut self,");
         let resign = production_method(source, "extern \"C\" fn did_resign_key(");
         let parameters = production_method(source, "fn get_os_parameters(");
-        assert!(reveal.contains("hotkey_panel_frame(geometry, self.drawer_height_percent())"));
-        assert!(refresh.contains("hotkey_panel_frame(screen, inner.drawer_height_percent())"));
+        assert!(reveal.contains("self.drawer_frame(geometry)"));
+        assert!(refresh.contains("inner.drawer_frame(screen)"));
         assert!(animate.contains("self.config.macos_global_hotkey_animation_duration_ms"));
         assert!(resign.contains("inner.config.macos_global_hotkey_hide_on_focus_loss"));
         assert!(parameters.contains("config.macos_global_hotkey_extend_behind_notch"));
         let toggle = production_method(source, "pub(crate) fn global_hotkey_should_hide(");
         assert!(toggle.contains("drawer_hotkey_should_hide("));
         assert!(toggle.contains("self.config.macos_global_hotkey_hide_on_focus_loss"));
-        assert!(reload.contains("hotkey_panel_frame("));
+        assert!(reload.contains("self.drawer_frame(screen)"));
         assert!(reload.contains("reverse_when_auto_hide_disabled("));
         assert!(reload.contains("dpi_changed || panel_layout_changed"));
         assert!(reload.contains("screen_geometry_for_window(*self.window)"));
@@ -7209,7 +7238,10 @@ mod tests {
                 visible_frame: NSRect::new(NSPoint::new(0., 1117.), NSSize::new(1080., 1895.)),
             },
         ] {
-            let frame = hotkey_panel_frame(screen, 100. / 3.);
+            let frame = hotkey_panel_frame(
+                hotkey_bounds(screen, MacosGlobalHotkeyWindowLevel::AboveMenuBar),
+                100. / 3.,
+            );
             assert_eq!(frame.origin.x, screen.frame.origin.x);
             assert_eq!(frame.size.width, screen.frame.size.width);
             assert!((frame.size.height - screen.frame.size.height / 3.).abs() < 1e-9);
@@ -7224,16 +7256,48 @@ mod tests {
             visible_frame: NSRect::new(NSPoint::new(-1920., 650.), NSSize::new(1920., 205.)),
         };
         assert!(nsrect_approx_eq(
-            hotkey_panel_frame(screen, 100. / 3.),
+            hotkey_panel_frame(
+                hotkey_bounds(screen, MacosGlobalHotkeyWindowLevel::AboveMenuBar),
+                100. / 3.
+            ),
             NSRect::new(NSPoint::new(-1920., 520.), NSSize::new(1920., 360.)),
             0.
         ));
     }
 
     #[test]
+    fn floating_drawer_uses_visible_bounds_and_preserves_dragged_height() {
+        let level = MacosGlobalHotkeyWindowLevel::Floating;
+        assert_eq!(
+            hotkey_window_level(level),
+            window_level_to_nswindow_level(WindowLevel::AlwaysOnTop)
+        );
+        assert!(
+            hotkey_window_level(level)
+                < hotkey_window_level(MacosGlobalHotkeyWindowLevel::AboveMenuBar)
+        );
+        let screen = ScreenGeometry {
+            frame: NSRect::new(NSPoint::new(-1920., -200.), NSSize::new(1920., 1080.)),
+            visible_frame: NSRect::new(NSPoint::new(-1850., -200.), NSSize::new(1850., 1055.)),
+        };
+        let bounds = hotkey_bounds(screen, level);
+        assert!(nsrect_approx_eq(
+            hotkey_panel_frame(bounds, 100.),
+            screen.visible_frame,
+            0.
+        ));
+        let half = hotkey_panel_frame(bounds, 50.);
+        assert_eq!(rect_top(half), rect_top(screen.visible_frame));
+        assert_eq!(
+            hotkey_height_percent_from(half.size.height, bounds.size.height),
+            Some(50.)
+        );
+    }
+
+    #[test]
     fn hotkey_panel_is_above_the_menu_bar_but_keeps_system_popups_above_it() {
         use objc2_core_graphics::{CGWindowLevelForKey, CGWindowLevelKey};
-        let level = hotkey_window_level();
+        let level = hotkey_window_level(MacosGlobalHotkeyWindowLevel::AboveMenuBar);
         assert!(
             level
                 > i64::from(CGWindowLevelForKey(
@@ -7262,13 +7326,16 @@ mod tests {
         }
         let source = include_str!("window.rs");
         let prepare = production_method(source, "fn prepare_global_hotkey_panel(");
-        assert!(prepare.contains("panel.setLevel_(hotkey_window_level())"));
+        assert!(prepare.contains("panel.setLevel_(hotkey_window_level("));
+        let reload = production_method(source, "fn config_did_change(&mut self,");
+        assert!(reload.contains("panel_level_changed"));
+        assert!(reload.contains("setLevel_(hotkey_window_level("));
         let level = production_method(
             &source[source.find("impl WindowInner {").unwrap()..],
             "fn set_window_level(",
         );
         assert!(level.contains("self.dedicated_hotkey"));
-        assert!(level.contains("hotkey_window_level()"));
+        assert!(level.contains("hotkey_window_level(self.config.macos_global_hotkey_window_level)"));
         let resize = production_method(source, "extern \"C\" fn did_resize(");
         assert!(resize.contains("nswindow_level_to_window_level(level, hotkey_panel)"));
         let parameters = production_method(source, "fn get_os_parameters(");
@@ -7330,8 +7397,7 @@ mod tests {
     fn hotkey_panel_display_refresh_uses_drawer_layout_not_mouse_selection() {
         let source = include_str!("window.rs");
         let refresh = production_method(source, "pub(crate) fn refresh_after_display_change(");
-        assert!(refresh.contains("hotkey_panel_frame("));
-        assert!(refresh.contains("hotkey_panel_frame(screen, inner.drawer_height_percent())"));
+        assert!(refresh.contains("inner.drawer_frame(screen)"));
         assert!(refresh.contains("frame_after_display_topology_change("));
         assert!(refresh.contains("!simple_fullscreen && !hotkey_panel"));
         assert!(!refresh.contains("hotkey_screen_geometry("));
@@ -7347,7 +7413,7 @@ mod tests {
         let terminate = production_method(source, "pub(crate) fn on_app_terminating(");
         assert!(terminate.contains("inner.restore_ordinary_window()"));
         let reveal = production_method(source, "pub(crate) fn show_global_hotkey_window(");
-        assert!(reveal.contains("hotkey_panel_frame(geometry, self.drawer_height_percent())"));
+        assert!(reveal.contains("self.drawer_frame(geometry)"));
         let persist = production_method(source, "fn persist_window_state(");
         assert!(persist.contains("is_hotkey_panel(window)"));
         let remember = production_method(source, "fn remember_last_closed_window_position(");
@@ -9742,8 +9808,10 @@ impl WindowView {
                     let window = window.load();
                     let frame = unsafe { NSWindow::frame(*window) };
                     if let Some(screen) = screen_geometry_for_window(*window) {
+                        let bounds =
+                            hotkey_bounds(screen, inner.config.macos_global_hotkey_window_level);
                         if let Some(percent) =
-                            hotkey_height_percent_from(frame.size.height, screen.frame.size.height)
+                            hotkey_height_percent_from(frame.size.height, bounds.size.height)
                         {
                             this.hotkey_height_percent.set(Some(percent));
                         }
