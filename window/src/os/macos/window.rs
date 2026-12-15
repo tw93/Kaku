@@ -773,8 +773,11 @@ fn hotkey_panel_style_mask(mask: NSWindowStyleMask) -> NSWindowStyleMask {
         | NSWindowStyleMask::NSFullSizeContentViewWindowMask
 }
 
-fn hotkey_window_level() -> NSWindowLevel {
+fn hotkey_window_level(level: Option<i32>) -> NSWindowLevel {
     use objc2_core_graphics::{CGWindowLevelForKey, CGWindowLevelKey};
+    if let Some(level) = level {
+        return i64::from(level);
+    }
     // Cover both the menu bar and status items, but leave system popups above us.
     i64::from(
         CGWindowLevelForKey(CGWindowLevelKey::MainMenuWindowLevelKey)
@@ -3262,7 +3265,9 @@ impl WindowInner {
                 panel.setResizeIncrements_(increments);
                 let _: () = msg_send![*panel, registerForDraggedTypes:
                     NSArray::arrayWithObject(nil, appkit::NSFilenamesPboardType)];
-                panel.setLevel_(hotkey_window_level());
+                panel.setLevel_(hotkey_window_level(
+                    self.config.macos_global_hotkey_window_level,
+                ));
                 panel.setCollectionBehavior_(hotkey_collection_behavior(
                     self.window.collectionBehavior(),
                     macos_version_major(),
@@ -3638,7 +3643,7 @@ impl WindowInner {
     fn set_window_level(&mut self, level: WindowLevel) {
         unsafe {
             let level = if self.dedicated_hotkey {
-                hotkey_window_level()
+                hotkey_window_level(self.config.macos_global_hotkey_window_level)
             } else {
                 window_level_to_nswindow_level(level)
             };
@@ -3826,7 +3831,17 @@ impl WindowInner {
     fn config_did_change(&mut self, config: &ConfigHandle) {
         let dpi_changed =
             self.config.dpi != config.dpi || self.config.dpi_by_screen != config.dpi_by_screen;
-        let panel_layout_changed = is_hotkey_panel(*self.window)
+        let hotkey_panel = is_hotkey_panel(*self.window);
+        if hotkey_panel
+            && self.config.macos_global_hotkey_window_level
+                != config.macos_global_hotkey_window_level
+        {
+            unsafe {
+                self.window
+                    .setLevel_(hotkey_window_level(config.macos_global_hotkey_window_level));
+            }
+        }
+        let panel_layout_changed = hotkey_panel
             && (self.config.macos_global_hotkey_height_percent
                 != config.macos_global_hotkey_height_percent
                 || hotkey_extend_behind_notch(
@@ -7231,9 +7246,16 @@ mod tests {
     }
 
     #[test]
+    fn hotkey_window_level_preserves_numeric_overrides() {
+        for level in [-1, 0, 3, 7, 26] {
+            assert_eq!(hotkey_window_level(Some(level)), i64::from(level));
+        }
+    }
+
+    #[test]
     fn hotkey_panel_is_above_the_menu_bar_but_keeps_system_popups_above_it() {
         use objc2_core_graphics::{CGWindowLevelForKey, CGWindowLevelKey};
-        let level = hotkey_window_level();
+        let level = hotkey_window_level(None);
         assert!(
             level
                 > i64::from(CGWindowLevelForKey(
@@ -7262,13 +7284,15 @@ mod tests {
         }
         let source = include_str!("window.rs");
         let prepare = production_method(source, "fn prepare_global_hotkey_panel(");
-        assert!(prepare.contains("panel.setLevel_(hotkey_window_level())"));
+        assert!(prepare.contains("panel.setLevel_(hotkey_window_level("));
+        let reload = production_method(source, "fn config_did_change(&mut self,");
+        assert!(reload.contains("setLevel_(hotkey_window_level("));
         let level = production_method(
             &source[source.find("impl WindowInner {").unwrap()..],
             "fn set_window_level(",
         );
         assert!(level.contains("self.dedicated_hotkey"));
-        assert!(level.contains("hotkey_window_level()"));
+        assert!(level.contains("hotkey_window_level(self.config.macos_global_hotkey_window_level)"));
         let resize = production_method(source, "extern \"C\" fn did_resize(");
         assert!(resize.contains("nswindow_level_to_window_level(level, hotkey_panel)"));
         let parameters = production_method(source, "fn get_os_parameters(");

@@ -520,6 +520,10 @@ pub struct Config {
     #[dynamic(default)]
     pub macos_global_hotkey_mode: MacosGlobalHotkeyMode,
 
+    /// Native macOS drawer level. None keeps the drawer above the menu bar.
+    #[dynamic(default)]
+    pub macos_global_hotkey_window_level: Option<i32>,
+
     #[dynamic(
         default = "default_hotkey_height_percent",
         validate = "validate_hotkey_height_percent"
@@ -2740,6 +2744,32 @@ mod tests {
                 "accepted {}",
                 field
             );
+        }
+    }
+
+    #[test]
+    fn global_hotkey_window_level_accepts_only_optional_integers() {
+        use wezterm_dynamic::{FromDynamic, ToDynamic};
+        let parse = |level: &str| {
+            let value = hotkey_overrides(&format!(
+                "return {{macos_global_hotkey_window_level={level}}}"
+            ));
+            super::Config::from_dynamic(&value, Default::default())
+        };
+        assert_eq!(
+            super::Config::default().macos_global_hotkey_window_level,
+            None
+        );
+        assert_eq!(parse("nil").unwrap().macos_global_hotkey_window_level, None);
+        for level in [-1, 0, 3, 7, 26] {
+            let config = parse(&level.to_string()).unwrap();
+            assert_eq!(config.macos_global_hotkey_window_level, Some(level));
+            let roundtrip =
+                super::Config::from_dynamic(&config.to_dynamic(), Default::default()).unwrap();
+            assert_eq!(roundtrip.macos_global_hotkey_window_level, Some(level));
+        }
+        for invalid in ["'Floating'", "1.5", "2147483648", "-2147483649"] {
+            assert!(parse(invalid).is_err(), "accepted {}", invalid);
         }
     }
 

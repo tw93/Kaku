@@ -5048,6 +5048,7 @@ config.macos_global_hotkey_follow_mouse = false
 -- config.macos_global_hotkey_appearance = { window_background_opacity = 0.85 }
 -- config.macos_global_hotkey_padding = { left = '16px', right = '16px', top = '8px', bottom = '8px' }
 config.macos_global_hotkey_mode = 'Drawer'
+-- config.macos_global_hotkey_window_level = 3 -- nil keeps the drawer above the menu bar
 config.macos_global_hotkey_height_percent = 100 / 3
 config.macos_global_hotkey_animation_duration_ms = 200
 config.macos_global_hotkey_hide_on_focus_loss = true

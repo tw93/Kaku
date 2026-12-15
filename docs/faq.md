@@ -223,6 +223,15 @@ Base configuration reloads update inherited fields, and removing an override res
 
 ### Drawer behavior
 
+To keep the drawer open behind a higher-level launcher such as Raycast:
+
+```lua
+config.macos_global_hotkey_window_level = 3
+config.macos_global_hotkey_hide_on_focus_loss = false
+```
+
+`macos_global_hotkey_window_level` takes a signed 32-bit macOS window level. For example, `0` is the normal window level and `3` is the floating level. Omit it or set it to `nil` to restore the default above the menu bar. This changes only the drawer's stacking order, not its frame or padding. At lower levels the menu bar or Dock can cover part of the drawer.
+
 These behaviors have drawer-specific defaults rather than inheriting ordinary-window geometry:
 
 ```lua
