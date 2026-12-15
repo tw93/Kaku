@@ -223,10 +223,18 @@ Base configuration reloads update inherited fields, and removing an override res
 
 ### Drawer behavior
 
+To keep the drawer open behind a higher-level launcher such as Raycast:
+
+```lua
+config.macos_global_hotkey_window_level = 3
+config.macos_global_hotkey_hide_on_focus_loss = false
+```
+
+`macos_global_hotkey_window_level` takes a signed 32-bit macOS window level. For example, `0` is the normal window level and `3` is the floating level. Omit it or set it to `nil` to restore the default above the menu bar. This changes only the drawer's stacking order, not its frame or padding. At lower levels the menu bar or Dock can cover part of the drawer.
+
 These behaviors have drawer-specific defaults rather than inheriting ordinary-window geometry:
 
 ```lua
-config.macos_global_hotkey_window_level = 'AboveMenuBar'
 config.macos_global_hotkey_height_percent = 100 / 3
 config.macos_global_hotkey_animation_duration_ms = 200
 config.macos_global_hotkey_hide_on_focus_loss = true
@@ -234,18 +242,9 @@ config.macos_global_hotkey_hide_on_focus_loss = true
 -- config.macos_global_hotkey_extend_behind_notch = false
 ```
 
-To keep the drawer open while using a launcher such as Raycast, set both options:
+Height is a percentage of the physical display frame in the range `(0, 100]`. The drawer remains full-width and top-aligned. Animation duration is in milliseconds, from 0 (no animation) to 10000; the macOS Reduce Motion setting always disables animation. Turning off focus-loss hiding pins the drawer until you hide it with the hotkey.
 
-```lua
-config.macos_global_hotkey_window_level = 'Floating'
-config.macos_global_hotkey_hide_on_focus_loss = false
-```
-
-`Floating` keeps the drawer above normal windows but below higher-level panels. It uses the display's visible frame, leaving room for the menu bar and Dock. The default, `AboveMenuBar`, uses the full display. Neither setting changes ordinary windows.
-
-Height is a percentage of the selected frame in the range `(0, 100]`. The drawer spans that frame's width and aligns to its top. Animation duration is in milliseconds, from 0 (no animation) to 10000; the macOS Reduce Motion setting always disables animation. Turning off focus-loss hiding pins the drawer until you hide it with the hotkey.
-
-In `AboveMenuBar` mode on a notched display, Kaku adds the current display's safe-area height above the content; external displays without a notch get no extra menu-bar clearance. This safe area is separate from configured top padding, including when top is zero. `macos_global_hotkey_extend_behind_notch = false` enables notch clearance independently of ordinary fullscreen windows; `true` disables it. When omitted, it inherits `macos_fullscreen_extend_behind_notch`. Moving the drawer to another display or unplugging it recalculates the safe area. None of these settings changes the system menu bar or display configuration.
+On a notched display, Kaku adds the current display's safe-area height above the content; external displays without a notch get no extra menu-bar clearance. This safe area is separate from configured top padding, including when top is zero. `macos_global_hotkey_extend_behind_notch = false` enables notch clearance independently of ordinary fullscreen windows; `true` disables it. When omitted, it inherits `macos_fullscreen_extend_behind_notch`. Moving the drawer to another display or unplugging it recalculates the safe area. None of these settings changes the system menu bar or display configuration.
 
 ## QR codes and terminal graphics look vertically stretched.
 

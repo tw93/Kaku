@@ -520,9 +520,9 @@ pub struct Config {
     #[dynamic(default)]
     pub macos_global_hotkey_mode: MacosGlobalHotkeyMode,
 
-    /// Stacking and usable screen bounds for the dedicated drawer only.
+    /// Native macOS drawer level. None keeps the drawer above the menu bar.
     #[dynamic(default)]
-    pub macos_global_hotkey_window_level: MacosGlobalHotkeyWindowLevel,
+    pub macos_global_hotkey_window_level: Option<i32>,
 
     #[dynamic(
         default = "default_hotkey_height_percent",
@@ -2748,6 +2748,32 @@ mod tests {
     }
 
     #[test]
+    fn global_hotkey_window_level_accepts_only_optional_integers() {
+        use wezterm_dynamic::{FromDynamic, ToDynamic};
+        let parse = |level: &str| {
+            let value = hotkey_overrides(&format!(
+                "return {{macos_global_hotkey_window_level={level}}}"
+            ));
+            super::Config::from_dynamic(&value, Default::default())
+        };
+        assert_eq!(
+            super::Config::default().macos_global_hotkey_window_level,
+            None
+        );
+        assert_eq!(parse("nil").unwrap().macos_global_hotkey_window_level, None);
+        for level in [-1, 0, 3, 7, 26] {
+            let config = parse(&level.to_string()).unwrap();
+            assert_eq!(config.macos_global_hotkey_window_level, Some(level));
+            let roundtrip =
+                super::Config::from_dynamic(&config.to_dynamic(), Default::default()).unwrap();
+            assert_eq!(roundtrip.macos_global_hotkey_window_level, Some(level));
+        }
+        for invalid in ["'Floating'", "1.5", "2147483648", "-2147483649"] {
+            assert!(parse(invalid).is_err(), "accepted {}", invalid);
+        }
+    }
+
+    #[test]
     fn global_hotkey_behavior_defaults_validation_and_roundtrip() {
         use wezterm_dynamic::{FromDynamic, ToDynamic, Value};
         let defaults = super::Config::default();
@@ -2755,22 +2781,10 @@ mod tests {
             defaults.macos_global_hotkey_mode,
             super::MacosGlobalHotkeyMode::Drawer
         );
-        assert_eq!(
-            defaults.macos_global_hotkey_window_level,
-            super::MacosGlobalHotkeyWindowLevel::AboveMenuBar
-        );
         assert_eq!(defaults.macos_global_hotkey_height_percent, 100.0 / 3.0);
         assert_eq!(defaults.macos_global_hotkey_animation_duration_ms, 200);
         assert!(defaults.macos_global_hotkey_hide_on_focus_loss);
         assert_eq!(defaults.macos_global_hotkey_extend_behind_notch, None);
-        let floating = hotkey_overrides("return {macos_global_hotkey_window_level='Floating'}");
-        let config = super::Config::from_dynamic(&floating, Default::default()).unwrap();
-        assert_eq!(
-            config.macos_global_hotkey_window_level,
-            super::MacosGlobalHotkeyWindowLevel::Floating
-        );
-        let invalid = hotkey_overrides("return {macos_global_hotkey_window_level='Unknown'}");
-        assert!(super::Config::from_dynamic(&invalid, Default::default()).is_err());
         for mode in ["Drawer", "Ordinary"] {
             let value = hotkey_overrides(&format!("return {{macos_global_hotkey_mode='{mode}',macos_global_hotkey_height_percent=100,macos_global_hotkey_animation_duration_ms=0,macos_global_hotkey_hide_on_focus_loss=false,macos_global_hotkey_extend_behind_notch=false}}"));
             let config = super::Config::from_dynamic(&value, Default::default()).unwrap();
@@ -4182,13 +4196,6 @@ pub enum MacosGlobalHotkeyMode {
     #[default]
     Drawer,
     Ordinary,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, FromDynamic, ToDynamic)]
-pub enum MacosGlobalHotkeyWindowLevel {
-    #[default]
-    AboveMenuBar,
-    Floating,
 }
 
 impl Default for WindowPadding {
