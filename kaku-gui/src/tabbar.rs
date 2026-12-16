@@ -914,6 +914,41 @@ fn tab_width_budget(
     }
 }
 
+/// Per-tab widths for `tab_bar_fill_width`: the free cells split evenly,
+/// with the first `available % n` tabs one cell wider, so the tabs end
+/// exactly where the free space does. A tab never drops below 1 cell, as in
+/// `tab_width_budget`. Empty when there are no tabs.
+fn fill_tab_widths(title_width: usize, controls_width: usize, number_of_tabs: usize) -> Vec<usize> {
+    if number_of_tabs == 0 {
+        return vec![];
+    }
+    let available_cells = title_width.saturating_sub(controls_width);
+    let base = available_cells / number_of_tabs;
+    let extra = available_cells % number_of_tabs;
+    (0..number_of_tabs)
+        .map(|idx| (base + usize::from(idx < extra)).max(1))
+        .collect()
+}
+
+/// Cuts a retro tab's cells to its budget and, when the bar is filled,
+/// pads it with blank cells in the tab's own colors up to that budget.
+fn fit_tab_line(line: &mut Line, budget: usize, fill: bool, attrs: &CellAttributes) {
+    if line.len() > budget {
+        line.resize(budget, SEQ_ZERO);
+    }
+    if fill {
+        while line.len() < budget {
+            let end = line.len();
+            line.insert_cell(
+                end,
+                Cell::blank_with_attrs(attrs.clone()),
+                end + 1,
+                SEQ_ZERO,
+            );
+        }
+    }
+}
+
 impl TabBarState {
     pub fn default() -> Self {
         Self {
@@ -1128,18 +1163,27 @@ impl TabBarState {
             0
         };
         let left_status_cells = parse_status_text(left_status, CellAttributes::default()).len();
+        let reserved_cells = controls_width
+            + close_cells * number_of_tabs
+            + native_buttons_cells
+            + drawn_buttons_cells
+            + left_status_cells;
         let tab_width_max = tab_width_budget(
             title_width,
-            controls_width
-                + close_cells * number_of_tabs
-                + native_buttons_cells
-                + drawn_buttons_cells
-                + left_status_cells,
+            reserved_cells,
             number_of_tabs,
             config.tab_max_width,
             config.use_fancy_tab_bar,
         );
-        let tab_title_max_width_for_callback = if tab_width_max == usize::MAX {
+        // With tab_bar_fill_width the retro tabs share every free cell:
+        // each tab gets its own width and is padded out to it.
+        let fill_widths = (config.tab_bar_fill_width && !config.use_fancy_tab_bar)
+            .then(|| fill_tab_widths(title_width, reserved_cells, number_of_tabs))
+            .filter(|widths| !widths.is_empty());
+        let tab_title_max_width_for_callback = if let Some(widths) = &fill_widths {
+            // The narrowest share, so no title is cut past its trailing cell.
+            widths.iter().copied().min().unwrap_or(1)
+        } else if tab_width_max == usize::MAX {
             config.tab_max_width.max(1)
         } else {
             tab_width_max
@@ -1196,11 +1240,13 @@ impl TabBarState {
         };
         // The page's tab bar scrolls, so it gets titles cut at
         // `tab_max_width`, not at this window's share per tab: eleven tabs in
-        // one window sent every title to the page as "www/m…".
+        // one window sent every title to the page as "www/m…". A filled bar
+        // can give a tab more than `tab_max_width`, which the page must not get
+        // either.
         #[cfg(feature = "remote")]
         let remote_titles = (config.remote.enabled
             && precomputed_titles.callback_present
-            && tab_title_max_width_for_callback < config.tab_max_width)
+            && tab_title_max_width_for_callback != config.tab_max_width)
             .then(|| {
                 call_format_tab_titles_batch(tab_info, pane_info, config, config.tab_max_width)
             });
@@ -1260,9 +1306,11 @@ impl TabBarState {
                     cell_attrs.clone()
                 },
             );
-            if tab_line.len() > tab_width_max {
-                tab_line.resize(tab_width_max, SEQ_ZERO);
-            }
+            let tab_budget = fill_widths
+                .as_ref()
+                .and_then(|widths| widths.get(tab_idx).copied())
+                .unwrap_or(tab_width_max);
+            fit_tab_line(&mut tab_line, tab_budget, fill_widths.is_some(), cell_attrs);
             let mut width = tab_line.len();
             let hover = is_tab_hover(mouse_x, x, width);
             if hover {
@@ -1301,9 +1349,7 @@ impl TabBarState {
                         cell_attrs.clone()
                     },
                 );
-                if tab_line.len() > tab_width_max {
-                    tab_line.resize(tab_width_max, SEQ_ZERO);
-                }
+                fit_tab_line(&mut tab_line, tab_budget, fill_widths.is_some(), cell_attrs);
                 width = tab_line.len();
             }
             let title = tab_line.clone();
@@ -1796,6 +1842,34 @@ return {{ use_fancy_tab_bar = false, show_new_tab_button_in_tab_bar = false,
     }
 
     #[test]
+    fn fill_tab_widths_use_every_free_cell() {
+        // 21 tabs in 98 free cells: the 14 leftover cells go to the first
+        // tabs instead of staying blank after the new-tab button.
+        let widths = fill_tab_widths(100, 2, 21);
+        assert_eq!(widths.len(), 21);
+        assert_eq!(widths.iter().sum::<usize>(), 98);
+        assert_eq!(widths.iter().filter(|&&w| w == 5).count(), 14);
+        assert_eq!(widths.iter().filter(|&&w| w == 4).count(), 7);
+        assert!(widths.windows(2).all(|pair| pair[0] >= pair[1]));
+    }
+
+    #[test]
+    fn fill_tab_widths_stretch_few_tabs_past_the_max() {
+        assert_eq!(fill_tab_widths(200, 2, 3), vec![66, 66, 66]);
+    }
+
+    #[test]
+    fn fill_tab_widths_never_zero_when_crowded() {
+        assert_eq!(fill_tab_widths(10, 0, 40), vec![1; 40]);
+        assert_eq!(fill_tab_widths(3, 8, 5), vec![1; 5]);
+    }
+
+    #[test]
+    fn fill_tab_widths_without_tabs_is_empty() {
+        assert!(fill_tab_widths(80, 0, 0).is_empty());
+    }
+
+    #[test]
     fn tab_width_budget_fancy_bar_is_uncapped() {
         assert_eq!(tab_width_budget(80, 0, 6, 25, true), usize::MAX);
     }
@@ -2183,6 +2257,90 @@ return {{ use_fancy_tab_bar = false, show_new_tab_button_in_tab_bar = false,
             hit.map(|i| i.item_type.clone()),
             Some(UIItemType::CloseTab(1))
         );
+        Ok(())
+    }
+
+    /// With tab_bar_fill_width the retro tabs and the new-tab button reach
+    /// the right edge, few tabs stretch past tab_max_width, and every tab is
+    /// padded in its own colors.
+    #[test]
+    fn fill_width_tabs_reach_the_right_edge() -> anyhow::Result<()> {
+        let _config = CONFIG_TEST_LOCK.lock();
+        config::designate_this_as_the_main_thread();
+        let config_file = tempfile::NamedTempFile::new()?;
+        std::fs::write(
+            config_file.path(),
+            "return { automatically_reload_config = false, use_fancy_tab_bar = false, \
+             tab_max_width = 48, tab_bar_fill_width = true, \
+             show_new_tab_button_in_tab_bar = true }",
+        )?;
+        config::set_config_file_override(config_file.path());
+        config::reload();
+        let config = config::configuration_result()?;
+        assert!(config.tab_bar_fill_width);
+
+        let tab_entries = |bar: &TabBarState| -> Vec<(usize, usize)> {
+            bar.items
+                .iter()
+                .filter(|e| matches!(e.item, TabBarItem::Tab { .. }))
+                .map(|e| (e.x, e.width))
+                .collect()
+        };
+        let new_tab_end = |bar: &TabBarState| {
+            bar.items
+                .iter()
+                .find(|e| matches!(e.item, TabBarItem::NewTabButton))
+                .map(|e| e.x + e.width)
+                .expect("new-tab button")
+        };
+
+        for (count, title_width, touch) in [
+            (3, 200, false),
+            (21, 200, false),
+            (21, 107, false),
+            (4, 120, true),
+        ] {
+            let tabs: Vec<_> = (0..count)
+                .map(|i| make_tab(i, i, i == 1, "Users/alan"))
+                .collect();
+            let bar = TabBarState::new(
+                title_width,
+                None,
+                &tabs,
+                &[],
+                false,
+                None,
+                &config,
+                "",
+                "",
+                touch,
+            );
+            let entries = tab_entries(&bar);
+            assert_eq!(entries.len(), count);
+            // Contiguous tabs, then the button, ending at the edge.
+            for pair in entries.windows(2) {
+                assert_eq!(pair[0].0 + pair[0].1, pair[1].0);
+            }
+            assert_eq!(
+                new_tab_end(&bar),
+                title_width,
+                "{} tabs in {} cells (touch {}) leave a gap",
+                count,
+                title_width,
+                touch
+            );
+            let widest = entries.iter().map(|e| e.1).max().unwrap();
+            let narrowest = entries.iter().map(|e| e.1).min().unwrap();
+            assert!(widest - narrowest <= 1, "uneven tabs {:?}", entries);
+            if count == 3 {
+                assert!(narrowest > config.tab_max_width);
+            }
+            if touch {
+                for &(tab_idx, _, x, cells) in bar.close_slots().iter() {
+                    assert_eq!(x + cells, entries[tab_idx].0 + entries[tab_idx].1);
+                }
+            }
+        }
         Ok(())
     }
 }

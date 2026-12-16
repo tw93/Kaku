@@ -247,7 +247,10 @@ config.tab_title_show_basename_only = true         -- show "dirname" instead of 
 config.tab_title_show_foreground_process = true    -- show "dirname·codex" while commands run
 config.tab_title_use_pane_title = true             -- show application titles set via OSC 0/2
 config.show_tab_index_in_tab_bar = true            -- number tabs: "1:dirname", "2:dirname"
+config.tab_bar_fill_width = true                   -- tabs share the whole bar width
 ```
+
+`tab_bar_fill_width` stretches the tabs of the default (retro) tab bar so they and the new-tab button fill the bar edge to edge, like browser tabs, with any number of tabs. It ignores `tab_max_width` and leaves no room for a right status. The fancy tab bar (`use_fancy_tab_bar = true`) is unaffected.
 
 `show_tab_index_in_tab_bar` (Settings: Tab Numbers) prefixes each tab with its position, so `Cmd + 1` through `Cmd + 8` select the tabs numbered 1 to 8. `Cmd + 9` always selects the last tab, whatever its number.
 

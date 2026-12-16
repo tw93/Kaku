@@ -4649,6 +4649,7 @@ config.enable_tab_bar = true
 config.tab_bar_at_bottom = true
 config.use_fancy_tab_bar = false
 config.tab_max_width = 48
+config.tab_bar_fill_width = false
 config.tab_title_show_foreground_process = false
 config.tab_title_use_pane_title = false
 config.hide_tab_bar_if_only_one_tab = true
