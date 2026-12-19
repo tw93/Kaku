@@ -116,6 +116,7 @@ Vielen Dank an alle Mitwirkenden, die Kaku mitgestaltet haben. Folge ihnen gern!
 ## Unterstützung
 
 - Die direkteste Unterstützung ist der Kauf von [Mole for Mac](https://mole.fit), meiner Bereinigungs-App für macOS
+- Nutzt du Coding-Agents auf dem Mac? Schau dir [Clam](https://clam.day/de/) an, einen nativen Mac- und Handy-Client für Claude, Codex und mehr.
 - Wenn dir Kaku gefällt, vergib einen Stern, [teile es](https://x.com/intent/tweet?url=https://github.com/tw93/Kaku&text=Kaku%20-%20A%20modern%2C%20AI-friendly%20Mac%20terminal.) oder eröffne ein Issue oder einen PR
 - Ich habe zwei Katzen, TangYuan und Coke, und wenn dir Kaku Freude bereitet, kannst du ihnen etwas <a href="https://cats.tw93.fun?name=Kaku" target="_blank">Dosenfutter 🥩</a> spendieren
 

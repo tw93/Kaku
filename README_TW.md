@@ -116,6 +116,7 @@ WezTerm 很穩，也很好改，我很感謝它的引擎和生態，於是在它
 ## 支持
 
 - 最直接的支持方式是購買我製作的 Mac 付費清理工具 [Mole for Mac](https://mole.fit)
+- 在 Mac 上跑 Coding Agent？試試 [Clam](https://clam.day/zh/)，用原生 Mac 與手機用戶端管理 Claude、Codex 等多款 Agent。
 - 如果 Kaku 對你有幫助，歡迎給它一個 Star、[分享推薦](https://x.com/intent/tweet?url=https://github.com/tw93/Kaku&text=Kaku%20-%20A%20modern%2C%20AI-friendly%20Mac%20terminal.)，或提交 Issue 與 PR
 - 我養了兩隻貓，湯圓和可樂，如果 Kaku 讓你覺得好用，歡迎請她們吃一頓 <a href="https://cats.tw93.fun?name=Kaku" target="_blank">罐頭 🥩</a>
 
