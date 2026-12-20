@@ -779,6 +779,7 @@ impl GuiFrontEnd {
                         Alert::OutputSinceFocusLost
                         | Alert::PaletteChanged
                         | Alert::CurrentWorkingDirectoryChanged
+                        | Alert::ProgramTitleChanged
                         | Alert::WindowTitleChanged(_)
                         | Alert::TabTitleChanged(_)
                         | Alert::IconTitleChanged(_)

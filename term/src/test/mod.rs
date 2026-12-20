@@ -2083,6 +2083,50 @@ fn last_command_output_zone_and_status_follow_osc_133() {
 }
 
 #[test]
+fn program_title_follows_root_renames_without_changing_the_pane_title() {
+    let mut term = TestTerm::new(3, 20, 0);
+    let alerts = RecordingAlerts::default();
+    term.set_notification_handler(Box::new(alerts.clone()));
+    term.print("\x1b]2;shell\x07");
+    // agy reports a title after work starts and can rename while idle.
+    term.print("\x1b]7501;state=working:app=antigravity\x07");
+    term.print("\x1b]7501;state=working:app=antigravity:title=T25l\x07");
+    assert_eq!(term.program_title("antigravity"), Some("One"));
+    assert_eq!(term.program_title("other"), None);
+    term.print("\x1b]7501;state=idle:app=antigravity:title=T25l\x07");
+    term.print("\x1b]7501;state=idle:app=antigravity:title=VHdv\x07");
+    term.print("\x1b]7501;state=idle:id=child:app=antigravity:title=T25l\x07");
+    assert_eq!(term.program_title("antigravity"), Some("Two"));
+    assert_eq!(term.get_title(), "shell");
+    assert_eq!(
+        alerts
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|a| matches!(a, Alert::ProgramTitleChanged))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn program_title_does_not_survive_omission_clear_prompt_or_reset() {
+    let mut term = TestTerm::new(3, 20, 0);
+    for end in [
+        "\x1b]7501;state=idle:app=antigravity:msg=T25l\x07",
+        "\x1b]7501;state=clear:app=antigravity\x07",
+        "\x1b]133;A\x07",
+        "\x1bc",
+    ] {
+        term.print("\x1b]7501;state=idle:app=antigravity:title=T25l\x07");
+        assert_eq!(term.program_title("antigravity"), Some("One"));
+        term.print(end);
+        assert_eq!(term.program_title("antigravity"), None);
+    }
+}
+
+#[test]
 fn program_status_reports_notify_once_per_state() {
     let mut term = TestTerm::new(3, 20, 0);
     let alerts = RecordingAlerts::default();

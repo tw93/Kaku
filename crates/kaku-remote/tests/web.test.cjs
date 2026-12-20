@@ -2233,6 +2233,11 @@ test('the agent working in a tab shows its mark and still topic', async t => {
   assert.equal(await p.title(), 'Fix the padding bug - Kaku');
   await onScreen(false);
   assert.equal(await agent.innerText(), 'Fix the padding bug');
+  await p.evaluate(() => probe.handle({ type: 'tabs', tabs: [
+    { tab_id: 1, pane_id: 1, panes: [], title: 'one', active: true, agent: { program: 'agy', topic: 'Renamed session' } },
+  ] }));
+  assert.equal(await agent.innerText(), 'Renamed session');
+  assert.ok((await agent.locator('path').getAttribute('d')).startsWith('M'), 'the Antigravity mark is drawn');
   await p.setViewportSize({ width: 375, height: 600 });
   assert.equal(await agent.isVisible(), false, 'phones keep the bar for tabs');
   assert.deepEqual(errors, []);

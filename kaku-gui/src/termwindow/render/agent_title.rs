@@ -1,15 +1,17 @@
-//! The title an AI agent CLI (Claude Code, Codex, Kimi) gives its session,
+//! The title an AI agent CLI gives its session,
 //! drawn small at the top right of the window with the agent's mark: in the
 //! empty strip an integrated-buttons window keeps above the content, or in
 //! the top padding when fullscreen. Not drawn under a top tab bar.
 //!
-//! Agents set this title over OSC 0/2 ("✳ Fix the padding bug"). A tab is too
+//! Agents set this title over OSC 0/2 or OSC 7501 (agy). A tab is too
 //! narrow for it and would change width with every update, and the top right
 //! is empty, so the title lives there and leaves the tab alone.
 
 use crate::customglyph::{BlockAlpha, Poly, PolyStyle};
 use crate::termwindow::box_model::*;
-use crate::termwindow::render::agent_marks::{CLAUDE_MARK, CODEX_MARK, KIMI_MARK, PI_MARK};
+use crate::termwindow::render::agent_marks::{
+    AGY_MARK, CLAUDE_MARK, CODEX_MARK, KIMI_MARK, PI_MARK,
+};
 use crate::termwindow::render::borders::{
     integrated_buttons_top_inset, INTEGRATED_BUTTONS_TOP_CLEARANCE_POINTS,
 };
@@ -34,7 +36,7 @@ const MARK_DROP_POINTS: f32 = 1.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AgentTitle {
-    /// "claude", "codex" or "kimi", from `foreground_agent_cli`.
+    /// Program name from `foreground_agent_cli`.
     pub program: &'static str,
     pub topic: String,
     /// The agent already shows `topic` on screen, so only the mark is drawn.
@@ -47,6 +49,7 @@ fn agent_label(program: &str) -> &'static str {
         "codex" => "Codex",
         "kimi" => "Kimi",
         "pi" => "pi",
+        "agy" => "Antigravity",
         _ => "Agent",
     }
 }
@@ -63,11 +66,13 @@ fn agent_mark(program: &str) -> Option<&'static [Poly]> {
     const CODEX: [Poly; 1] = mark(CODEX_MARK);
     const KIMI: [Poly; 1] = mark(KIMI_MARK);
     const PI: [Poly; 1] = mark(PI_MARK);
+    const AGY: [Poly; 1] = mark(AGY_MARK);
     match program {
         "claude" => Some(&CLAUDE),
         "codex" => Some(&CODEX),
         "kimi" => Some(&KIMI),
         "pi" => Some(&PI),
+        "agy" => Some(&AGY),
         _ => None,
     }
 }
@@ -77,7 +82,7 @@ fn agent_mark(program: &str) -> Option<&'static [Poly]> {
 /// still while the agent works, and so is a leading agent name such as
 /// Codex's `app-name` title item, since the mark already names the agent.
 /// Falls back to the agent's name when the title has no topic.
-pub(crate) fn agent_topic(program: &str, pane_title: &str) -> String {
+fn agent_topic(program: &str, pane_title: &str) -> String {
     let label = agent_label(program);
     let mut rest = pane_title.trim();
     // pi names its sessions "π - <project>". π is alphabetic, so the glyph
@@ -131,7 +136,7 @@ fn rule_carries_topic(row: &str, topic: &str) -> bool {
 
 /// Whether the live bottom of `pane` already shows `topic`. A taller input box
 /// can push its border past the scanned rows; the text then simply stays.
-pub(crate) fn pane_shows_topic(pane: &dyn mux::pane::Pane, topic: &str) -> bool {
+fn pane_shows_topic(pane: &dyn mux::pane::Pane, topic: &str) -> bool {
     let dims = pane.get_dimensions();
     let end = dims.physical_top + dims.viewport_rows as wezterm_term::StableRowIndex;
     let start = (end - TOPIC_SCAN_ROWS).max(dims.physical_top);
@@ -169,6 +174,23 @@ fn fit_with_ellipsis(
     })
 }
 
+pub(crate) fn pane_agent_title(pane: &dyn mux::pane::Pane) -> Option<AgentTitle> {
+    let program = crate::tabbar::foreground_agent_cli(pane)?;
+    // agy reports the actual conversation name, without spinner or prefix.
+    // Its OSC 2 title can still belong to the shell.
+    let topic = if program == "agy" {
+        pane.get_program_title("antigravity")
+            .unwrap_or_else(|| agent_label(program).to_string())
+    } else {
+        agent_topic(program, &pane.get_title())
+    };
+    Some(AgentTitle {
+        program,
+        topic_on_screen: pane_shows_topic(pane, &topic),
+        topic,
+    })
+}
+
 impl crate::TermWindow {
     /// The agent title for the active pane, or None when no agent runs in it.
     pub(crate) fn active_agent_title(&self) -> Option<AgentTitle> {
@@ -176,13 +198,7 @@ impl crate::TermWindow {
             return None;
         }
         let pane = self.get_active_pane_no_overlay()?;
-        let program = crate::tabbar::foreground_agent_cli(&*pane)?;
-        let topic = agent_topic(program, &pane.get_title());
-        Some(AgentTitle {
-            program,
-            topic_on_screen: pane_shows_topic(&*pane, &topic),
-            topic,
-        })
+        pane_agent_title(&*pane)
     }
 
     fn shaped_text_width(&self, font: &Rc<LoadedFont>, text: &str) -> anyhow::Result<f32> {
@@ -468,7 +484,7 @@ mod tests {
 
     #[test]
     fn every_agent_has_a_mark() {
-        for program in ["claude", "codex", "kimi", "pi"] {
+        for program in ["claude", "codex", "kimi", "pi", "agy"] {
             assert!(agent_mark(program).is_some(), "{}", program);
         }
     }

@@ -835,6 +835,7 @@ impl<'a> Performer<'a> {
                 self.accumulating_title.take();
                 self.progress = Progress::default();
                 self.program_status = None;
+                self.set_program_title(None);
 
                 self.kitty_img = Default::default();
                 self.screen.full_reset();
@@ -1276,6 +1277,15 @@ impl<'a> Performer<'a> {
         }
     }
 
+    fn set_program_title(&mut self, title: Option<(String, String)>) {
+        if self.program_title != title {
+            self.program_title = title;
+            if let Some(handler) = self.alert_handler.as_mut() {
+                handler.alert(Alert::ProgramTitleChanged);
+            }
+        }
+    }
+
     /// A program reaching blocked, done or error becomes the same
     /// notification as OSC 9, so the tab gets its attention dot and the
     /// system notification follows `notification_handling`.
@@ -1285,6 +1295,13 @@ impl<'a> Performer<'a> {
         if report.id.is_some() {
             return;
         }
+        // A rename can arrive without a state transition. A title-less
+        // report (including brief mode) must not retain a previous topic.
+        self.set_program_title(match (report.state, &report.app, report.title) {
+            (ProgramState::Clear, _, _) => None,
+            (_, Some(app), Some(title)) if !title.trim().is_empty() => Some((app.clone(), title)),
+            _ => None,
+        });
         let previous = match report.state {
             ProgramState::Clear => self.program_status.take(),
             state => self.program_status.replace(state),
@@ -1340,6 +1357,7 @@ impl<'a> Performer<'a> {
     /// A new prompt means the program that reported working or blocked has
     /// gone; done and error stay until the program replaces them.
     fn drop_live_program_status(&mut self) {
+        self.set_program_title(None);
         if matches!(
             self.program_status,
             Some(ProgramState::Working | ProgramState::Blocked)

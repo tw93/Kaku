@@ -407,6 +407,8 @@ pub struct TerminalState {
     /// The last OSC 7501 state of the root record, kept so a program that
     /// repeats a report does not notify twice.
     program_status: Option<ProgramState>,
+    /// Root OSC 7501 (app, title), independent of the OSC 0/2 pane title.
+    program_title: Option<(String, String)>,
 
     palette: Option<ColorPalette>,
     /// Mode 2031 is pane-local. A snapshot also handles live config providers
@@ -692,6 +694,7 @@ impl TerminalState {
             bidi_hint: None,
             progress: Progress::default(),
             program_status: None,
+            program_title: None,
             primary_peek: false,
             last_command_status: None,
             last_command_output_start: None,
@@ -802,6 +805,11 @@ impl TerminalState {
     /// error and idle stay until it reports again.
     pub fn program_status(&self) -> Option<ProgramState> {
         self.program_status
+    }
+
+    pub fn program_title(&self, app: &str) -> Option<&str> {
+        let (owner, title) = self.program_title.as_ref()?;
+        (owner == app).then_some(title)
     }
 
     /// Returns the current working directory associated with the

@@ -72,6 +72,8 @@ pub enum Alert {
     OutputSinceFocusLost,
     /// A change to the progress bar state
     Progress(Progress),
+    /// The root OSC 7501 title changed independently of the pane title.
+    ProgramTitleChanged,
 }
 
 pub trait AlertHandler: Send + Sync {

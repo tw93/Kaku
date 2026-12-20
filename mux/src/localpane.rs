@@ -528,6 +528,10 @@ impl Pane for LocalPane {
             .map(|state| state.as_str().to_string())
     }
 
+    fn get_program_title(&self, app: &str) -> Option<String> {
+        self.terminal.lock().program_title(app).map(str::to_owned)
+    }
+
     fn get_program_resume(
         &self,
         for_shutdown: bool,

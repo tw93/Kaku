@@ -2645,6 +2645,20 @@ impl TermWindow {
                     let _ = pane_id;
                     self.update_title();
                 }
+                MuxNotification::Alert {
+                    alert: Alert::ProgramTitleChanged,
+                    ..
+                } => {
+                    // Remote agent titles are published during the tab bar
+                    // rebuild, but an OSC 7501 rename leaves OSC 2 unchanged.
+                    if self.config.show_agent_title {
+                        #[cfg(feature = "remote")]
+                        if self.config.remote.enabled {
+                            self.title_format_key = None;
+                        }
+                        self.schedule_title_update();
+                    }
+                }
                 MuxNotification::WindowTitleChanged { .. }
                 | MuxNotification::Alert {
                     alert:
