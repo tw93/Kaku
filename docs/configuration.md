@@ -156,7 +156,7 @@ While Claude Code, Codex, Kimi, pi or Antigravity CLI (`agy`) runs in the active
 config.show_agent_title = false
 ```
 
-Antigravity CLI 1.6.1 and later report conversation titles over OSC 7501. No custom `title` command is needed. When agy omits the title, Kaku shows the Antigravity name.
+Antigravity CLI reports conversation titles through the `title` field of OSC 7501 program status reports. No custom `title` command is needed. When no title is available, Kaku shows "Antigravity".
 
 **Padding**
 
