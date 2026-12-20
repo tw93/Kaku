@@ -1972,11 +1972,15 @@ fn osc_zero_and_two_set_window_title_with_both_terminators() {
 }
 
 #[derive(Clone, Default)]
-struct RecordingAlerts(Arc<Mutex<Vec<Alert>>>);
+struct RecordingAlerts(Arc<Mutex<Vec<Alert>>>, Arc<Mutex<usize>>);
 
 impl AlertHandler for RecordingAlerts {
     fn alert(&mut self, alert: Alert) {
         self.0.lock().unwrap().push(alert);
+    }
+
+    fn program_title_changed(&mut self) {
+        *self.1.lock().unwrap() += 1;
     }
 }
 
@@ -2088,6 +2092,7 @@ fn program_title_follows_root_renames_without_changing_the_pane_title() {
     let alerts = RecordingAlerts::default();
     term.set_notification_handler(Box::new(alerts.clone()));
     term.print("\x1b]2;shell\x07");
+    alerts.0.lock().unwrap().clear();
     // agy reports a title after work starts and can rename while idle.
     term.print("\x1b]7501;state=working:app=antigravity\x07");
     term.print("\x1b]7501;state=working:app=antigravity:title=T25l\x07");
@@ -2098,16 +2103,8 @@ fn program_title_follows_root_renames_without_changing_the_pane_title() {
     term.print("\x1b]7501;state=idle:id=child:app=antigravity:title=T25l\x07");
     assert_eq!(term.program_title("antigravity"), Some("Two"));
     assert_eq!(term.get_title(), "shell");
-    assert_eq!(
-        alerts
-            .0
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|a| matches!(a, Alert::ProgramTitleChanged))
-            .count(),
-        2
-    );
+    assert_eq!(*alerts.1.lock().unwrap(), 2);
+    assert!(alerts.0.lock().unwrap().is_empty());
 }
 
 #[test]

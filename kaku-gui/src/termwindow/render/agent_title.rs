@@ -191,7 +191,62 @@ pub(crate) fn pane_agent_title(pane: &dyn mux::pane::Pane) -> Option<AgentTitle>
     })
 }
 
+#[cfg(feature = "remote")]
+pub(crate) fn publish_agent_title(tab_id: mux::tab::TabId, agent: Option<&AgentTitle>) {
+    kaku_remote::publish_agent_title(
+        tab_id.into(),
+        agent.map(|a| (a.program, a.topic.as_str(), a.topic_on_screen)),
+    );
+}
+
 impl crate::TermWindow {
+    pub(crate) fn set_agent_title(&mut self, title: Option<AgentTitle>) {
+        if title != self.agent_title {
+            self.agent_title = title;
+            if let Some(window) = self.window.as_ref() {
+                window.invalidate();
+            }
+        }
+    }
+
+    /// OSC 7501 changes neither the tab label nor the Lua formatting inputs.
+    pub(crate) fn program_title_changed(
+        &mut self,
+        tab_id: mux::tab::TabId,
+        pane_id: mux::pane::PaneId,
+    ) {
+        if !self.config.show_agent_title {
+            return;
+        }
+        let mux = mux::Mux::get();
+        let Some(window) = mux.get_window(self.mux_window_id) else {
+            return;
+        };
+        let active = window.get_active().is_some_and(|t| t.tab_id() == tab_id);
+        if !active && !self.config.remote.enabled {
+            return;
+        }
+        let Some(pane) = window
+            .iter()
+            .find(|t| t.tab_id() == tab_id)
+            .and_then(|tab| tab.get_active_pane())
+        else {
+            return;
+        };
+        if pane.pane_id() != pane_id {
+            return;
+        }
+        drop(window);
+        let title = pane_agent_title(&*pane);
+        #[cfg(feature = "remote")]
+        if self.config.remote.enabled {
+            publish_agent_title(tab_id, title.as_ref());
+        }
+        if active {
+            self.set_agent_title(title);
+        }
+    }
+
     /// The agent title for the active pane, or None when no agent runs in it.
     pub(crate) fn active_agent_title(&self) -> Option<AgentTitle> {
         if !self.config.show_agent_title {

@@ -1089,6 +1089,22 @@ struct LocalPaneNotifHandler {
 }
 
 impl AlertHandler for LocalPaneNotifHandler {
+    fn program_title_changed(&mut self) {
+        // Resolve ownership once, after the terminal lock has been released.
+        let pane_id = self.pane_id;
+        promise::spawn::spawn_into_main_thread(async move {
+            let Some(mux) = Mux::try_get() else { return };
+            if let Some((_, window_id, tab_id)) = mux.resolve_pane_id(pane_id) {
+                mux.notify(MuxNotification::PaneProgramTitleChanged {
+                    window_id,
+                    tab_id,
+                    pane_id,
+                });
+            }
+        })
+        .detach();
+    }
+
     fn alert(&mut self, alert: Alert) {
         let pane_id = self.pane_id;
         promise::spawn::spawn_into_main_thread(async move {

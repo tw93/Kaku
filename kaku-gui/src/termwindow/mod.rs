@@ -2645,19 +2645,10 @@ impl TermWindow {
                     let _ = pane_id;
                     self.update_title();
                 }
-                MuxNotification::Alert {
-                    alert: Alert::ProgramTitleChanged,
-                    ..
+                MuxNotification::PaneProgramTitleChanged {
+                    tab_id, pane_id, ..
                 } => {
-                    // Remote agent titles are published during the tab bar
-                    // rebuild, but an OSC 7501 rename leaves OSC 2 unchanged.
-                    if self.config.show_agent_title {
-                        #[cfg(feature = "remote")]
-                        if self.config.remote.enabled {
-                            self.title_format_key = None;
-                        }
-                        self.schedule_title_update();
-                    }
+                    self.program_title_changed(tab_id, pane_id);
                 }
                 MuxNotification::WindowTitleChanged { .. }
                 | MuxNotification::Alert {
@@ -3203,6 +3194,7 @@ impl TermWindow {
             match &n {
                 // Notifications with explicit window_id: skip if not for this window
                 MuxNotification::TabAddedToWindow { window_id, .. }
+                | MuxNotification::PaneProgramTitleChanged { window_id, .. }
                 | MuxNotification::WindowTitleChanged { window_id, .. }
                 | MuxNotification::WindowInvalidated(window_id) => {
                     if *window_id != mux_window_id {
@@ -4033,13 +4025,7 @@ impl TermWindow {
             None
         };
 
-        let agent_title = self.active_agent_title();
-        if agent_title != self.agent_title {
-            self.agent_title = agent_title;
-            if let Some(window) = self.window.as_ref() {
-                window.invalidate();
-            }
-        }
+        self.set_agent_title(self.active_agent_title());
 
         if num_tabs == 0 {
             return;

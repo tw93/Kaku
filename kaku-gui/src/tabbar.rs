@@ -1234,11 +1234,9 @@ impl TabBarState {
                     .show_agent_title
                     .then(|| tab_agent_title(&tab_info[tab_idx]))
                     .flatten();
-                kaku_remote::publish_agent_title(
-                    tab_info[tab_idx].tab_id.into(),
-                    agent
-                        .as_ref()
-                        .map(|a| (a.program, a.topic.as_str(), a.topic_on_screen)),
+                crate::termwindow::render::agent_title::publish_agent_title(
+                    tab_info[tab_idx].tab_id,
+                    agent.as_ref(),
                 );
             }
             let mut cell_attrs = if active {

@@ -1281,7 +1281,7 @@ impl<'a> Performer<'a> {
         if self.program_title != title {
             self.program_title = title;
             if let Some(handler) = self.alert_handler.as_mut() {
-                handler.alert(Alert::ProgramTitleChanged);
+                handler.program_title_changed();
             }
         }
     }

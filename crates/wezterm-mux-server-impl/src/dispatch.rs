@@ -106,6 +106,7 @@ where
                     }
                 }
             }
+            Ok(Item::Notif(MuxNotification::PaneProgramTitleChanged { .. })) => {}
             Ok(Item::Notif(MuxNotification::PaneOutput(pane_id))) => {
                 handler.schedule_pane_push(pane_id);
             }
