@@ -316,6 +316,10 @@ pub trait Pane: Downcast + Send + Sync {
     fn get_program_status(&self) -> Option<String> {
         None
     }
+    /// Title from the last root OSC 7501 report for this application.
+    fn get_program_title(&self, _app: &str) -> Option<String> {
+        None
+    }
     /// Verified OSC 7577 program resume record for this pane, if any.
     /// When `for_shutdown` is true, records whose owning process exited within
     /// the short shutdown grace window are still returned.

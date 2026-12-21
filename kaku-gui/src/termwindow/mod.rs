@@ -2645,6 +2645,11 @@ impl TermWindow {
                     let _ = pane_id;
                     self.update_title();
                 }
+                MuxNotification::PaneProgramTitleChanged {
+                    tab_id, pane_id, ..
+                } => {
+                    self.program_title_changed(tab_id, pane_id);
+                }
                 MuxNotification::WindowTitleChanged { .. }
                 | MuxNotification::Alert {
                     alert:
@@ -3189,6 +3194,7 @@ impl TermWindow {
             match &n {
                 // Notifications with explicit window_id: skip if not for this window
                 MuxNotification::TabAddedToWindow { window_id, .. }
+                | MuxNotification::PaneProgramTitleChanged { window_id, .. }
                 | MuxNotification::WindowTitleChanged { window_id, .. }
                 | MuxNotification::WindowInvalidated(window_id) => {
                     if *window_id != mux_window_id {
@@ -4019,13 +4025,7 @@ impl TermWindow {
             None
         };
 
-        let agent_title = self.active_agent_title();
-        if agent_title != self.agent_title {
-            self.agent_title = agent_title;
-            if let Some(window) = self.window.as_ref() {
-                window.invalidate();
-            }
-        }
+        self.set_agent_title(self.active_agent_title());
 
         if num_tabs == 0 {
             return;

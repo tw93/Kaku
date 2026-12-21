@@ -109,6 +109,11 @@ pub enum MuxNotification {
     PaneAdded(PaneId),
     PaneRemoved(PaneId),
     PaneProgramResumeChanged(PaneId),
+    PaneProgramTitleChanged {
+        window_id: WindowId,
+        tab_id: TabId,
+        pane_id: PaneId,
+    },
     WindowCreated(WindowId),
     WindowRemoved(WindowId),
     WindowInvalidated(WindowId),

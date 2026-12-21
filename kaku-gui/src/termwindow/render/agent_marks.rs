@@ -1,7 +1,7 @@
 //! Single-color marks for the agent CLIs whose title is drawn in the top
 //! strip (`agent_title.rs`), filled even-odd and tinted with the title color.
 //!
-//! The `claude`, `codex` and `kimi` paths come from Lobe Icons
+//! The `claude`, `codex`, `kimi` and `antigravity` paths come from Lobe Icons
 //! (`@lobehub/icons-static-svg` 1.95.1, MIT), converted on a 24 unit grid by
 //! `scripts/svg_to_poly.py`. Lobe Icons has no icon for pi, so `PI_MARK` is
 //! drawn here on the same grid. The marks identify the program running in the
@@ -293,5 +293,17 @@ pub(crate) const PI_MARK: &[PolyCommand] = &[
     LineTo(Frac(36, 120), Frac(100, 120)),
     LineTo(Frac(36, 120), Frac(34, 120)),
     LineTo(Frac(18, 120), Frac(34, 120)),
+    Close,
+];
+
+#[rustfmt::skip]
+pub(crate) const AGY_MARK: &[PolyCommand] = &[
+    MoveTo(Frac(109, 120), Frac(113, 120)),
+    CubicTo { control1: (Frac(115, 120), Frac(118, 120)), control2: (Frac(126, 120), Frac(115, 120)), to: (Frac(116, 120), Frac(105, 120)) },
+    CubicTo { control1: (Frac(89, 120), Frac(79, 120)), control2: (Frac(95, 120), Frac(5, 120)), to: (Frac(60, 120), Frac(5, 120)) },
+    CubicTo { control1: (Frac(26, 120), Frac(5, 120)), control2: (Frac(32, 120), Frac(79, 120)), to: (Frac(4, 120), Frac(106, 120)) },
+    CubicTo { control1: (Frac(-6, 120), Frac(116, 120)), control2: (Frac(5, 120), Frac(118, 120)), to: (Frac(12, 120), Frac(113, 120)) },
+    CubicTo { control1: (Frac(38, 120), Frac(95, 120)), control2: (Frac(36, 120), Frac(64, 120)), to: (Frac(60, 120), Frac(64, 120)) },
+    CubicTo { control1: (Frac(84, 120), Frac(64, 120)), control2: (Frac(83, 120), Frac(95, 120)), to: (Frac(109, 120), Frac(113, 120)) },
     Close,
 ];

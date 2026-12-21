@@ -76,6 +76,9 @@ pub enum Alert {
 
 pub trait AlertHandler: Send + Sync {
     fn alert(&mut self, alert: Alert);
+
+    /// Local OSC 7501 metadata, independent of the serialized Alert protocol.
+    fn program_title_changed(&mut self) {}
 }
 
 pub trait DownloadHandler: Send + Sync {

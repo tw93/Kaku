@@ -747,7 +747,8 @@ impl GuiFrontEnd {
                     })
                     .detach();
                 }
-                MuxNotification::TabTitleChanged { .. } => {}
+                MuxNotification::TabTitleChanged { .. }
+                | MuxNotification::PaneProgramTitleChanged { .. } => {}
                 MuxNotification::WindowTitleChanged { .. } => {}
                 MuxNotification::TabResized(_) => {
                     crate::session_restore::mark_dirty();

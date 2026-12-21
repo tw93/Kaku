@@ -105,7 +105,7 @@ static AI_CHAT_PANES: LazyLock<Mutex<HashSet<usize>>> =
 
 #[derive(Serialize, Clone, PartialEq, Debug)]
 struct AgentInfo {
-    /// "claude", "codex", "kimi" or "pi".
+    /// "claude", "codex", "kimi", "pi" or "agy".
     program: &'static str,
     topic: String,
     /// The agent shows the topic itself, so the bar keeps only the mark. The
