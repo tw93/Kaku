@@ -3058,15 +3058,44 @@ fn save_toml_field_at(path: &Path, toml_key: &str, new_val: &str) -> anyhow::Res
         None => {
             let mut doc = doc.into_mut();
             doc[toml_key] = toml_edit::value(new_val);
-            // toml_edit writes LF only.
-            let crlf = raw.contains("\r\n");
-            raw = doc.to_string();
-            if crlf {
-                raw = raw.replace("\r\n", "\n").replace('\n', "\r\n");
-            }
+            raw = insert_new_lines(&raw, &doc.to_string());
         }
     }
     write_atomic(path, raw.as_bytes()).with_context(|| format!("write {}", path.display()))
+}
+
+/// `raw` with the lines `edited` adds. toml_edit writes LF only, so taking its
+/// whole output would change the line endings of a CRLF file.
+fn insert_new_lines(raw: &str, edited: &str) -> String {
+    let text = |line: &str| line.trim_end_matches(['\r', '\n']).to_string();
+    let old: Vec<&str> = raw.split_inclusive('\n').collect();
+    let new: Vec<&str> = edited.split_inclusive('\n').collect();
+    let same = old
+        .iter()
+        .zip(&new)
+        .take_while(|(old, new)| text(old) == text(new))
+        .count();
+    let added = new.len().saturating_sub(old.len());
+    let rest_matches = old[same..]
+        .iter()
+        .zip(new.iter().skip(same + added))
+        .all(|(old, new)| text(old) == text(new));
+    if !rest_matches {
+        return edited.to_string();
+    }
+    let line_end = match old.first() {
+        Some(line) if line.ends_with("\r\n") => "\r\n",
+        _ => "\n",
+    };
+    let mut out = old[..same].concat();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push_str(line_end);
+    }
+    for line in &new[same..same + added] {
+        out.push_str(&text(line));
+        out.push_str(line_end);
+    }
+    out + &old[same..].concat()
 }
 
 pub fn run(

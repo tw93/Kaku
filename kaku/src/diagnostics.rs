@@ -388,10 +388,14 @@ static SERIAL_NUMBER: LazyLock<Regex> =
 // The name may be a Lua `["NAME"]` index or a JSON key, whose quotes are
 // backslash-escaped when a log line embeds the JSON.
 const ASSIGN: &str = r#"\\?["']?\s*\]?\s*[:=]\s*"#;
+const SECRET_NAME: &str = r"(?:(?i:(?:(?:api|access|private)[_-]?key|token|secret|password|passwd)[A-Za-z0-9_]*)|[A-Z0-9]_KEY)";
+static SECRET_GROUP: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"{SECRET_NAME}{ASSIGN}[\[{{]")).unwrap());
+// A value that starts as an expression is hidden to the end of the line, since
+// a literal can follow anywhere in it.
 static SECRET_ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
-    let name = r"(?:(?i:(?:(?:api|access|private)[_-]?key|token|secret|password|passwd)[A-Za-z0-9_]*)|[A-Z0-9]_KEY)";
-    let value = r#"(?:(\\")(?:[^"\\\n]|\\[^"\n])+(?:\\")?|(")(?:[^"\\\n]|\\.)+"?|(')(?:[^'\\\n]|\\.)+'?|\[\[(?s:.*?)\]\]|\{[^}\n]*\}?|[A-Za-z_][\w.:]*\(.*|[^'"\s,}]+)"#;
-    Regex::new(&format!("({name}{ASSIGN}){value}")).unwrap()
+    let value = r#"(?:(\\")(?:[^"\\\n]|\\[^"\n])+(?:\\")?|(")(?:[^"\\\n]|\\.)+"?(?:\s*\.\..*)?|(')(?:[^'\\\n]|\\.)+'?(?:\s*\.\..*)?|\[\[(?s:.*?)\]\]|\{[^}\n]*\}?|["'][ \t]*["']?[ \t]*\.\..*|\(.*|[A-Za-z_][^\n'"(]*['"(].*|[^'"\s,}]+)"#;
+    Regex::new(&format!("({SECRET_NAME}{ASSIGN}){value}")).unwrap()
 });
 // A lower-case `*_key` is often an ordinary setting, so only a long quoted
 // value without spaces counts.
@@ -403,7 +407,7 @@ static LONG_KEY_VALUE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static AUTHORIZATION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r#"((?i:authorization){ASSIGN}\\?["']?(?i:basic|bearer|token)\s+)[^\s"'\\,]+"#
+        r#"((?i:authorization){ASSIGN})(?:(\\?["'](?:[A-Za-z]+\s+)?)[^"'\\\n]+|((?:[A-Za-z]+[ \t]+)?)[^"'\\\s].*)"#
     ))
     .unwrap()
 });
@@ -472,6 +476,59 @@ fn redact_typed_input(text: &str) -> String {
         .collect()
 }
 
+/// Hide a table or list assigned to a secret name, up to its closing bracket
+/// even when that is lines below. An unclosed one is hidden to the line's end.
+fn redact_secret_groups(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while let Some(found) = SECRET_GROUP.find_at(text, at) {
+        let open = found.end() - 1;
+        if text[open..].starts_with("[[") {
+            out.push_str(&text[at..found.end() + 1]);
+            at = found.end() + 1;
+            continue;
+        }
+        let line_end = text[open..].find('\n').map_or(text.len(), |n| open + n);
+        out.push_str(&text[at..open]);
+        out.push_str("<redacted>");
+        at = closing_bracket(&text[open..]).map_or(line_end, |len| open + len);
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+/// Length of the bracketed group `text` starts with.
+fn closing_bracket(text: &str) -> Option<usize> {
+    const MAX_GROUP: usize = 64 * 1024;
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut chars = text.char_indices();
+    while let Some((at, c)) = chars.next() {
+        if at > MAX_GROUP {
+            return None;
+        }
+        match (quote, c) {
+            (_, '\\') => {
+                chars.next();
+            }
+            // Strings end with their line, so an apostrophe in a comment does not hide the rest.
+            (Some(_), '\n') => quote = None,
+            (Some(open), c) if c == open => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '{' | '[') => depth += 1,
+            (None, '}' | ']') => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(at + c.len_utf8());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 impl Redactor {
     fn for_this_machine() -> Self {
         Self {
@@ -495,14 +552,23 @@ impl Redactor {
         }
         out = MAC_ADDRESS.replace_all(&out, "<mac>").into_owned();
         out = SERIAL_NUMBER.replace_all(&out, "${1}<serial>").into_owned();
+        out = redact_secret_groups(&out);
         out = SECRET_ASSIGNMENT
             .replace_all(&out, "${1}${2}${3}${4}<redacted>${2}${3}${4}")
             .into_owned();
         out = LONG_KEY_VALUE
-            .replace_all(&out, "${1}${2}<redacted>")
+            .replace_all(&out, |caps: &regex::Captures| {
+                // A long bare word without a digit is a setting's name.
+                let quoted = caps.get(2).map(|quote| quote.as_str());
+                let value = &caps[0][caps[1].len()..];
+                if quoted.is_none() && !value.contains(|c: char| c.is_ascii_digit()) {
+                    return caps[0].to_string();
+                }
+                format!("{}{}<redacted>", &caps[1], quoted.unwrap_or(""))
+            })
             .into_owned();
         out = AUTHORIZATION
-            .replace_all(&out, "${1}<redacted>")
+            .replace_all(&out, "${1}${2}${3}<redacted>")
             .into_owned();
         out = URL_USERINFO
             .replace_all(&out, "${1}<redacted>@")
@@ -770,6 +836,32 @@ key_down: sending "\r", Char('\r') NONE
     }
 
     #[test]
+    fn redacts_secrets_inside_expressions_groups_and_other_schemes() {
+        for input in [
+            "token = prefix .. 'hunter2secret'",
+            "token = 'a' .. 'hunter2secret'",
+            "token = '' .. 'hunter2secret'",
+            "password = (os.getenv('X') or 'hunter2secret')",
+            "token = is_work and 'hunter2secret' or nil",
+            "secrets = {\n  -- don't share\n  a = 'hunter2secret',\n}\nfont_size = 14",
+            "\"tokens\": {\n  \"access\": \"hunter2secret\"\n}, \"font_size = 14\"",
+            r#"{"secrets": ["hunter2secret"]}"#,
+            r#"{"tokens": {"a": {"x": 1}, "refresh": "hunter2secret"}}"#,
+            "tokens = { 'hunter2secret'",
+            r#"Authorization: Digest username="u", response="hunter2secret""#,
+            "Authorization: ApiKey hunter2secret",
+            r#"{"Authorization": "ApiKey hunter2secret", "n": 1}"#,
+        ] {
+            let out = redactor().redact(input);
+            assert!(!out.contains("hunter2secret"), "{} -> {}", input, out);
+            assert_eq!(
+                input.contains("font_size = 14"),
+                out.contains("font_size = 14")
+            );
+        }
+    }
+
+    #[test]
     fn leaves_key_bindings_alone() {
         for input in [
             "config.keys = { { key = 'Enter', mods = 'CMD', action = act.Nop } }",
@@ -778,6 +870,8 @@ key_down: sending "\r", Char('\r') NONE
             "macos_global_hotkey = { key = 'K', mods = 'CTRL|ALT|SUPER' }",
             "raw_key: Some(H), key_is_down: true",
             "api_key = \"\"",
+            "leader_key = window_background_opacity_x",
+            "toggle-key: ctrl/shift/alt/something/long",
         ] {
             assert_eq!(redactor().redact(input), input);
         }

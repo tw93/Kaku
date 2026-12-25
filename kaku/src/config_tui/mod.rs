@@ -1443,7 +1443,8 @@ impl App {
     }
 
     /// Whether a Lua value goes on from `line` to `next` without a bracket:
-    /// nothing after the `=`, or an operator on either side of the break.
+    /// nothing after the `=`, an operator on either side of the break, or a
+    /// call or index on the next line.
     fn value_continues(line: &str, next: &str) -> bool {
         const OPERATORS: [&str; 12] = [
             "..", "+", "-", "*", "/", "%", "^", "==", "~=", "<", ">", ",",
@@ -1457,6 +1458,7 @@ impl App {
         line.is_empty()
             || word(line.split_whitespace().last())
             || word(next.split_whitespace().next())
+            || (next.starts_with(['.', '{', '(', '[', ':', '\'', '"']) && !next.starts_with("::"))
             || OPERATORS
                 .iter()
                 .any(|op| line.ends_with(op) || next.starts_with(op))
@@ -1513,10 +1515,14 @@ impl App {
                         let mut value = &trimmed[eq_pos + 1..];
                         let mut brace_depth = Self::count_brace_depth(value);
 
-                        while i + 1 < lines.len()
-                            && (brace_depth > 0 || Self::value_continues(value, lines[i + 1]))
+                        // Blank and comment lines may sit inside the value.
+                        while let Some(next) = (i + 1..lines.len())
+                            .find(|at| !Self::strip_trailing_comment(lines[*at]).trim().is_empty())
                         {
-                            i += 1;
+                            if brace_depth <= 0 && !Self::value_continues(value, lines[next]) {
+                                break;
+                            }
+                            i = next;
                             value = lines[i];
                             brace_depth += Self::count_brace_depth(value);
                         }
@@ -1547,7 +1553,12 @@ impl App {
         if result.is_empty() {
             String::new()
         } else {
-            result.join("\n") + "\n"
+            let line_end = if content.contains("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            result.join(line_end) + line_end
         }
     }
 
@@ -3066,6 +3077,11 @@ return config
         for old in [
             "config.font_size =\n  14",
             "config.font_size = laptop\n  and 16\n  or 14",
+            "config.font_size =\n  -- note\n  14",
+            "config.font_size =\n\n  14",
+            "config.font_size = laptop\n  -- big\n  and 16\n  or 14",
+            "config.font_size = sizes\n  .laptop",
+            "config.font_size = pick\n  { laptop = 14 }",
             "config.font_size = 10 +\n  4",
         ] {
             assert_eq!(
