@@ -524,6 +524,11 @@ fn download_and_stage_update(
         );
     }
 
+    // The checksum comes from the same origin as the package, so it does not
+    // prove who built it. Check the signature before the package can be offered.
+    kaku::verify_app_signature(&new_app_path)
+        .map_err(|e| anyhow!("staged update failed code-signature verification: {:#}", e))?;
+
     // 5. Remove the zip to save disk space
     let _ = std::fs::remove_file(&zip_path);
 
@@ -927,6 +932,28 @@ mod tests {
         let ids: Vec<&str> = text.split_whitespace().collect();
         assert_eq!(ids.len(), 2, "unexpected probe output: {text:?}");
         assert_eq!(ids[0], ids[1], "helper must lead its own process group");
+    }
+
+    #[test]
+    fn staging_verifies_the_signature_before_offering_the_update() {
+        let source = include_str!("update.rs");
+        let staging = source
+            .split("fn download_and_stage_update(")
+            .nth(1)
+            .and_then(|rest| rest.split("fn update_checker()").next())
+            .unwrap();
+        let verify = staging
+            .find("kaku::verify_app_signature(&new_app_path)")
+            .expect("staging must verify the signature");
+        let offered = staging.find("std::fs::write(staged_meta_path()").unwrap();
+        assert!(verify < offered);
+
+        // An unsigned bundle must be refused, not just looked at.
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path().join("Kaku.app");
+        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        std::fs::write(app.join("Contents/MacOS/kaku-gui"), "#!/bin/sh\n").unwrap();
+        assert!(kaku::verify_app_signature(&app).is_err());
     }
 
     #[test]

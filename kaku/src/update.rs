@@ -15,6 +15,14 @@ impl UpdateCommand {
     }
 }
 
+/// Refuse an app bundle that is not intact and signed by a notarized
+/// Developer ID. The in-app updater stages packages in the GUI and shares this
+/// check with `kaku update`.
+#[cfg(target_os = "macos")]
+pub fn verify_app_signature(app_path: &std::path::Path) -> anyhow::Result<()> {
+    imp::verify_app_signature(app_path)
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use super::*;
@@ -770,7 +778,7 @@ mod imp {
         Ok(())
     }
 
-    fn verify_app_signature(app_path: &Path) -> anyhow::Result<()> {
+    pub(super) fn verify_app_signature(app_path: &Path) -> anyhow::Result<()> {
         // The SHA-256 check only proves the bytes match a hash served from the
         // same origin. codesign + Gatekeeper prove the bundle is intact and
         // signed by a trusted, notarized Developer ID before we replace the

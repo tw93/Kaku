@@ -42,6 +42,9 @@ mod tui_splash;
 mod update;
 mod utils;
 
+#[cfg(target_os = "macos")]
+pub use update::verify_app_signature;
+
 #[derive(Debug, Parser)]
 #[command(
     about = "Kaku Terminal Emulator\nhttp://github.com/tw93/Kaku",

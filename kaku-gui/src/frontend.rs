@@ -469,19 +469,31 @@ pub(crate) fn apply_update_now() {
     }
 }
 
+/// Set while a staged update is being applied. Reset on any non-success exit so
+/// the user can retry. On success it stays set until the helper stops this
+/// process, or for UPDATE_HELPER_GRACE when it never does, so a second click
+/// cannot start another helper meanwhile.
+static STAGED_UPDATE_RUNNING: AtomicBool = AtomicBool::new(false);
+
+fn staged_update_failed(msg: &str) {
+    log::error!("restart_to_update: {}", msg);
+    wezterm_toast_notification::persistent_toast_notification(
+        "Update Failed",
+        "Automatic update failed. Trying manual update.",
+    );
+    run_kaku_update_from_menu();
+    STAGED_UPDATE_RUNNING.store(false, Ordering::SeqCst);
+}
+
 /// Apply a previously staged update by spawning the helper script directly,
 /// without opening a terminal tab.
 pub fn restart_to_update() {
-    use crate::update::{
-        cleanup_staged_update, resolve_target_app_path, spawn_update_helper,
-        staged_update_available, write_update_helper_script,
-    };
+    use crate::update::{resolve_target_app_path, staged_update_available};
 
     // Toast click can fire twice (rapid double-click, or two GUI processes
     // both registering the click callback). Without this guard, two helper
     // scripts race to ditto into the same Kaku.app.
-    static UPDATE_RUNNING: AtomicBool = AtomicBool::new(false);
-    if UPDATE_RUNNING
+    if STAGED_UPDATE_RUNNING
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
@@ -489,27 +501,12 @@ pub fn restart_to_update() {
         return;
     }
 
-    // Reset the guard on any non-success exit so the user can retry. On
-    // success the guard stays set until the helper stops this process, or
-    // for UPDATE_HELPER_GRACE when it never does, so a second click cannot
-    // start another helper meanwhile.
-    let release_guard = || UPDATE_RUNNING.store(false, Ordering::SeqCst);
-
-    fn fallback_with_toast(msg: &str) {
-        log::error!("restart_to_update: {}", msg);
-        wezterm_toast_notification::persistent_toast_notification(
-            "Update Failed",
-            "Automatic update failed. Trying manual update.",
-        );
-        run_kaku_update_from_menu();
-    }
-
     let info = match staged_update_available() {
         Some(info) => info,
         None => {
             log::warn!("restart_to_update: no staged update available, falling back to menu flow");
             run_kaku_update_from_menu();
-            release_guard();
+            STAGED_UPDATE_RUNNING.store(false, Ordering::SeqCst);
             return;
         }
     };
@@ -517,20 +514,44 @@ pub fn restart_to_update() {
     let target_app = match resolve_target_app_path() {
         Ok(p) => p,
         Err(e) => {
-            fallback_with_toast(&format!("failed to resolve target app: {}", e));
-            release_guard();
+            staged_update_failed(&format!("failed to resolve target app: {}", e));
             return;
         }
     };
 
-    let new_app = std::path::PathBuf::from(&info.app_path);
+    let new_app = PathBuf::from(&info.app_path);
+    // Staging checked it too, but the bundle may have sat on disk for days, or
+    // been staged by a version that only compared the checksum. It takes
+    // seconds, so it runs off the main thread.
+    crate::thread_util::spawn_with_pool(move || {
+        let verified = kaku::verify_app_signature(&new_app);
+        promise::spawn::spawn_into_main_thread(async move {
+            match verified {
+                Ok(()) => replace_with_staged_update(info, target_app, new_app),
+                Err(e) => {
+                    crate::update::cleanup_staged_update();
+                    staged_update_failed(&format!("staged update failed verification: {:#}", e));
+                }
+            }
+        })
+        .detach();
+    });
+}
+
+/// Hand the verified bundle to the helper, which stops and replaces this app.
+fn replace_with_staged_update(
+    info: crate::update::StagedUpdateInfo,
+    target_app: PathBuf,
+    new_app: PathBuf,
+) {
+    use crate::update::{cleanup_staged_update, spawn_update_helper, write_update_helper_script};
+
     // The work_dir for the helper script is the staged_update directory itself.
     let work_dir = config::DATA_DIR.join("staged_update");
 
     let update_root = config::DATA_DIR.join("updates");
     if let Err(e) = config::create_user_owned_dirs(&update_root) {
-        fallback_with_toast(&format!("failed to create updates dir: {}", e));
-        release_guard();
+        staged_update_failed(&format!("failed to create updates dir: {}", e));
         return;
     }
     let now = std::time::SystemTime::now()
@@ -540,20 +561,13 @@ pub fn restart_to_update() {
     let helper_script = update_root.join(format!("apply-staged-{}.sh", now));
 
     if let Err(e) = write_update_helper_script(&helper_script) {
-        fallback_with_toast(&format!("failed to write helper script: {}", e));
-        release_guard();
+        staged_update_failed(&format!("failed to write helper script: {}", e));
         return;
     }
 
     if let Err(e) = spawn_update_helper(&helper_script, &target_app, &new_app, &work_dir) {
-        log::error!("restart_to_update: failed to spawn helper: {}", e);
         cleanup_staged_update();
-        wezterm_toast_notification::persistent_toast_notification(
-            "Update Failed",
-            "Automatic update failed. Trying manual update.",
-        );
-        run_kaku_update_from_menu();
-        release_guard();
+        staged_update_failed(&format!("failed to spawn helper: {}", e));
         return;
     }
 
@@ -571,7 +585,7 @@ pub fn restart_to_update() {
         log::warn!(
             "restart_to_update: Kaku still running after the helper started; allowing a retry"
         );
-        UPDATE_RUNNING.store(false, Ordering::SeqCst);
+        STAGED_UPDATE_RUNNING.store(false, Ordering::SeqCst);
     });
 }
 
@@ -2481,6 +2495,20 @@ mod tests {
                 case
             );
         }
+    }
+
+    #[test]
+    fn applying_a_staged_update_verifies_it_before_the_helper_starts() {
+        let body = include_str!("frontend.rs")
+            .split("pub fn restart_to_update()")
+            .nth(1)
+            .unwrap();
+        let body = body.split("#[cfg(test)]").next().unwrap();
+        let verify = body.find("kaku::verify_app_signature(&new_app)").unwrap();
+        assert!(verify < body.find("spawn_update_helper(&helper_script").unwrap());
+        // Only a verified bundle reaches the helper: one call, one definition.
+        assert!(body.contains("Ok(()) => replace_with_staged_update("));
+        assert_eq!(body.matches("replace_with_staged_update(").count(), 2);
     }
 
     /// #654 came back once because the bundled handler opened its own `~`
