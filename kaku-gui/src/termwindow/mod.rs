@@ -5328,13 +5328,9 @@ impl TermWindow {
                 } else if name == "restart-to-update" {
                     crate::frontend::confirm_and_apply_update();
                 } else if name == "run-kaku-cli" {
-                    let command = format!("{}\n", crate::frontend::kaku_cli_shell_invocation());
-                    let result = pane.writer().write_all(command.as_bytes());
-                    self.finish_terminal_input(pane, result)?;
+                    crate::frontend::open_kaku_cli_menu();
                 } else if name == "run-kaku-ai-config" {
-                    let command = format!("{} ai\n", crate::frontend::kaku_cli_shell_invocation());
-                    let result = pane.writer().write_all(command.as_bytes());
-                    self.finish_terminal_input(pane, result)?;
+                    crate::frontend::open_kaku_ai_config();
                 } else if let Some(msg) = lookup_kaku_toast(name) {
                     self.show_toast(msg.to_string());
                 } else if name == "kaku-toast-ai-analyzing" {

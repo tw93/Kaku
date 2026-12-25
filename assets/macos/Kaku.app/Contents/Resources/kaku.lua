@@ -5135,7 +5135,7 @@ config.keys = (function() return {
     action = wezterm.action.SpawnTab('CurrentPaneDomain'),
   },
 
-  -- Cmd+Shift+A: open Kaku AI settings in current pane
+  -- Cmd+Shift+A: open Kaku AI settings in their own window
   {
     key = 'A',
     mods = 'CMD|SHIFT',

@@ -266,12 +266,28 @@ pub(crate) fn kaku_cli_program_for_spawn() -> String {
     }
 }
 
-/// The bundled CLI as a single shell-quoted token, for typing into an
-/// interactive shell (menu actions). Spawn paths take the unquoted program
-/// via `kaku_cli_program_for_spawn` instead.
-pub(crate) fn kaku_cli_shell_invocation() -> String {
-    let kaku_bin = kaku_cli_program_for_spawn();
-    shell_quote_program(&kaku_bin)
+/// Run `script` in the user's login shell, so a program started from the GUI
+/// finds the PATH, proxy and tool settings their own tabs have. `-l -i` matches
+/// the default Kaku tab, whose argv0 is `-zsh`.
+fn login_shell_args(script: String) -> Vec<String> {
+    shell_args(
+        std::env::var("SHELL").unwrap_or_else(|_| "sh".to_string()),
+        script,
+    )
+}
+
+fn shell_args(shell: String, script: String) -> Vec<String> {
+    let is_fish = Path::new(&shell)
+        .file_name()
+        .is_some_and(|name| name == "fish");
+    let mut args = vec![shell];
+    if is_fish {
+        args.extend(["-l", "-i", "-c"].map(String::from));
+    } else {
+        args.push("-lic".to_string());
+    }
+    args.push(script);
+    args
 }
 
 fn shell_quote_program(program: &str) -> String {
@@ -354,30 +370,59 @@ fn kaku_config_command(kaku_bin: String, config_file: Option<&Path>) -> Vec<Stri
 }
 
 pub fn open_kaku_config() {
-    let kaku_bin = kaku_cli_program_for_spawn();
-    ensure_singleton_window("kaku-config", async move || {
-        let config = fast_config_snapshot();
-        let dpi = config.dpi.unwrap_or_else(|| ::window::default_dpi());
-        let size = config.initial_size(dpi as u32, None);
-        let term_config = Arc::new(config::TermConfig::with_config(config));
-        crate::spawn::spawn_command_internal(
-            SpawnCommand {
-                domain: SpawnTabDomain::DomainName("local".to_string()),
-                args: Some(kaku_config_command(
-                    kaku_bin,
-                    config::config_file_override().as_deref(),
-                )),
-                ..Default::default()
-            },
-            // Keep settings isolated from active coding tabs so ESC inside
-            // config does not race with focus return on tab close.
-            SpawnWhere::NewWindow,
-            size,
-            None,
-            term_config,
-        )
-        .await
-    });
+    let args = kaku_config_command(
+        kaku_cli_program_for_spawn(),
+        config::config_file_override().as_deref(),
+    );
+    open_singleton_command("kaku-config", args);
+}
+
+/// Open AI settings in their own window. Typing `kaku ai` into the active pane
+/// handed the command to whatever program held it: an agent, an editor or a
+/// remote shell. `kaku ai` runs `gh`, `claude` and `kaku` from PATH, so unlike
+/// `kaku config` it needs the login shell's environment.
+pub fn open_kaku_ai_config() {
+    let kaku_bin = shell_quote_program(&kaku_cli_program_for_spawn());
+    open_singleton_command("kaku-ai-config", login_shell_args(format!("{kaku_bin} ai")));
+}
+
+/// Open the `kaku` menu in its own window and leave a shell there afterwards,
+/// so the output of what was picked stays readable.
+pub fn open_kaku_cli_menu() {
+    let kaku_bin = shell_quote_program(&kaku_cli_program_for_spawn());
+    let args = login_shell_args(format!("{kaku_bin}; exec \"$SHELL\" -l"));
+    // Not a singleton: the window outlives the menu as an ordinary shell.
+    promise::spawn::spawn(async move {
+        if let Err(err) = spawn_command_window(args).await {
+            log::error!("open the kaku menu: {err:#}");
+        }
+    })
+    .detach();
+}
+
+fn open_singleton_command(namespace: &'static str, args: Vec<String>) {
+    ensure_singleton_window(namespace, move || spawn_command_window(args));
+}
+
+async fn spawn_command_window(args: Vec<String>) -> anyhow::Result<MuxWindowId> {
+    let config = fast_config_snapshot();
+    let dpi = config.dpi.unwrap_or_else(|| ::window::default_dpi());
+    let size = config.initial_size(dpi as u32, None);
+    let term_config = Arc::new(config::TermConfig::with_config(config));
+    crate::spawn::spawn_command_internal(
+        SpawnCommand {
+            domain: SpawnTabDomain::DomainName("local".to_string()),
+            args: Some(args),
+            ..Default::default()
+        },
+        // Keep settings isolated from active coding tabs so ESC inside
+        // config does not race with focus return on tab close.
+        SpawnWhere::NewWindow,
+        size,
+        None,
+        term_config,
+    )
+    .await
 }
 
 // Update entry matrix (every user-facing path must confirm before app replace):
@@ -602,15 +647,8 @@ fn run_kaku_subcommand_in_new_tab(
 ) {
     let subcommand = subcommand.to_string();
     let kaku_bin = kaku_cli_program_for_spawn();
-    let fallback_bin = shlex::try_quote(&kaku_bin)
-        .map(|q| q.into_owned())
-        .unwrap_or_else(|_| kaku_bin.clone());
+    let fallback_bin = shell_quote_program(&kaku_bin);
 
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".to_string());
-    let shell_name = Path::new(&shell)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or_default();
     // Use login + interactive shell (-lic / -l -i -c) to match the default Kaku
     // tab behavior (argv0 = "-zsh"). This ensures ~/.zprofile is sourced, where
     // macOS users typically export proxy variables (https_proxy, ALL_PROXY, etc.).
@@ -629,21 +667,7 @@ fn run_kaku_subcommand_in_new_tab(
     // After the subcommand finishes, sleep briefly so the user can read the
     // output before the helper script kills the process. No interactive
     // "Press Enter to close" prompt that leaves a dead tab.
-    let shell_args = if shell_name == "fish" {
-        vec![
-            shell.clone(),
-            "-l".to_string(),
-            "-i".to_string(),
-            "-c".to_string(),
-            format!("{env_prefix}{fallback_bin} {subcommand}; sleep 2"),
-        ]
-    } else {
-        vec![
-            shell.clone(),
-            "-lic".to_string(),
-            format!("{env_prefix}{fallback_bin} {subcommand}; sleep 2"),
-        ]
-    };
+    let shell_args = login_shell_args(format!("{env_prefix}{fallback_bin} {subcommand}; sleep 2"));
 
     let flag = running_flag.map(|f| f as *const AtomicBool as usize);
 
@@ -1271,14 +1295,10 @@ impl GuiFrontEnd {
                         confirm_and_apply_update();
                     }
                     KeyAssignment::EmitEvent(event) if event == "run-kaku-cli" => {
-                        let kaku_cli = kaku_cli_program_for_spawn();
-                        spawn_command(
-                            &SpawnCommand {
-                                args: Some(vec![kaku_cli]),
-                                ..Default::default()
-                            },
-                            SpawnWhere::NewWindow,
-                        );
+                        open_kaku_cli_menu();
+                    }
+                    KeyAssignment::EmitEvent(event) if event == "run-kaku-ai-config" => {
+                        open_kaku_ai_config();
                     }
                     KeyAssignment::EmitEvent(event) if event == "open-kaku-config" => {
                         open_kaku_config();
@@ -2495,6 +2515,36 @@ mod tests {
                 case
             );
         }
+    }
+
+    /// Both events once typed their command into the active pane, so pressing
+    /// Cmd+Shift+A over an agent, an editor or ssh submitted a local path to it.
+    #[test]
+    fn settings_and_menu_events_never_type_into_the_active_pane() {
+        let termwindow = include_str!("termwindow/mod.rs");
+        for (event, opens) in [
+            ("run-kaku-cli", "open_kaku_cli_menu()"),
+            ("run-kaku-ai-config", "open_kaku_ai_config()"),
+        ] {
+            let arm = termwindow
+                .split(&format!("name == \"{event}\" {{"))
+                .nth(1)
+                .and_then(|rest| rest.split("} else if").next())
+                .unwrap_or_else(|| panic!("{} arm", event));
+            assert!(arm.contains(opens), "{}", event);
+            assert!(!arm.contains("writer()"), "{}", event);
+        }
+    }
+
+    #[test]
+    fn login_shell_args_follow_the_shell() {
+        let args = |shell: &str| super::shell_args(shell.to_string(), "kaku ai".to_string());
+        assert_eq!(args("/bin/zsh"), ["/bin/zsh", "-lic", "kaku ai"]);
+        assert_eq!(args("/bin/bash"), ["/bin/bash", "-lic", "kaku ai"]);
+        assert_eq!(
+            args("/opt/homebrew/bin/fish"),
+            ["/opt/homebrew/bin/fish", "-l", "-i", "-c", "kaku ai"]
+        );
     }
 
     #[test]
