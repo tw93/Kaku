@@ -3032,6 +3032,12 @@ fn save_toml_field_at(path: &Path, toml_key: &str, new_val: &str) -> anyhow::Res
     };
     let doc = toml_edit::ImDocument::parse(raw.clone())
         .with_context(|| format!("parse {}", path.display()))?;
+    if doc.get(toml_key).is_some_and(|item| !item.is_value()) {
+        anyhow::bail!(
+            "{} has a table named {toml_key}, edit the file instead",
+            path.display()
+        );
+    }
     let existing = doc
         .get_key_value(toml_key)
         .and_then(|(key, item)| Some((key.span()?, item.span()?)));
@@ -3052,7 +3058,12 @@ fn save_toml_field_at(path: &Path, toml_key: &str, new_val: &str) -> anyhow::Res
         None => {
             let mut doc = doc.into_mut();
             doc[toml_key] = toml_edit::value(new_val);
+            // toml_edit writes LF only.
+            let crlf = raw.contains("\r\n");
             raw = doc.to_string();
+            if crlf {
+                raw = raw.replace("\r\n", "\n").replace('\n', "\r\n");
+            }
         }
     }
     write_atomic(path, raw.as_bytes()).with_context(|| format!("write {}", path.display()))

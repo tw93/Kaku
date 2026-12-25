@@ -814,7 +814,13 @@ impl App {
 
     fn extract_lua_value(content: &str, key: &str) -> Option<String> {
         let pattern = format!("config.{}", key);
-        for line in content.lines() {
+        // Saving edits the unindented assignment, so that is the one to show.
+        let is_indented = |line: &&str| line.starts_with([' ', '\t']);
+        let lines = content
+            .lines()
+            .filter(|line| !is_indented(line))
+            .chain(content.lines().filter(is_indented));
+        for line in lines {
             let trimmed = line.trim();
             // Skip comments
             if trimmed.starts_with("--") {
@@ -1436,6 +1442,26 @@ impl App {
         None
     }
 
+    /// Whether a Lua value goes on from `line` to `next` without a bracket:
+    /// nothing after the `=`, or an operator on either side of the break.
+    fn value_continues(line: &str, next: &str) -> bool {
+        const OPERATORS: [&str; 12] = [
+            "..", "+", "-", "*", "/", "%", "^", "==", "~=", "<", ">", ",",
+        ];
+        let line = Self::strip_trailing_comment(line);
+        let next = Self::strip_trailing_comment(next);
+        if next.is_empty() {
+            return false;
+        }
+        let word = |text: Option<&str>| matches!(text, Some("and" | "or" | "not"));
+        line.is_empty()
+            || word(line.split_whitespace().last())
+            || word(next.split_whitespace().next())
+            || OPERATORS
+                .iter()
+                .any(|op| line.ends_with(op) || next.starts_with(op))
+    }
+
     fn set_lua_config_line(
         content: &str,
         lua_key: &str,
@@ -1482,14 +1508,17 @@ impl App {
                         }
                     }
 
-                    // Skip continuation lines if multi-line table
+                    // Skip the lines the old value continues on
                     if let Some(eq_pos) = trimmed.find('=') {
-                        let value_part = trimmed[eq_pos + 1..].trim();
-                        let mut brace_depth = Self::count_brace_depth(value_part);
+                        let mut value = &trimmed[eq_pos + 1..];
+                        let mut brace_depth = Self::count_brace_depth(value);
 
-                        while brace_depth > 0 && i + 1 < lines.len() {
+                        while i + 1 < lines.len()
+                            && (brace_depth > 0 || Self::value_continues(value, lines[i + 1]))
+                        {
                             i += 1;
-                            brace_depth += Self::count_brace_depth(lines[i]);
+                            value = lines[i];
+                            brace_depth += Self::count_brace_depth(value);
                         }
                     }
                     let (_, comment) = Self::split_trailing_comment(lines[i]);
@@ -3025,6 +3054,37 @@ return config
             app.fields[idx].value = "15".into();
         });
         assert_eq!(saved, content.replace("= 16", "= 15"));
+    }
+
+    #[test]
+    fn a_value_continued_without_brackets_is_replaced_whole() {
+        let edit = |app: &mut App| {
+            let idx = field_index(app, "font_size");
+            app.fields[idx].skip_write = false;
+            app.fields[idx].value = "19".into();
+        };
+        for old in [
+            "config.font_size =\n  14",
+            "config.font_size = laptop\n  and 16\n  or 14",
+            "config.font_size = 10 +\n  4",
+        ] {
+            assert_eq!(
+                save_after(
+                    &format!("{old}\nconfig.line_height = 1.2\nreturn config\n"),
+                    edit
+                ),
+                "config.font_size = 19\nconfig.line_height = 1.2\nreturn config\n"
+            );
+        }
+    }
+
+    #[test]
+    fn the_editor_shows_the_value_it_would_save() {
+        let content = "if laptop then\n  config.font_size = 16\nend\nconfig.font_size = 14\n";
+        assert_eq!(
+            App::extract_lua_value(content, "font_size").as_deref(),
+            Some("14")
+        );
     }
 
     #[test]

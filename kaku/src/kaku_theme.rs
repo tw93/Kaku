@@ -582,7 +582,11 @@ pub fn strip_managed_theme_blocks(content: &str) -> (String, bool) {
                 break;
             }
         }
-        let ours = lines[first..at].iter().all(|line| generated(line));
+        // An `end` or a brace that opens nothing here closes the user's code.
+        let opens = ["-- ", "config.", "if not config.colors."]
+            .iter()
+            .any(|start| lines[first].trim().starts_with(start));
+        let ours = opens && lines[first..at].iter().all(|line| generated(line));
         statements.push((first..at, ours));
     }
 
@@ -877,6 +881,23 @@ config.color_scheme = some_runtime_value
                     true
                 )
             );
+        }
+    }
+
+    #[test]
+    fn theme_block_removal_keeps_the_end_of_user_code() {
+        let (legacy, managed) = generated_blocks();
+        for user in [
+            "if wezterm.hostname() == 'laptop' then\n  config.font_size = 16\nend",
+            "local function pick()\n  return 1\nend",
+            "for _, key in ipairs(keys) do\n  add(key)\nend",
+        ] {
+            for block in [&legacy, &managed] {
+                let content = format!("{block}\n{user}\nreturn config\n");
+                let (updated, changed) = strip_managed_theme_blocks(&content);
+                assert!(changed);
+                assert_eq!(updated, format!("{user}\nreturn config\n"));
+            }
         }
     }
 

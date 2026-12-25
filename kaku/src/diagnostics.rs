@@ -390,14 +390,20 @@ static SERIAL_NUMBER: LazyLock<Regex> =
 const ASSIGN: &str = r#"\\?["']?\s*\]?\s*[:=]\s*"#;
 static SECRET_ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
     let name = r"(?:(?i:(?:(?:api|access|private)[_-]?key|token|secret|password|passwd)[A-Za-z0-9_]*)|[A-Z0-9]_KEY)";
-    let value = r#"(?:(\\")(?:[^"\\\n]|\\[^"\n])+(?:\\")?|(")(?:[^"\\\n]|\\.)+"?|(')(?:[^'\\\n]|\\.)+'?|[^'"\s,}]+)"#;
+    let value = r#"(?:(\\")(?:[^"\\\n]|\\[^"\n])+(?:\\")?|(")(?:[^"\\\n]|\\.)+"?|(')(?:[^'\\\n]|\\.)+'?|\[\[(?s:.*?)\]\]|\{[^}\n]*\}?|[A-Za-z_][\w.:]*\(.*|[^'"\s,}]+)"#;
     Regex::new(&format!("({name}{ASSIGN}){value}")).unwrap()
 });
 // A lower-case `*_key` is often an ordinary setting, so only a long quoted
 // value without spaces counts.
 static LONG_KEY_VALUE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r#"([A-Za-z0-9][_-]key{ASSIGN}\\?["'])[^"'\s\\]{{16,}}"#
+        r#"([A-Za-z0-9][_-]key{ASSIGN})(?:(\\?["'])[^"'\s\\]{{16,}}|[A-Za-z0-9+/=_-]{{20,}})"#
+    ))
+    .unwrap()
+});
+static AUTHORIZATION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r#"((?i:authorization){ASSIGN}\\?["']?(?i:basic|bearer|token)\s+)[^\s"'\\,]+"#
     ))
     .unwrap()
 });
@@ -493,6 +499,9 @@ impl Redactor {
             .replace_all(&out, "${1}${2}${3}${4}<redacted>${2}${3}${4}")
             .into_owned();
         out = LONG_KEY_VALUE
+            .replace_all(&out, "${1}${2}<redacted>")
+            .into_owned();
+        out = AUTHORIZATION
             .replace_all(&out, "${1}<redacted>")
             .into_owned();
         out = URL_USERINFO
@@ -738,6 +747,23 @@ key_down: sending "\r", Char('\r') NONE
                 r#"password = "<redacted>" -- note"#,
             ),
             ("secret = 'two words'", "secret = '<redacted>'"),
+            (
+                "token = os.getenv('X') or 'hunter2secret'",
+                "token = <redacted>",
+            ),
+            ("password = [[hunter2 long]]", "password = <redacted>"),
+            (
+                r#"{"tokens": {"access": "abcdef123456"}, "n": 1}"#,
+                r#"{"tokens": <redacted>, "n": 1}"#,
+            ),
+            (
+                "openai_key: abcdefghij0123456789abcd",
+                "openai_key: <redacted>",
+            ),
+            (
+                "Authorization: Basic dXNlcjpwYXNz",
+                "Authorization: Basic <redacted>",
+            ),
         ] {
             assert_eq!(redactor().redact(input), expected);
         }

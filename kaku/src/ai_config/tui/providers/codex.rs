@@ -471,6 +471,23 @@ experimental_bearer_token = "unsafe"
     }
 
     #[test]
+    fn toml_save_refuses_a_table_and_keeps_crlf() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let table = "[model]\nx = 1\n[t]\ny=2";
+        std::fs::write(&path, table).unwrap();
+        assert!(save_toml_field_at(&path, "model", "b").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), table);
+
+        std::fs::write(&path, "a = 1\r\n[t]\r\ny = 2\r\n").unwrap();
+        save_toml_field_at(&path, "model", "b").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "a = 1\r\nmodel = \"b\"\r\n[t]\r\ny = 2\r\n"
+        );
+    }
+
+    #[test]
     fn codex_save_refuses_a_file_that_does_not_parse() {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("config.toml");
