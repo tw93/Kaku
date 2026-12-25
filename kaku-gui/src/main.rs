@@ -209,6 +209,17 @@ fn have_panes_in_domain_and_ws(domain: &Arc<dyn Domain>, workspace: &Option<Stri
     }
 }
 
+/// Where the default cold-start tab opens: the directory `kaku.lua` saved from
+/// the last active pane, while it still exists. None leaves the choice to
+/// `default_cwd`.
+fn remembered_start_cwd(state_dir: &std::path::Path) -> Option<String> {
+    let saved = std::fs::read_to_string(state_dir.join("last_cwd")).ok()?;
+    let path = saved.lines().next()?;
+    std::path::Path::new(path)
+        .is_dir()
+        .then(|| path.to_string())
+}
+
 async fn spawn_tab_in_domain_if_mux_is_empty(
     cmd: Option<CommandBuilder>,
     is_connecting: bool,
@@ -264,6 +275,11 @@ async fn spawn_tab_in_domain_if_mux_is_empty(
 
     let dpi = config.dpi.unwrap_or_else(|| ::window::default_dpi());
     let is_default_cold_start_tab = cmd.is_none() && !is_connecting;
+    let start_cwd = if is_default_cold_start_tab && config.remember_last_cwd {
+        remembered_start_cwd(&config::HOME_DIR.join(".config").join("kaku"))
+    } else {
+        None
+    };
     startup_trace::mark("  domain.spawn start (PTY fork)");
     let tab = domain
         .spawn(
@@ -272,7 +288,7 @@ async fn spawn_tab_in_domain_if_mux_is_empty(
             // right after the first window is created.
             config.initial_size(dpi as u32, None),
             cmd,
-            None,
+            start_cwd,
             config.default_encoding,
             window_id,
         )
@@ -435,6 +451,11 @@ async fn async_run_terminal_gui(
         startup_trace::mark("  trigger_and_log_gui_startup done");
     }
 
+    // Windows the gui-startup handlers opened: the bundled first-run and update
+    // screens, or a layout from the user's own handler. Session restore must
+    // not take one for an unused window and close what runs in it.
+    let startup_windows = mux.iter_windows();
+
     let is_connecting = opts.attach;
 
     if let Some(domain) = &domain {
@@ -477,7 +498,7 @@ async fn async_run_terminal_gui(
         if config.restore_previous_session {
             startup_trace::mark("  auto-restore session start");
             session_restore::start_periodic_session_snapshot();
-            match session_restore::try_restore_on_startup().await {
+            match session_restore::try_restore_on_startup(&startup_windows).await {
                 Ok(true) => {
                     log::info!("auto-restored previous session from snapshot");
                     startup_trace::mark("  auto-restore session done");
@@ -1121,6 +1142,25 @@ mod tests {
     use super::{
         multicall_entry, should_spawn_in_current_window, should_try_existing_gui, MulticallEntry,
     };
+
+    #[test]
+    fn remembered_start_cwd_needs_an_existing_directory() {
+        let state = tempfile::tempdir().unwrap();
+        assert_eq!(super::remembered_start_cwd(state.path()), None);
+
+        let project = state.path().join("my project");
+        let write = |text: String| std::fs::write(state.path().join("last_cwd"), text).unwrap();
+        write(format!("{}\n", project.display()));
+        assert_eq!(super::remembered_start_cwd(state.path()), None);
+
+        std::fs::create_dir(&project).unwrap();
+        assert_eq!(
+            super::remembered_start_cwd(state.path()).as_deref(),
+            project.to_str()
+        );
+        write("\n".to_string());
+        assert_eq!(super::remembered_start_cwd(state.path()), None);
+    }
 
     #[test]
     fn multicall_entry_follows_the_invoked_name() {

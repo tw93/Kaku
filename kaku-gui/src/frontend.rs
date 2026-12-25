@@ -56,23 +56,23 @@ pub fn record_cold_start_default_tab(window_id: MuxWindowId, tab_id: TabId) {
     });
 }
 
+/// `target_window_id` is the window the request opens a tab in, or None when
+/// it opens its own ("New Kaku Window Here"); the untouched default window is
+/// left over either way.
 fn should_replace_cold_start_tab(
     recorded: ColdStartDefaultTab,
-    prefer_existing_window: bool,
     target_window_id: Option<MuxWindowId>,
     sole_tab_id: Option<TabId>,
     sole_tab_pane_count: usize,
     now: std::time::Instant,
 ) -> bool {
-    prefer_existing_window
-        && target_window_id == Some(recorded.window_id)
+    target_window_id.is_none_or(|id| id == recorded.window_id)
         && sole_tab_id == Some(recorded.tab_id)
         && sole_tab_pane_count == 1
         && now.saturating_duration_since(recorded.spawned_at) < COLD_START_SERVICE_REPLACE_WINDOW
 }
 
 fn take_cold_start_tab_to_replace(
-    prefer_existing_window: bool,
     target_window_id: Option<MuxWindowId>,
     mux: &Arc<Mux>,
     now: std::time::Instant,
@@ -80,21 +80,17 @@ fn take_cold_start_tab_to_replace(
     // Always consume on the first service open so subsequent Finder opens
     // never replace a tab the user is working in.
     let recorded = COLD_START_DEFAULT_TAB.lock().unwrap().take()?;
-    let win_id = target_window_id?;
-    let window = mux.get_window(win_id)?;
+    let window = mux.get_window(recorded.window_id)?;
     let mut tabs = window.iter();
     let first_tab = tabs.next()?;
     if tabs.next().is_some() {
         return None;
     }
-    let sole_tab_id = first_tab.tab_id();
-    let pane_count = first_tab.iter_panes().len();
     should_replace_cold_start_tab(
         recorded,
-        prefer_existing_window,
         target_window_id,
-        Some(sole_tab_id),
-        pane_count,
+        Some(first_tab.tab_id()),
+        first_tab.iter_panes().len(),
         now,
     )
     .then_some(recorded.tab_id)
@@ -968,12 +964,8 @@ impl GuiFrontEnd {
             } else {
                 None
             };
-            let replace_cold_start_tab = take_cold_start_tab_to_replace(
-                prefer_existing_window,
-                window_id,
-                &mux,
-                std::time::Instant::now(),
-            );
+            let replace_cold_start_tab =
+                take_cold_start_tab_to_replace(window_id, &mux, std::time::Instant::now());
             let pane_id = None;
             let cmd = None;
             let cwd = if is_directory {
@@ -2449,14 +2441,16 @@ mod tests {
             tab_id: 11usize.into(),
             spawned_at: now,
         };
-        assert!(super::should_replace_cold_start_tab(
-            recorded,
-            true,
-            Some(7),
-            Some(11usize.into()),
-            1,
-            now + std::time::Duration::from_millis(250),
-        ));
+        // Some: a tab in the default window. None: "New Kaku Window Here".
+        for target in [Some(7), None] {
+            assert!(super::should_replace_cold_start_tab(
+                recorded,
+                target,
+                Some(11usize.into()),
+                1,
+                now + std::time::Duration::from_millis(250),
+            ));
+        }
     }
 
     #[test]
@@ -2467,50 +2461,42 @@ mod tests {
             tab_id: 11usize.into(),
             spawned_at: now,
         };
-        // Expired past the cold-start window
-        assert!(!super::should_replace_cold_start_tab(
-            recorded,
-            true,
-            Some(7),
-            Some(11usize.into()),
-            1,
-            now + super::COLD_START_SERVICE_REPLACE_WINDOW,
-        ));
-        // "New Kaku Window Here" (prefer_existing_window = false)
-        assert!(!super::should_replace_cold_start_tab(
-            recorded,
-            false,
-            Some(7),
-            Some(11usize.into()),
-            1,
-            now + std::time::Duration::from_millis(100),
-        ));
-        // Tab was already split (pane_count > 1)
-        assert!(!super::should_replace_cold_start_tab(
-            recorded,
-            true,
-            Some(7),
-            Some(11usize.into()),
-            2,
-            now + std::time::Duration::from_millis(100),
-        ));
-        // Different window or different sole tab
-        assert!(!super::should_replace_cold_start_tab(
-            recorded,
-            true,
-            Some(8),
-            Some(11usize.into()),
-            1,
-            now + std::time::Duration::from_millis(100),
-        ));
-        assert!(!super::should_replace_cold_start_tab(
-            recorded,
-            true,
-            Some(7),
-            Some(12usize.into()),
-            1,
-            now + std::time::Duration::from_millis(100),
-        ));
+        let soon = now + std::time::Duration::from_millis(100);
+        let expired = now + super::COLD_START_SERVICE_REPLACE_WINDOW;
+        for (case, target, tab, panes, at) in [
+            ("expired", Some(7), 11usize, 1, expired),
+            ("split", Some(7), 11, 2, soon),
+            ("another window", Some(8), 11, 1, soon),
+            ("another tab", Some(7), 12, 1, soon),
+        ] {
+            assert!(
+                !super::should_replace_cold_start_tab(
+                    recorded,
+                    target,
+                    Some(tab.into()),
+                    panes,
+                    at
+                ),
+                "{}",
+                case
+            );
+        }
+    }
+
+    /// #654 came back once because the bundled handler opened its own `~`
+    /// window before the Rust startup could look for a Finder request, so the
+    /// guard and the recorded default tab were never reached.
+    #[test]
+    fn bundled_gui_startup_leaves_the_default_tab_to_rust() {
+        let lua = include_str!("../../assets/macos/Kaku.app/Contents/Resources/kaku.lua");
+        let handler = lua
+            .split("wezterm.on('gui-startup'")
+            .nth(1)
+            .expect("bundled gui-startup handler");
+        let spawns: Vec<&str> = handler.split("wezterm.mux.spawn_window").skip(1).collect();
+        assert_eq!(spawns.len(), 2, "only first run and config update open one");
+        assert!(spawns[0].contains("first_run_script"));
+        assert!(spawns[1].contains("update_script"));
     }
 
     #[test]

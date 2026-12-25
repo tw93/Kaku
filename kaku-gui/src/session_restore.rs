@@ -2061,7 +2061,19 @@ pub fn restore_previous_window_from_menu(current_window_id: Option<MuxWindowId>)
     .detach();
 }
 
-pub async fn try_restore_on_startup() -> anyhow::Result<bool> {
+/// The window a startup restore may fill: an unused one that no gui-startup
+/// handler opened.
+fn startup_restore_target(
+    windows: Vec<MuxWindowId>,
+    startup_windows: &[MuxWindowId],
+    is_unused: impl Fn(MuxWindowId) -> bool,
+) -> Option<MuxWindowId> {
+    windows
+        .into_iter()
+        .find(|id| !startup_windows.contains(id) && is_unused(*id))
+}
+
+pub async fn try_restore_on_startup(startup_windows: &[MuxWindowId]) -> anyhow::Result<bool> {
     match load_session()? {
         Some(session) => {
             // macOS's applicationOpenUntitledFile can dispatch a SpawnWindow
@@ -2069,10 +2081,10 @@ pub async fn try_restore_on_startup() -> anyhow::Result<bool> {
             // Reuse it as the target for the first restored window so the user
             // does not end up with one phantom empty window plus the restored
             // ones.
-            let preexisting_empty = Mux::get()
-                .iter_windows()
-                .into_iter()
-                .find(|id| !is_hotkey_window(*id) && is_window_empty(*id));
+            let preexisting_empty =
+                startup_restore_target(Mux::get().iter_windows(), startup_windows, |id| {
+                    !is_hotkey_window(id) && is_window_empty(id)
+                });
             let outcome = restore_session(session, preexisting_empty).await?;
             record_startup_restore_outcome(outcome);
             if outcome.program_resume_skipped {
@@ -2100,6 +2112,17 @@ pub async fn try_restore_on_startup() -> anyhow::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_restore_never_fills_a_window_gui_startup_opened() {
+        let pick = |windows: &[MuxWindowId], startup: &[MuxWindowId]| {
+            startup_restore_target(windows.to_vec(), startup, |id| id != 9)
+        };
+        assert_eq!(pick(&[1], &[1]), None);
+        assert_eq!(pick(&[1, 2], &[1]), Some(2));
+        assert_eq!(pick(&[9, 2], &[]), Some(2));
+        assert_eq!(pick(&[9], &[]), None);
+    }
 
     #[test]
     fn composition_session_snapshot_uses_the_ordinary_focus_resolver() {
@@ -2502,7 +2525,7 @@ mod tests {
             session.find("is_hotkey_window(id)").unwrap()
                 < session.find("match build_snapshot_for_window").unwrap()
         );
-        assert_eq!(source.matches("!is_hotkey_window(*").count(), 2);
+        assert_eq!(source.matches("!is_hotkey_window(").count(), 2);
     }
 
     #[test]
@@ -3089,7 +3112,7 @@ mod tests {
             .split("pub fn restore_previous_window_from_menu(")
             .nth(1)
             .unwrap()
-            .split("pub async fn try_restore_on_startup()")
+            .split("pub async fn try_restore_on_startup(")
             .next()
             .unwrap();
         assert!(menu.contains("let guard = RestoringGuard::for_menu();"));

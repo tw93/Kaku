@@ -405,15 +405,6 @@ local function save_last_cwd(path)
   end
 end
 
-local function read_last_cwd()
-  if not last_cwd_file then return nil end
-  local f = io.open(last_cwd_file, 'r')
-  if not f then return nil end
-  local path = f:read('l')
-  f:close()
-  if not path or path == '' then return nil end
-  return path
-end
 local lazygit_state_cache = nil
 local lazygit_repo_probe_cache = {}
 local lazygit_repo_probe_interval_secs = 5
@@ -5461,7 +5452,7 @@ config.swallow_mouse_click_on_pane_focus = true
 config.swallow_mouse_click_on_window_focus = true
 
 -- ===== First Run Experience & Config Version Check =====
-wezterm.on('gui-startup', function(cmd)
+wezterm.on('gui-startup', function()
   lazygit_hint_warmup_until_secs = now_secs() + lazygit_hint_startup_grace_secs
   runtime_cwd_warmup_until_secs = now_secs() + runtime_cwd_startup_grace_secs
 
@@ -5629,20 +5620,9 @@ wezterm.on('gui-startup', function(cmd)
     return
   end
 
-  -- Normal startup
-  if not cmd then
-    local start_cwd = nil
-    if should_remember_last_cwd() then
-      local saved = read_last_cwd()
-      if saved and saved ~= '' then
-        local result = os.execute(string.format('[ -d %q ] 2>/dev/null', saved))
-        if result == true or result == 0 then
-          start_cwd = saved
-        end
-      end
-    end
-    wezterm.mux.spawn_window(start_cwd and { cwd = start_cwd } or {})
-  end
+  -- An ordinary launch opens no window here: the Rust startup restores the
+  -- previous session, waits for a Finder request, or opens the default tab, and
+  -- a tab spawned from this handler runs before it can tell which one applies.
 end)
 
 return config
