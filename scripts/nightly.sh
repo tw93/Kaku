@@ -82,7 +82,7 @@ FULL_SHA=$(git rev-parse HEAD)
 SHORT_SHA=$(git rev-parse --short HEAD)
 
 if [[ "$UPLOAD_ONLY" -eq 0 ]]; then
-    [[ -z "$(git status --porcelain --untracked-files=no)" ]] || \
+    [[ -z "$(git status --porcelain --untracked-files=no; git status --porcelain -- assets)" ]] || \
         die "Working tree has uncommitted changes; Nightly must match the commit it names."
     # Notarization needs either an rcodesign ASC API key or a notarytool profile.
     # Mirror release.sh's lookup so we don't build for minutes then fail at notary.
@@ -122,6 +122,8 @@ fi
 [[ -f "$DMG_PATH" ]] || die "$DMG_PATH not found. Run without --upload-only to build it."
 # Name the commit the DMG was built from, which is not HEAD once main moved on.
 FULL_SHA=$(cat "$OUT_DIR/.build-commit" 2>/dev/null || true)
+# Nightly may carry the features it was asked for; a release may not.
+[[ -z "$FEATURES" ]] || FULL_SHA="${FULL_SHA%+features}"
 [[ "$FULL_SHA" =~ ^[0-9a-f]{40}$ ]] || \
     die "$DMG_PATH was built from '${FULL_SHA:-an unknown commit}', not from one clean commit. Run without --upload-only to build it."
 SHORT_SHA=$(git rev-parse --short "$FULL_SHA")

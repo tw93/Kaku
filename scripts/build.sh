@@ -222,10 +222,13 @@ echo "Building targets: ${BUILD_TARGETS[*]}"
 ./scripts/prune_target.sh "$TARGET_DIR"
 # Which source the artifacts come from, so a resumed release or Nightly never
 # publishes another build's DMG. A suffix marks what no release may ship: a
-# checkout that was dirty or moved while compiling, or a single architecture.
+# checkout that was dirty or moved while compiling, extra cargo features, or a
+# single architecture.
 source_state() {
 	git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true
 	git -C "$REPO_ROOT" status --porcelain --untracked-files=no 2>/dev/null || true
+	# assets/ is copied whole, so a file git does not know would ship too.
+	git -C "$REPO_ROOT" status --porcelain -- assets 2>/dev/null || true
 }
 SOURCE_BEFORE="$(source_state)"
 CARGO_TERM_PROGRESS_WHEN=auto cargo build --locked ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"} ${CARGO_FEATURE_ARGS[@]+"${CARGO_FEATURE_ARGS[@]}"} "${CARGO_TARGET_ARGS[@]}" --target-dir "$TARGET_DIR" -p kaku-gui --bin kaku-gui
@@ -254,6 +257,7 @@ BUILD_COMMIT="${SOURCE_BEFORE%%$'\n'*}"
 if [[ "$SOURCE_BEFORE" != "$BUILD_COMMIT" || "$SOURCE_AFTER" != "$SOURCE_BEFORE" ]]; then
 	BUILD_COMMIT="$BUILD_COMMIT-dirty"
 fi
+[[ -z "${CARGO_FEATURES:-}" ]] || BUILD_COMMIT="$BUILD_COMMIT+features"
 [[ "$BUILD_ARCH" == "universal" ]] || BUILD_COMMIT="$BUILD_COMMIT-$BUILD_ARCH"
 # .app-commit names the bundle and .build-commit the DMG and update archive,
 # which --app-only leaves as they were.
