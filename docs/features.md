@@ -38,7 +38,7 @@ When the Simple Model and Deep Model differ, `Shift + Tab` switches between them
 
 History, Context and Model sit above the input for browsing saved conversations, attaching terminal context and switching models. With an empty input, Tab moves focus to these controls and to code actions, and Enter runs the focused one. During a reply, Esc or Stop ends it and keeps what has arrived, and Enter with a draft interrupts and sends it. Scrolling up keeps your place while text keeps coming, and Latest jumps back.
 
-Code blocks offer Copy. Finished single-line shell blocks also offer Insert, which pastes the command into the shell you came from without running it. A tool permission request opens a scrollable review of the full target and parameters, where Enter allows and Esc denies.
+Code blocks offer Copy. Finished single-line shell blocks also offer Insert, which pastes the command into the shell you came from without running it. A tool permission request opens a scrollable review of the full target and parameters, where Enter allows and Esc denies. If your next message is already typed, Enter leaves the request open and Ctrl + Y allows it.
 
 In a shell, `k` and `kaku chat` pick up the same conversations:
 
@@ -103,7 +103,7 @@ Kaku ships a minimal AppleScript dictionary, so it shows up in Script Editor and
 ```applescript
 tell application "Kaku"
   get name        -- "Kaku"
-  get version     -- e.g. "0.33.0"
+  get version     -- e.g. "0.34.0"
   get frontmost   -- true / false
   quit            -- optional `saving ask|yes|no`
 end tell
@@ -123,7 +123,7 @@ Install lazygit with `brew install lazygit` or through `kaku init`.
 
 Press `Cmd + Shift + Y` to open yazi in the current pane. The `y` shell wrapper also opens yazi and syncs the shell's working directory when you quit.
 
-**Theme sync**: Kaku keeps `~/.config/yazi/theme.toml` matched to the active color scheme (Kaku Dark or Kaku Light), so yazi needs no theme setup.
+**Theme sync**: Kaku keeps `~/.config/yazi/theme.toml` matched to the active color scheme (dark or light), so yazi needs no theme setup.
 
 Install yazi with `brew install yazi` or through `kaku init`.
 

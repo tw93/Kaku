@@ -38,7 +38,7 @@ Simple Model 和 Deep Model 不同时，按 `Shift + Tab` 在两者之间切换�
 
 输入框上方有 History、Context 和 Model，分别用来翻看保存的对话、附带终端上下文和切换模型。输入框为空时按 Tab 会在这些按钮和代码块操作之间移动焦点，按 Enter 执行当前选中的那个。回答过程中按 Esc 或 Stop 会停下并保留已经收到的内容，输入框里有草稿时按 Enter 会打断并直接发出。往上翻时阅读位置不会被新内容顶走，点 Latest 回到最新的回答。
 
-代码块都有 Copy，生成完成的单行 shell 代码块还有 Insert，会把命令粘贴回原来的 shell 但不执行。工具权限请求会打开一个可以滚动的确认页，列出完整的目标和参数，Enter 允许，Esc 拒绝。
+代码块都有 Copy，生成完成的单行 shell 代码块还有 Insert，会把命令粘贴回原来的 shell 但不执行。工具权限请求会打开一个可以滚动的确认页，列出完整的目标和参数，Enter 允许，Esc 拒绝，输入框里已经写了下一条消息时 Enter 不会放行，要按 Ctrl + Y 才允许。
 
 在 shell 里用 `k` 或 `kaku chat`，接着用的是同一份对话记录：
 
@@ -103,7 +103,7 @@ Kaku 带了一份极简的 AppleScript 字典，所以能在 Script Editor 和�
 ```applescript
 tell application "Kaku"
   get name        -- "Kaku"
-  get version     -- e.g. "0.33.0"
+  get version     -- e.g. "0.34.0"
   get frontmost   -- true / false
   quit            -- optional `saving ask|yes|no`
 end tell
@@ -123,7 +123,7 @@ git 仓库里有未提交的改动、而你还没在这个目录用过 lazygit �
 
 按 `Cmd + Shift + Y` 在当前分屏打开 yazi，shell 里的 `y` 包装同样能打开，退出时还会同步 shell 的工作目录。
 
-**主题同步**：Kaku 会自动更新 `~/.config/yazi/theme.toml`，跟着当前配色用 Kaku Dark 或 Kaku Light，yazi 这边不用自己配主题。
+**主题同步**：Kaku 会自动更新 `~/.config/yazi/theme.toml`，跟着当前主题用深色或浅色，yazi 这边不用自己配主题。
 
 用 `brew install yazi` 或 `kaku init` 安装 yazi。
 

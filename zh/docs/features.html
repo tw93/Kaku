@@ -22,8 +22,8 @@
   <link rel="alternate" hreflang="zh-CN" href="https://kaku.fun/zh/docs/features">
   <link rel="alternate" hreflang="zh-Hans" href="https://kaku.fun/zh/docs/features">
   <link rel="alternate" hreflang="x-default" href="https://kaku.fun/docs/features">
-  <link rel="preload" as="font" type="font/woff2" href="/fonts/kaku-serif-sc-regular.woff2?v=f756387291d6" crossorigin fetchpriority="high">
-  <link rel="preload" as="font" type="font/woff2" href="/fonts/kaku-serif-sc-semibold.woff2?v=c57cbd6de21b" crossorigin fetchpriority="high">
+  <link rel="preload" as="font" type="font/woff2" href="/fonts/kaku-serif-sc-regular.woff2?v=9bd9d25439ba" crossorigin fetchpriority="high">
+  <link rel="preload" as="font" type="font/woff2" href="/fonts/kaku-serif-sc-semibold.woff2?v=efa832c8bc41" crossorigin fetchpriority="high">
   <link rel="stylesheet" href="/styles.css">
   <script type="application/ld+json">
   {
@@ -136,7 +136,7 @@
           <h2 id="features-ai-chat-panel"><a class="anchor" href="#features-ai-chat-panel" aria-label="链接到「AI Chat 面板」">#</a>AI Chat 面板</h2><p>按 <code>Cmd + L</code> 可呼出 AI Chat 面板。回答以 Markdown 流式呈现，代码块支持语法高亮，并可附带终端上下文；经确认后还可调用项目文件、shell 命令、网页搜索及记忆工具。面板还会自动检测当前目录的 <code>Cargo.toml</code> 或 <code>package.json</code> 等特征文件，向模型提供项目类型背景。</p>
           <p>Simple Model 和 Deep Model 不同时，按 <code>Shift + Tab</code> 在两者之间切换，两者相同时，<code>/model</code> 会列出当前服务商返回的全部模型，你配置的模型始终留在列表里。输入 <code>/suggest</code> 可以让 Kaku 猜你下一句想发什么。</p>
           <p>输入框上方有 History、Context 和 Model，分别用来翻看保存的对话、附带终端上下文和切换模型。输入框为空时按 Tab 会在这些按钮和代码块操作之间移动焦点，按 Enter 执行当前选中的那个。回答过程中按 Esc 或 Stop 会停下并保留已经收到的内容，输入框里有草稿时按 Enter 会打断并直接发出。往上翻时阅读位置不会被新内容顶走，点 Latest 回到最新的回答。</p>
-          <p>代码块都有 Copy，生成完成的单行 shell 代码块还有 Insert，会把命令粘贴回原来的 shell 但不执行。工具权限请求会打开一个可以滚动的确认页，列出完整的目标和参数，Enter 允许，Esc 拒绝。</p>
+          <p>代码块都有 Copy，生成完成的单行 shell 代码块还有 Insert，会把命令粘贴回原来的 shell 但不执行。工具权限请求会打开一个可以滚动的确认页，列出完整的目标和参数，Enter 允许，Esc 拒绝，输入框里已经写了下一条消息时 Enter 不会放行，要按 Ctrl + Y 才允许。</p>
           <p>在 shell 里用 <code>k</code> 或 <code>kaku chat</code>，接着用的是同一份对话记录：</p>
           <pre><code class="language-bash">k <span class="tok-s">"summarize the current project"</span>
 kaku chat</code></pre>
@@ -223,7 +223,7 @@ kaku chat</code></pre>
           <h2 id="features-applescript"><a class="anchor" href="#features-applescript" aria-label="链接到「AppleScript」">#</a>AppleScript</h2><p>Kaku 带了一份极简的 AppleScript 字典，所以能在 Script Editor 和其他自动化工具里看到它，接口刻意做得很小，除了 <code>quit</code> 都是只读的。</p>
           <pre><code class="language-applescript"><span class="tok-k">tell</span> <span class="tok-b">application</span> <span class="tok-s">"Kaku"</span>
   <span class="tok-k">get</span> name        <span class="tok-c">-- "Kaku"</span>
-  <span class="tok-k">get</span> <span class="tok-b">version</span>     <span class="tok-c">-- e.g. "0.33.0"</span>
+  <span class="tok-k">get</span> <span class="tok-b">version</span>     <span class="tok-c">-- e.g. "0.34.0"</span>
   <span class="tok-k">get</span> frontmost   <span class="tok-c">-- true / false</span>
   <span class="tok-b">quit</span>            <span class="tok-c">-- optional `saving ask|yes|no`</span>
 <span class="tok-k">end</span> <span class="tok-k">tell</span></code></pre>
@@ -232,7 +232,7 @@ kaku chat</code></pre>
           <p>git 仓库里有未提交的改动、而你还没在这个目录用过 lazygit 时，Kaku 会提示一次。</p>
           <p>用 <code>brew install lazygit</code> 或 <code>kaku init</code> 安装 lazygit。</p>
           <h2 id="features-yazi-file-manager"><a class="anchor" href="#features-yazi-file-manager" aria-label="链接到「Yazi 文件管理器」">#</a>Yazi 文件管理器</h2><p>按 <code>Cmd + Shift + Y</code> 在当前分屏打开 yazi，shell 里的 <code>y</code> 包装同样能打开，退出时还会同步 shell 的工作目录。</p>
-          <p><strong>主题同步</strong>：Kaku 会自动更新 <code>~/.config/yazi/theme.toml</code>，跟着当前配色用 Kaku Dark 或 Kaku Light，yazi 这边不用自己配主题。</p>
+          <p><strong>主题同步</strong>：Kaku 会自动更新 <code>~/.config/yazi/theme.toml</code>，跟着当前主题用深色或浅色，yazi 这边不用自己配主题。</p>
           <p>用 <code>brew install yazi</code> 或 <code>kaku init</code> 安装 yazi。</p>
           <h2 id="features-remote-sessions"><a class="anchor" href="#features-remote-sessions" aria-label="链接到「远程会话」">#</a>远程会话</h2><p>分屏连到别的机器时，标签上显示 ssh 图标和主机名，不再是本地路径，远程标签一眼就能认出来，分屏标签里只有远程那一侧会显示主机名，哪边是本地也很清楚。<code>ssh</code>、<code>mosh</code>、<code>autossh</code>、<code>et</code> 会话都能识别。</p>
           <p>在远程分屏中，AI 聊天会自动停用本地文件与 shell 工具。由于当前工作目录位于远端主机，在本地执行可能会误触同名本地路径。此时面板仅依据终端屏幕内容作答，并给出可在远端主机运行的命令建议；该场景下 <code>@cwd</code> 不可用，系统会明确提示，避免附带错误的本地上下文。</p>

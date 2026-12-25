@@ -53,9 +53,10 @@ New installs start in Kaku Dark, because the generated `kaku.lua` sets `config.c
 config.color_scheme = "Kaku Dark"   -- always dark
 config.color_scheme = "Pure Black"  -- always dark, on a pure black background
 config.color_scheme = "Kaku Light"  -- always light
+config.color_scheme = "Pure White"  -- always light, on a pure white background
 ```
 
-All three names also work in a standalone config that does not load the bundled defaults. If your file sets `config.colors` or `config.window_frame`, those colors win over the theme, and the Theme row in `kaku config` names the key that is overriding it.
+All four names also work in a standalone config that does not load the bundled defaults. If your file sets `config.colors` or `config.window_frame`, those colors win over the theme, and the Theme row in `kaku config` names the key that is overriding it.
 
 **Color overrides**
 
@@ -118,7 +119,7 @@ config.window_decorations = "RESIZE"
 
 **Agent title**
 
-While Claude Code, Codex or Kimi runs in the active pane, its mark and current topic show at the top right of the window. To turn it off, choose Off for Agent Title in `kaku config`, or:
+While Claude Code, Codex, Kimi, pi or Antigravity CLI (`agy`) runs in the active pane, its mark and current topic show at the top right of the window. To turn it off, choose Off for Agent Title in `kaku config`, or:
 
 ```lua
 config.show_agent_title = false

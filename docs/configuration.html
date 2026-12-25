@@ -136,8 +136,9 @@ config.window_background_opacity = <span class="tok-n">0.95</span>
           <p>New installs start in Kaku Dark, because the generated <code>kaku.lua</code> sets <code>config.color_scheme = &quot;Kaku Dark&quot;</code>. A config without that line, including any created before V0.21.0, keeps following the macOS appearance and switches between Kaku Dark and Kaku Light. Pick Auto in <code>kaku config</code> to follow macOS. To pin one theme:</p>
           <pre><code class="language-lua">config.color_scheme = <span class="tok-s">"Kaku Dark"</span>   <span class="tok-c">-- always dark</span>
 config.color_scheme = <span class="tok-s">"Pure Black"</span>  <span class="tok-c">-- always dark, on a pure black background</span>
-config.color_scheme = <span class="tok-s">"Kaku Light"</span>  <span class="tok-c">-- always light</span></code></pre>
-          <p>All three names also work in a standalone config that does not load the bundled defaults. If your file sets <code>config.colors</code> or <code>config.window_frame</code>, those colors win over the theme, and the Theme row in <code>kaku config</code> names the key that is overriding it.</p>
+config.color_scheme = <span class="tok-s">"Kaku Light"</span>  <span class="tok-c">-- always light</span>
+config.color_scheme = <span class="tok-s">"Pure White"</span>  <span class="tok-c">-- always light, on a pure white background</span></code></pre>
+          <p>All four names also work in a standalone config that does not load the bundled defaults. If your file sets <code>config.colors</code> or <code>config.window_frame</code>, those colors win over the theme, and the Theme row in <code>kaku config</code> names the key that is overriding it.</p>
           <p><strong>Color overrides</strong></p>
           <p>When an app prints its own hex colors that clash with the theme, remap them. <code>color_overrides</code> covers rendered backgrounds, both ANSI palette and truecolor, while <code>foreground_color_overrides</code> covers truecolor text only:</p>
           <pre><code class="language-lua">config.color_overrides = {
@@ -165,7 +166,7 @@ config.macos_window_background_blur = <span class="tok-n">20</span>  <span class
           <p>By default the traffic light buttons sit in the tab bar (<code>INTEGRATED_BUTTONS|RESIZE</code>). To remove the close, minimize, and zoom buttons while keeping edge resizing and dragging by the tab bar:</p>
           <pre><code class="language-lua">config.window_decorations = <span class="tok-s">"RESIZE"</span></code></pre>
           <p><strong>Agent title</strong></p>
-          <p>While Claude Code, Codex or Kimi runs in the active pane, its mark and current topic show at the top right of the window. To turn it off, choose Off for Agent Title in <code>kaku config</code>, or:</p>
+          <p>While Claude Code, Codex, Kimi, pi or Antigravity CLI (<code>agy</code>) runs in the active pane, its mark and current topic show at the top right of the window. To turn it off, choose Off for Agent Title in <code>kaku config</code>, or:</p>
           <pre><code class="language-lua">config.show_agent_title = <span class="tok-b">false</span></code></pre>
           <p><strong>Padding</strong></p>
           <pre><code class="language-lua">config.window_padding = { left = <span class="tok-s">'24px'</span>, right = <span class="tok-s">'24px'</span>, top = <span class="tok-s">'40px'</span>, bottom = <span class="tok-s">'20px'</span> }</code></pre>

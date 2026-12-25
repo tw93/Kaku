@@ -2,6 +2,23 @@
 
 Stable Kaku releases, newest first. Nightly builds stay on GitHub. Subscribe with [RSS](https://kaku.fun/feed.xml).
 
+## V0.34.0 Daylight 2026-12-25
+
+1. **Pure White Theme**: `Pure White` joins the built-in themes in `kaku config`, a plain white background with the light palette.
+2. **Antigravity CLI in Tabs**: Tabs running `agy` show its icon and the title of the current conversation.
+3. **Closing and Quitting**: Quitting asks before it ends programs in windows you had closed, and Restore Previous Window brings back the window that is still running.
+4. **Kaku Assistant**: It asks before a command can write a file, run another program, read a credential or send your data, and two chats open at once each keep their own messages, and closing one mid-answer keeps the answer and your draft.
+5. **`k` in the Terminal**: A command runs only after you type a whole answer and press Enter, and long or Chinese text wraps instead of being cut.
+6. **Your Config Stays Yours**: Saving a setting in `kaku config` or `kaku ai` changes only that value and leaves your other lines and comments alone.
+7. **Safer Updates**: Kaku verifies the app signature before it offers a downloaded update, and tells you before quitting if the install folder is not writable.
+8. **Terminal and Shell Fixes**: The `#` spinner no longer covers what you type, New Kaku Tab Here opens only the folder you picked, `Cmd + Shift + A` opens AI settings in its own window, a git branch name can no longer run as a command in the prompt, and `Cmd + 9` goes to the last tab.
+
+[GitHub](https://github.com/tw93/Kaku/releases/tag/V0.34.0) · [DMG](https://github.com/tw93/Kaku/releases/download/V0.34.0/Kaku.dmg)
+
+Special thanks to @qyangcv for their contribution to this release.
+
+---
+
 ## V0.33.0 Encore 2026-12-12
 
 1. **Program Resume**: Programs that support the Program Resume Protocol come back in their own pane after Kaku restarts, and a resumed program that is interrupted or no longer installed leaves you in a shell in the same pane.

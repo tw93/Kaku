@@ -21,8 +21,8 @@
   <link rel="alternate" type="text/markdown" href="https://kaku.fun/zh/changelog.md">
   <link rel="alternate" hreflang="en" href="https://kaku.fun/changelog">
   <link rel="alternate" hreflang="x-default" href="https://kaku.fun/changelog">
-  <link rel="preload" as="font" type="font/woff2" href="/fonts/kaku-serif-sc-regular.woff2?v=f756387291d6" crossorigin fetchpriority="high">
-  <link rel="preload" as="font" type="font/woff2" href="/fonts/kaku-serif-sc-semibold.woff2?v=c57cbd6de21b" crossorigin fetchpriority="high">
+  <link rel="preload" as="font" type="font/woff2" href="/fonts/kaku-serif-sc-regular.woff2?v=9bd9d25439ba" crossorigin fetchpriority="high">
+  <link rel="preload" as="font" type="font/woff2" href="/fonts/kaku-serif-sc-semibold.woff2?v=efa832c8bc41" crossorigin fetchpriority="high">
   <link rel="stylesheet" href="/styles.css">
   <script type="application/ld+json">
 {
@@ -82,6 +82,20 @@
   <nav class="site-nav" aria-label="主导航"><div class="wide nav-inner"><a class="brand" href="/zh"><strong>Kaku</strong></a><div class="nav-links"><a href="/zh/docs">文档</a><a href="/zh/compare">对比</a><a href="/zh/changelog" aria-current="page">更新日志</a><a href="/zh/blog">博客</a></div><div class="nav-actions"><details class="lang-switch"><summary class="lang-trigger" aria-label="切换语言"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.6 3.8 9s-1.3 6.4-3.8 9c-2.5-2.6-3.8-5.6-3.8-9S9.5 5.6 12 3z"/></svg><span class="lang-current-code" aria-hidden="true">中</span><span class="lang-current-name">简体中文</span></summary><div class="lang-menu"><a class="lang-option" aria-current="page" href="/zh/changelog" hreflang="zh-CN">简体中文</a><a class="lang-option" href="/changelog" hreflang="en">English</a></div></details><script src="/navigation.js" defer></script><a class="nav-icon" href="https://github.com/tw93/Kaku" target="_blank" rel="noopener noreferrer" aria-label="GitHub"><svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0016 8c0-4.42-3.58-8-8-8z"/></svg></a><a class="nav-icon" href="https://x.com/HiTw93" target="_blank" rel="noopener noreferrer" aria-label="X"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/></svg></a></div></div></nav>
   <main id="main-content"><header class="page-hero"><div class="wide"><h1>更新日志</h1><p>Kaku 正式版更新，从新到旧。Nightly 仍在 GitHub，可以用 <a href="/feed.xml">RSS</a> 订阅。</p></div></header>
 <section class="section"><div class="wide"><div class="release-doc">
+<h2 id="v0.34.0">V0.34.0 Daylight <span class="release-date">2026-12-25</span></h2>
+<ol>
+<li><b>Pure White 主题</b>：<code>kaku config</code> 的内置主题里新增 <code>Pure White</code>，纯白背景配浅色色板。</li>
+<li><b>标签页支持 Antigravity CLI</b>：运行 <code>agy</code> 的标签页会显示它的图标和当前对话的标题。</li>
+<li><b>关闭与退出</b>：退出时如果已关闭的窗口里还有程序在运行会先问你，Restore Previous Window 会直接找回那个还在运行的窗口。</li>
+<li><b>Kaku Assistant</b>：命令要写文件、启动其他程序、读取凭据或往外发数据之前都会先问你，同时打开的两个对话各自保留自己的消息，回答到一半关掉对话，已有的内容和草稿也会留着。</li>
+<li><b>终端里的 <code>k</code></b>：输入完整的回答并按回车后命令才会执行，长文本和中文会自动换行而不是被截断。</li>
+<li><b>配置只改你动过的地方</b>：在 <code>kaku config</code> 和 <code>kaku ai</code> 里保存设置只会改动对应的值，其他行和注释都原样保留。</li>
+<li><b>更新更稳妥</b>：下载好的更新会先验证应用签名再提示安装，安装目录没有写入权限时会在退出前告诉你。</li>
+<li><b>终端与 shell 修复</b>：<code>#</code> 的等待动画不再盖住正在输入的内容，New Kaku Tab Here 只会打开你选的文件夹，<code>Cmd + Shift + A</code> 会在单独的窗口里打开 AI 设置，提示符里的 git 分支名不会再被当成命令执行，<code>Cmd + 9</code> 会跳到最后一个标签页。</li>
+</ol>
+<p class="release-more"><a href="https://github.com/tw93/Kaku/releases/tag/V0.34.0">GitHub</a> · <a href="https://github.com/tw93/Kaku/releases/download/V0.34.0/Kaku.dmg">DMG</a></p>
+<p class="release-more">Special thanks to @qyangcv for their contribution to this release.</p>
+<hr>
 <h2 id="v0.33.0">V0.33.0 Encore <span class="release-date">2026-12-12</span></h2>
 <ol>
 <li><b>程序恢复</b>：支持 Program Resume Protocol 的程序会在 Kaku 重启后回到原来的分屏里继续运行，恢复后被中断或已经卸载的程序会把你留在同一个分屏的 shell 里。</li>

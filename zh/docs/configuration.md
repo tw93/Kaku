@@ -53,9 +53,10 @@ return config
 config.color_scheme = "Kaku Dark"   -- always dark
 config.color_scheme = "Pure Black"  -- always dark, on a pure black background
 config.color_scheme = "Kaku Light"  -- always light
+config.color_scheme = "Pure White"  -- always light, on a pure white background
 ```
 
-不加载内置默认值的独立配置也能用这三个主题名。如果你的配置里写了 `config.colors` 或 `config.window_frame`，这些颜色会盖过主题，`kaku config` 的 Theme 一栏也会标出是哪一项在覆盖。
+不加载内置默认值的独立配置也能用这四个主题名。如果你的配置里写了 `config.colors` 或 `config.window_frame`，这些颜色会盖过主题，`kaku config` 的 Theme 一栏也会标出是哪一项在覆盖。
 
 **颜色覆盖**
 
@@ -118,7 +119,7 @@ config.window_decorations = "RESIZE"
 
 **Agent 标题**
 
-当前面板里跑着 Claude Code、Codex 或 Kimi 时，窗口右上角会显示它的标志和当前话题。不需要的话，在 `kaku config` 里把 Agent Title 关掉，或者写：
+当前面板里跑着 Claude Code、Codex、Kimi、pi 或 Antigravity CLI 的 `agy` 时，窗口右上角会显示它的标志和当前话题。不需要的话，在 `kaku config` 里把 Agent Title 关掉，或者写：
 
 ```lua
 config.show_agent_title = false

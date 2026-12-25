@@ -24,7 +24,8 @@ All keybindings use macOS-native modifier keys. `Opt` = Option/Alt, `Ctrl` = Con
 | Action | Shortcut |
 | --- | --- |
 | New tab | `Cmd + T` |
-| Switch to tab 1–9 | `Cmd + 1` – `Cmd + 9` |
+| Switch to tab 1–8 | `Cmd + 1` – `Cmd + 8` |
+| Switch to the last tab | `Cmd + 9` |
 | Previous tab | `Cmd + Shift + [` |
 | Next tab | `Cmd + Shift + ]` |
 | Next tab needing you (dot lit) | `Cmd + J` |

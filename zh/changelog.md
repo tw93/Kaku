@@ -2,6 +2,23 @@
 
 Kaku 正式版更新，从新到旧。Nightly 仍在 GitHub，可以用 [RSS](https://kaku.fun/feed.xml) 订阅。
 
+## V0.34.0 Daylight 2026-12-25
+
+1. **Pure White 主题**：`kaku config` 的内置主题里新增 `Pure White`，纯白背景配浅色色板。
+2. **标签页支持 Antigravity CLI**：运行 `agy` 的标签页会显示它的图标和当前对话的标题。
+3. **关闭与退出**：退出时如果已关闭的窗口里还有程序在运行会先问你，Restore Previous Window 会直接找回那个还在运行的窗口。
+4. **Kaku Assistant**：命令要写文件、启动其他程序、读取凭据或往外发数据之前都会先问你，同时打开的两个对话各自保留自己的消息，回答到一半关掉对话，已有的内容和草稿也会留着。
+5. **终端里的 `k`**：输入完整的回答并按回车后命令才会执行，长文本和中文会自动换行而不是被截断。
+6. **配置只改你动过的地方**：在 `kaku config` 和 `kaku ai` 里保存设置只会改动对应的值，其他行和注释都原样保留。
+7. **更新更稳妥**：下载好的更新会先验证应用签名再提示安装，安装目录没有写入权限时会在退出前告诉你。
+8. **终端与 shell 修复**：`#` 的等待动画不再盖住正在输入的内容，New Kaku Tab Here 只会打开你选的文件夹，`Cmd + Shift + A` 会在单独的窗口里打开 AI 设置，提示符里的 git 分支名不会再被当成命令执行，`Cmd + 9` 会跳到最后一个标签页。
+
+[GitHub](https://github.com/tw93/Kaku/releases/tag/V0.34.0) · [DMG](https://github.com/tw93/Kaku/releases/download/V0.34.0/Kaku.dmg)
+
+Special thanks to @qyangcv for their contribution to this release.
+
+---
+
 ## V0.33.0 Encore 2026-12-12
 
 1. **程序恢复**：支持 Program Resume Protocol 的程序会在 Kaku 重启后回到原来的分屏里继续运行，恢复后被中断或已经卸载的程序会把你留在同一个分屏的 shell 里。

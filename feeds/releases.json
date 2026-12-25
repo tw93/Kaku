@@ -6,6 +6,86 @@
   "source": "https://github.com/tw93/Kaku/releases",
   "releases": [
     {
+      "version": "0.34.0",
+      "tag": "V0.34.0",
+      "name": "V0.34.0 Daylight",
+      "codename": "Daylight",
+      "publishedAt": "2026-12-25T10:28:01Z",
+      "url": "https://kaku.fun/changelog#v0.34.0",
+      "urlZh": "https://kaku.fun/zh/changelog#v0.34.0",
+      "github": "https://github.com/tw93/Kaku/releases/tag/V0.34.0",
+      "items": [
+        {
+          "label": "Pure White Theme",
+          "text": "`Pure White` joins the built-in themes in `kaku config`, a plain white background with the light palette."
+        },
+        {
+          "label": "Antigravity CLI in Tabs",
+          "text": "Tabs running `agy` show its icon and the title of the current conversation."
+        },
+        {
+          "label": "Closing and Quitting",
+          "text": "Quitting asks before it ends programs in windows you had closed, and Restore Previous Window brings back the window that is still running."
+        },
+        {
+          "label": "Kaku Assistant",
+          "text": "It asks before a command can write a file, run another program, read a credential or send your data, and two chats open at once each keep their own messages, and closing one mid-answer keeps the answer and your draft."
+        },
+        {
+          "label": "`k` in the Terminal",
+          "text": "A command runs only after you type a whole answer and press Enter, and long or Chinese text wraps instead of being cut."
+        },
+        {
+          "label": "Your Config Stays Yours",
+          "text": "Saving a setting in `kaku config` or `kaku ai` changes only that value and leaves your other lines and comments alone."
+        },
+        {
+          "label": "Safer Updates",
+          "text": "Kaku verifies the app signature before it offers a downloaded update, and tells you before quitting if the install folder is not writable."
+        },
+        {
+          "label": "Terminal and Shell Fixes",
+          "text": "The `#` spinner no longer covers what you type, New Kaku Tab Here opens only the folder you picked, `Cmd + Shift + A` opens AI settings in its own window, a git branch name can no longer run as a command in the prompt, and `Cmd + 9` goes to the last tab."
+        }
+      ],
+      "itemsZh": [
+        {
+          "label": "Pure White 主题",
+          "text": "`kaku config` 的内置主题里新增 `Pure White`，纯白背景配浅色色板。"
+        },
+        {
+          "label": "标签页支持 Antigravity CLI",
+          "text": "运行 `agy` 的标签页会显示它的图标和当前对话的标题。"
+        },
+        {
+          "label": "关闭与退出",
+          "text": "退出时如果已关闭的窗口里还有程序在运行会先问你，Restore Previous Window 会直接找回那个还在运行的窗口。"
+        },
+        {
+          "label": "Kaku Assistant",
+          "text": "命令要写文件、启动其他程序、读取凭据或往外发数据之前都会先问你，同时打开的两个对话各自保留自己的消息，回答到一半关掉对话，已有的内容和草稿也会留着。"
+        },
+        {
+          "label": "终端里的 `k`",
+          "text": "输入完整的回答并按回车后命令才会执行，长文本和中文会自动换行而不是被截断。"
+        },
+        {
+          "label": "配置只改你动过的地方",
+          "text": "在 `kaku config` 和 `kaku ai` 里保存设置只会改动对应的值，其他行和注释都原样保留。"
+        },
+        {
+          "label": "更新更稳妥",
+          "text": "下载好的更新会先验证应用签名再提示安装，安装目录没有写入权限时会在退出前告诉你。"
+        },
+        {
+          "label": "终端与 shell 修复",
+          "text": "`#` 的等待动画不再盖住正在输入的内容，New Kaku Tab Here 只会打开你选的文件夹，`Cmd + Shift + A` 会在单独的窗口里打开 AI 设置，提示符里的 git 分支名不会再被当成命令执行，`Cmd + 9` 会跳到最后一个标签页。"
+        }
+      ],
+      "download": "https://github.com/tw93/Kaku/releases/download/V0.34.0/Kaku.dmg",
+      "thanks": "Special thanks to @qyangcv for their contribution to this release."
+    },
+    {
       "version": "0.33.0",
       "tag": "V0.33.0",
       "name": "V0.33.0 Encore",
