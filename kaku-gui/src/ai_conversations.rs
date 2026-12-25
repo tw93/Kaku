@@ -12,7 +12,6 @@
 
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 const MAX_CONVERSATIONS: usize = 100;
 
@@ -184,7 +183,7 @@ fn evict_excess(idx: &mut IndexFile, dir: &Path) {
             .conversations
             .iter()
             .enumerate()
-            .filter(|(_, e)| Some(&e.id) != active_id.as_ref() && !is_open(&e.id))
+            .filter(|(_, e)| Some(&e.id) != active_id.as_ref() && !is_open(dir, &e.id))
             .min_by_key(|(_, e)| e.updated_at)
             .map(|(i, _)| i);
         match oldest_pos {
@@ -192,6 +191,7 @@ fn evict_excess(idx: &mut IndexFile, dir: &Path) {
                 let removed = idx.conversations.remove(pos);
                 let _ = std::fs::remove_file(conversation_path(dir, &removed.id));
                 let _ = std::fs::remove_dir_all(dir.join(&removed.id));
+                let _ = std::fs::remove_file(conversation_lock_path(dir, &removed.id));
             }
             None => break, // only the active remains, nothing left to evict
         }
@@ -200,48 +200,79 @@ fn evict_excess(idx: &mut IndexFile, dir: &Path) {
 
 // ── Open conversations ────────────────────────────────────────────────────────
 
-/// Conversations shown by a chat in this process.
-static OPEN_CONVERSATIONS: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-fn is_open(id: &str) -> bool {
-    OPEN_CONVERSATIONS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .any(|open| open == id)
+/// Takes an exclusive lock on `path`, waiting for it when `wait` is set. The
+/// system releases it when the file closes, even if the process dies.
+fn lock_file(path: &Path, wait: bool) -> std::io::Result<std::fs::File> {
+    use std::os::unix::io::AsRawFd;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    let mode = libc::LOCK_EX | if wait { 0 } else { libc::LOCK_NB };
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), mode) } == 0 {
+            return Ok(file);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
 }
 
-/// Holds a conversation for one chat until dropped. Every save writes the whole
-/// message list, so two chats on one conversation would erase each other's
-/// messages. The default value names no conversation.
+/// Held while the index or a conversation is read and written back, so Kaku
+/// and `k` never overwrite each other's change. Not reentrant.
+fn lock_store(dir: &Path) -> Option<std::fs::File> {
+    let lock = std::fs::create_dir_all(dir).and_then(|()| lock_file(&dir.join(".lock"), true));
+    lock.map_err(|e| log::warn!("Could not lock AI conversations: {e}"))
+        .ok()
+}
+
+fn conversation_lock_path(dir: &Path, id: &str) -> PathBuf {
+    dir.join(format!(".{id}.lock"))
+}
+
+fn is_open(dir: &Path, id: &str) -> bool {
+    let path = conversation_lock_path(dir, id);
+    path.exists() && lock_file(&path, false).is_err()
+}
+
+/// Holds a conversation for one chat until dropped, against every other Kaku
+/// chat and `k`. Each save writes the whole message list, so two chats on one
+/// conversation would erase each other's messages. The default value names no
+/// conversation.
 #[derive(Default)]
-pub struct OpenConversation(String);
+pub struct OpenConversation {
+    id: String,
+    _lock: Option<std::fs::File>,
+}
 
 impl OpenConversation {
-    /// `None` when another chat in this process already shows `id`.
+    /// `None` when another chat already shows `id`.
     pub fn claim(id: &str) -> Option<Self> {
-        let mut open = OPEN_CONVERSATIONS.lock().unwrap_or_else(|e| e.into_inner());
-        if open.iter().any(|other| other == id) {
-            return None;
-        }
-        open.push(id.to_string());
-        Some(Self(id.to_string()))
+        let dir = conversations_dir().ok()?;
+        std::fs::create_dir_all(&dir).ok()?;
+        let path = conversation_lock_path(&dir, id);
+        // A process being started holds a copy of every open file until it
+        // execs, so a lock just released can look taken for a moment.
+        let lock = (0..5).find_map(|attempt| {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            lock_file(&path, false).ok()
+        })?;
+        Some(Self {
+            id: id.to_string(),
+            _lock: Some(lock),
+        })
     }
 }
 
 impl std::ops::Deref for OpenConversation {
     type Target = str;
     fn deref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl Drop for OpenConversation {
-    fn drop(&mut self) {
-        OPEN_CONVERSATIONS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|open| *open != self.0);
+        &self.id
     }
 }
 
@@ -289,6 +320,7 @@ pub fn load_index() -> Vec<ConversationMeta> {
 pub fn ensure_active() -> Result<(String, Vec<PersistedMessage>)> {
     let dir = conversations_dir()?;
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    let _store = lock_store(&dir);
 
     let mut idx = load_index_from(&dir);
 
@@ -333,6 +365,7 @@ pub fn save_active_messages(active_id: &str, messages: &[PersistedMessage]) -> R
     }
     let dir = conversations_dir()?;
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    let _store = lock_store(&dir);
 
     // Preserve any existing summary when overwriting messages.
     let existing_summary = {
@@ -355,24 +388,18 @@ pub fn save_active_messages(active_id: &str, messages: &[PersistedMessage]) -> R
     if let Some(entry) = idx.conversations.iter_mut().find(|e| e.id == active_id) {
         entry.updated_at = now;
         entry.message_count = messages.len();
+        // The next chat opens the one last written to.
+        idx.active_id = Some(active_id.to_string());
     }
     idx.conversations
         .sort_by_key(|entry| std::cmp::Reverse(entry.updated_at));
     save_index_to(&idx, &dir)
 }
 
-/// Archive the current active and start a new active conversation.
-/// The old active stays in the index (its summary is updated asynchronously).
-/// Returns the new `active_id`.
-pub fn start_new_active() -> Result<String> {
-    let new_id = generate_id();
-    create_active(&new_id)?;
-    Ok(new_id)
-}
-
 fn create_active(new_id: &str) -> Result<()> {
     let dir = conversations_dir()?;
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    let _store = lock_store(&dir);
 
     write_conversation_to(&dir, new_id, "…", &[])?;
 
@@ -398,6 +425,7 @@ fn create_active(new_id: &str) -> Result<()> {
 /// Returns the messages of the target conversation.
 pub fn switch_active(target_id: &str) -> Result<Vec<PersistedMessage>> {
     let dir = conversations_dir()?;
+    let _store = lock_store(&dir);
     let messages = load_conversation_from(&dir, target_id)
         .with_context(|| format!("load conversation {}", target_id))?;
     let mut idx = load_index_from(&dir);
@@ -409,6 +437,7 @@ pub fn switch_active(target_id: &str) -> Result<Vec<PersistedMessage>> {
 /// Update the summary for a conversation (called from the async summary thread).
 pub fn update_summary(id: &str, summary: &str) -> Result<()> {
     let dir = conversations_dir()?;
+    let _store = lock_store(&dir);
     let mut idx = load_index_from(&dir);
     let mut changed = false;
     for meta in idx.conversations.iter_mut() {
@@ -441,6 +470,7 @@ pub fn update_summary(id: &str, summary: &str) -> Result<()> {
 #[allow(dead_code)]
 pub fn write_cwd_index(cwd: &str, conv_id: &str) -> Result<()> {
     let dir = conversations_dir()?;
+    let _store = lock_store(&dir);
     let path = dir.join("cwd_index.json");
     let mut map: std::collections::HashMap<String, String> = std::fs::read_to_string(&path)
         .ok()
@@ -452,25 +482,32 @@ pub fn write_cwd_index(cwd: &str, conv_id: &str) -> Result<()> {
     write_atomic(&path, &json)
 }
 
-/// Look up a cwd mapping; if present and the conv file still exists, return
-/// that conv_id. Otherwise create a new active conversation, record the
-/// mapping, and return the new id.
+/// The conversation `k` last used in `cwd`, or a new one when there is none.
+/// When another chat has it open, this one gets a new conversation and the
+/// mapping stays.
 #[allow(dead_code)]
-pub fn resolve_or_create_conv_for_cwd(cwd: &str) -> Result<String> {
+pub fn open_for_cwd(cwd: &str) -> Result<(OpenConversation, Vec<PersistedMessage>)> {
     let dir = conversations_dir()?;
-    let path = dir.join("cwd_index.json");
-    let map: std::collections::HashMap<String, String> = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    if let Some(id) = map.get(cwd).cloned() {
-        if conversation_path(&dir, &id).exists() {
-            return Ok(id);
-        }
+    let map: std::collections::HashMap<String, String> =
+        std::fs::read_to_string(dir.join("cwd_index.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+    let mapped = map
+        .get(cwd)
+        .filter(|id| conversation_path(&dir, id).exists());
+    if let Some(id) = mapped {
+        return match OpenConversation::claim(id) {
+            Some(open) => {
+                let messages = switch_active(id)?;
+                Ok((open, messages))
+            }
+            None => Ok((open_new()?, vec![])),
+        };
     }
-    let new_id = start_new_active()?;
-    write_cwd_index(cwd, &new_id)?;
-    Ok(new_id)
+    let open = open_new()?;
+    write_cwd_index(cwd, &open)?;
+    Ok((open, vec![]))
 }
 
 // ── Private helpers ───────────────────────────────────────────────────────────
@@ -607,6 +644,28 @@ mod tests {
         }
         assert_ne!(*one, *two);
         assert_eq!(load_index().len(), 2);
+    }
+
+    #[test]
+    fn a_conversation_open_in_another_process_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        TEST_DIR.with(|d| *d.borrow_mut() = Some(dir.path().to_path_buf()));
+
+        let (first, _) = open_for_cwd("/project").unwrap();
+        let first_id = first.to_string();
+        save_active_messages(&first, &[message("first")]).unwrap();
+        // flock belongs to the open file, so a second one stands for `k`.
+        assert!(lock_file(&conversation_lock_path(dir.path(), &first_id), false).is_err());
+        let (second, messages) = open_for_cwd("/project").unwrap();
+        assert!(messages.is_empty());
+        assert_ne!(*second, *first_id);
+
+        // The directory still belongs to the first conversation.
+        drop(first);
+        drop(second);
+        let (again, messages) = open_for_cwd("/project").unwrap();
+        assert_eq!(*again, *first_id);
+        assert_eq!(messages[0].content, "first");
     }
 
     #[test]

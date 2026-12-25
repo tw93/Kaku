@@ -499,7 +499,11 @@ pub(crate) fn wrap_segments(segments: &[InlineSpan], width: usize) -> Vec<Vec<In
             continue;
         }
         if current_w + w > width && !current.is_empty() {
-            lines.push(std::mem::take(&mut current));
+            // Indentation alone is not worth a row of its own.
+            let row = std::mem::take(&mut current);
+            if row.iter().any(|span| !span.text.trim().is_empty()) {
+                lines.push(row);
+            }
             current_w = 0;
             if is_ws {
                 continue;

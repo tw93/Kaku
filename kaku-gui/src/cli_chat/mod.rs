@@ -6,8 +6,10 @@
 use crate::ai_chat_engine::{Engine, StreamMsg};
 use crate::ai_conversations;
 use std::io::Write;
-use std::sync::mpsc::{Receiver, SyncSender};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use termwiz::caps::Capabilities;
 use termwiz::cell::{unicode_column_width, CellAttributes};
 use termwiz::color::{AnsiColor, ColorAttribute};
@@ -79,7 +81,10 @@ pub fn run(args: CliArgs) -> anyhow::Result<()> {
             let cwd = std::env::current_dir()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let mut engine = Engine::with_conv_id(cwd.clone(), client, model, &id)?;
+            let open = ai_conversations::OpenConversation::claim(&id)
+                .ok_or_else(|| anyhow::anyhow!("that conversation is open in another chat"))?;
+            let messages = ai_conversations::switch_active(&id)?;
+            let mut engine = Engine::new(cwd.clone(), client, model, (open, messages));
             let _ = ai_conversations::write_cwd_index(&cwd, &id);
             let result = run_repl(&mut engine);
             crate::ai_tools::cleanup_spill_files();
@@ -95,15 +100,15 @@ pub fn run(args: CliArgs) -> anyhow::Result<()> {
         .unwrap_or_default();
 
     // Resolve or create a conversation for this cwd.
-    let conv_id = if args.new {
-        ai_conversations::start_new_active()?
+    let conversation = if args.new {
+        let open = ai_conversations::open_new()?;
+        let _ = ai_conversations::write_cwd_index(&cwd, &open);
+        (open, vec![])
     } else {
-        ai_conversations::resolve_or_create_conv_for_cwd(&cwd)?
+        ai_conversations::open_for_cwd(&cwd)?
     };
 
-    let mut engine = Engine::with_conv_id(cwd.clone(), client, model, &conv_id)?;
-    // Keep the cwd index up to date in case this is a newly created conv.
-    let _ = ai_conversations::write_cwd_index(&cwd, &engine.active_id);
+    let mut engine = Engine::new(cwd, client, model, conversation);
 
     let result = if let Some(prompt) = args.prompt {
         // One-shot mode: stream tokens to stdout (pipe-friendly).
@@ -123,8 +128,13 @@ pub fn run(args: CliArgs) -> anyhow::Result<()> {
 const POST_ROUND_WAIT: Duration = Duration::from_secs(10);
 
 fn run_one_shot(engine: &mut Engine, prompt: String) -> anyhow::Result<()> {
+    let interrupted = Arc::new(AtomicBool::new(false));
+    signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&interrupted))?;
     let rx = engine.submit(prompt);
-    let turn = stream_one_shot(rx);
+    let turn = stream_one_shot(rx, libc::STDIN_FILENO, &interrupted);
+    if turn.outcome.is_err() {
+        engine.cancel_and_wait();
+    }
 
     if !turn.assistant.is_empty() || !turn.responses_items.is_empty() {
         engine.record_assistant_with_state(turn.assistant, turn.reasoning, turn.responses_items);
@@ -133,8 +143,8 @@ fn run_one_shot(engine: &mut Engine, prompt: String) -> anyhow::Result<()> {
             // this process, which exits as soon as this function returns.
             let client = engine.client.clone();
             let messages = engine.messages.clone();
-            let active_id = engine.active_id.clone();
-            run_bounded(POST_ROUND_WAIT, move || {
+            let active_id = engine.active_id.to_string();
+            run_bounded(POST_ROUND_WAIT, &interrupted, move || {
                 if let Ok(summary) = crate::ai_chat_engine::generate_summary(&client, &messages) {
                     let _ = ai_conversations::update_summary(&active_id, &summary);
                 }
@@ -146,14 +156,21 @@ fn run_one_shot(engine: &mut Engine, prompt: String) -> anyhow::Result<()> {
     turn.outcome
 }
 
-/// Run `task` on a worker thread and wait for it, but no longer than `limit`.
-fn run_bounded(limit: Duration, task: impl FnOnce() + Send + 'static) {
+/// Run `task` on a worker thread and wait for it, but no longer than `limit` or
+/// Ctrl+C.
+fn run_bounded(limit: Duration, interrupted: &AtomicBool, task: impl FnOnce() + Send + 'static) {
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
     crate::thread_util::spawn_with_pool(move || {
         task();
         drop(done_tx);
     });
-    let _ = done_rx.recv_timeout(limit);
+    let deadline = Instant::now() + limit;
+    while Instant::now() < deadline && !interrupted.load(Ordering::Relaxed) {
+        let step = Duration::from_millis(100).min(deadline - Instant::now());
+        if done_rx.recv_timeout(step) != Err(RecvTimeoutError::Timeout) {
+            return;
+        }
+    }
 }
 
 struct OneShotTurn {
@@ -164,22 +181,75 @@ struct OneShotTurn {
     outcome: anyhow::Result<()>,
 }
 
-fn stream_one_shot(rx: Receiver<StreamMsg>) -> OneShotTurn {
+/// Read one line from `fd` for an approval, a byte at a time so a later prompt
+/// finds the rest. `Err` hands back what the agent sent instead of waiting, or
+/// `None` when the turn is over.
+fn read_answer(
+    fd: libc::c_int,
+    rx: &Receiver<StreamMsg>,
+    interrupted: &AtomicBool,
+) -> Result<ApprovalAnswer, Option<StreamMsg>> {
+    let mut line = Vec::new();
+    loop {
+        if interrupted.load(Ordering::Relaxed) {
+            return Err(None);
+        }
+        match rx.try_recv() {
+            Ok(msg) => return Err(Some(msg)),
+            Err(TryRecvError::Disconnected) => return Err(None),
+            Err(TryRecvError::Empty) => {}
+        }
+        let mut poll = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut poll, 1, 100) } <= 0 {
+            continue;
+        }
+        let mut byte = 0u8;
+        match unsafe { libc::read(fd, (&mut byte as *mut u8).cast(), 1) } {
+            1 if byte != b'\n' => line.push(byte),
+            read if read < 0
+                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {}
+            _ => return Ok(approval_answer(&String::from_utf8_lossy(&line))),
+        }
+    }
+}
+
+fn stream_one_shot(
+    rx: Receiver<StreamMsg>,
+    answers: libc::c_int,
+    interrupted: &AtomicBool,
+) -> OneShotTurn {
     let mut assistant_buf = String::new();
     let mut reasoning_buf = String::new();
     let mut responses_items = Vec::new();
     let mut outcome = Err(anyhow::anyhow!("the answer ended before it was complete"));
     let mut allow_all = false;
-    let stdout = std::io::stdout();
+    // Written without `println!`, which panics once `| head` has closed.
+    let mut stdout = std::io::stdout();
+    let mut next = None;
 
-    for msg in rx {
+    loop {
+        if interrupted.load(Ordering::Relaxed) {
+            outcome = Err(anyhow::anyhow!("interrupted"));
+            break;
+        }
+        let msg = match next.take() {
+            Some(msg) => msg,
+            None => match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(msg) => msg,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            },
+        };
         match msg {
             StreamMsg::AssistantStart => {}
             StreamMsg::Token(t) => {
                 assistant_buf.push_str(&t);
-                let mut out = stdout.lock();
-                let _ = out.write_all(t.as_bytes());
-                let _ = out.flush();
+                let _ = stdout.write_all(t.as_bytes());
+                let _ = stdout.flush();
             }
             StreamMsg::Reasoning(t) => {
                 reasoning_buf.push_str(&t);
@@ -202,17 +272,20 @@ fn stream_one_shot(rx: Receiver<StreamMsg>) -> OneShotTurn {
                 }
                 eprint!("Allow: {}? [y/N, a = allow all] ", summary);
                 let _ = std::io::stderr().flush();
-                let mut line = String::new();
-                let answer = std::io::stdin()
-                    .read_line(&mut line)
-                    .map(|_| approval_answer(&line))
-                    .unwrap_or(ApprovalAnswer::Deny);
-                allow_all = answer == ApprovalAnswer::AllowAll;
-                let _ = reply_tx.send(answer != ApprovalAnswer::Deny);
+                match read_answer(answers, &rx, interrupted) {
+                    Ok(answer) => {
+                        let sent = reply_tx.send(answer != ApprovalAnswer::Deny).is_ok();
+                        allow_all = sent && answer == ApprovalAnswer::AllowAll;
+                    }
+                    Err(msg) => {
+                        eprintln!();
+                        next = msg;
+                    }
+                }
             }
             StreamMsg::Done => {
                 outcome = Ok(());
-                println!();
+                let _ = writeln!(stdout);
                 break;
             }
             StreamMsg::Err(e) => {
@@ -222,7 +295,7 @@ fn stream_one_shot(rx: Receiver<StreamMsg>) -> OneShotTurn {
         }
     }
     if outcome.is_err() && !assistant_buf.is_empty() {
-        println!();
+        let _ = writeln!(stdout);
     }
 
     OneShotTurn {
@@ -291,6 +364,8 @@ const APPROVAL_KEYS: &str = "Type y (allow), a (allow all) or n (deny), then Ent
 const ENTER_HELD_HINT: &str =
     "Still answering. Your text is kept: press Enter when the answer ends, or Esc to stop it.";
 
+const DRAFT_KEPT_HINT: &str = "Your text is kept. Press Ctrl+C to exit.";
+
 struct Tui {
     messages: Vec<KMsg>,
     input: String,
@@ -355,18 +430,22 @@ impl Tui {
             }
             // A raw tab would move the cursor past the counted columns.
             let raw_line = raw_line.replace('\t', "    ");
+            let first_row = lines.len();
             let mut cur = String::new();
             let mut cur_width = 0usize;
             for word in raw_line.split_inclusive(' ') {
                 let word_width = unicode_column_width(word.trim_end(), None);
-                if word_width <= width && cur_width + word_width > width {
+                if word_width <= width && cur_width + word_width > width && !cur.trim().is_empty() {
                     lines.push(std::mem::take(&mut cur).trim_end().to_string());
                     cur_width = 0;
                 }
                 for g in word.graphemes(true) {
                     let g_width = unicode_column_width(g, None);
                     if cur_width + g_width > width && !cur.is_empty() {
-                        lines.push(std::mem::take(&mut cur).trim_end().to_string());
+                        let row = std::mem::take(&mut cur);
+                        if !row.trim().is_empty() {
+                            lines.push(row.trim_end().to_string());
+                        }
                         cur_width = 0;
                         if g == " " {
                             continue;
@@ -376,7 +455,7 @@ impl Tui {
                     cur_width += g_width;
                 }
             }
-            if !cur.is_empty() {
+            if !cur.is_empty() || lines.len() == first_row {
                 lines.push(cur.trim_end().to_string());
             }
         }
@@ -455,6 +534,24 @@ impl Tui {
         self.input.clear();
         self.input_cursor = 0;
         (!line.is_empty()).then_some(line)
+    }
+
+    /// Insert pasted text at the cursor, line breaks and tabs included.
+    fn paste(&mut self, text: &str) {
+        let text: String = text
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .chars()
+            .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+            .collect();
+        let at = char_to_byte(&self.input, self.input_cursor);
+        self.input.insert_str(at, &text);
+        self.input_cursor += text.chars().count();
+    }
+
+    /// The input on one row: `⏎` marks a line break, a tab shows as a space.
+    fn input_row(text: &str) -> String {
+        text.replace('\n', "⏎").replace('\t', " ")
     }
 
     fn answer_approval(&mut self, answer: ApprovalAnswer) {
@@ -681,12 +778,12 @@ fn render_tui(term: &mut dyn Terminal, tui: &Tui) -> termwiz::Result<()> {
     });
     changes.push(Change::AllAttributes(CellAttributes::default()));
     let prompt_prefix = "> ";
-    let display_input = format!("{}{}", prompt_prefix, tui.input);
+    let display_input = format!("{}{}", prompt_prefix, Tui::input_row(&tui.input));
     changes.push(Change::Text(fit_to_cols(&display_input, cols)));
 
     // Place cursor in input row.
-    let before_cursor = &tui.input[..char_to_byte(&tui.input, tui.input_cursor)];
-    let cursor_x = (prompt_prefix.len() + unicode_column_width(before_cursor, None))
+    let before_cursor = Tui::input_row(&tui.input[..char_to_byte(&tui.input, tui.input_cursor)]);
+    let cursor_x = (prompt_prefix.len() + unicode_column_width(&before_cursor, None))
         .min(cols.saturating_sub(1));
     changes.push(Change::CursorPosition {
         x: Position::Absolute(cursor_x),
@@ -744,11 +841,11 @@ fn run_repl(engine: &mut Engine) -> anyhow::Result<()> {
 
         match term.poll_input(timeout)? {
             Some(InputEvent::Key(KeyEvent {
-                key: KeyCode::Char('c'),
+                key: key @ KeyCode::Char('c'),
                 modifiers: Modifiers::CTRL,
             }))
             | Some(InputEvent::Key(KeyEvent {
-                key: KeyCode::Escape,
+                key: key @ KeyCode::Escape,
                 modifiers: Modifiers::NONE,
             })) => {
                 if tui.pending_approval.is_some() {
@@ -759,7 +856,16 @@ fn run_repl(engine: &mut Engine) -> anyhow::Result<()> {
                     stop_turn(engine, &mut tui);
                     tui.scroll_to_bottom();
                     needs_redraw = true;
+                } else if key == KeyCode::Escape && !tui.input.trim().is_empty() {
+                    // Esc was meant for an answer that just ended.
+                    if !matches!(tui.messages.last(), Some(KMsg::System(s)) if s == DRAFT_KEPT_HINT)
+                    {
+                        tui.messages.push(KMsg::System(DRAFT_KEPT_HINT.into()));
+                    }
+                    tui.scroll_to_bottom();
+                    needs_redraw = true;
                 } else {
+                    engine.cancel_and_wait();
                     break;
                 }
             }
@@ -793,6 +899,7 @@ fn run_repl(engine: &mut Engine) -> anyhow::Result<()> {
                             if tui.is_streaming {
                                 stop_turn(engine, &mut tui);
                             }
+                            engine.cancel_and_wait();
                             break;
                         }
                         "/new" | "/clear" => match engine.start_new() {
@@ -850,7 +957,7 @@ fn run_repl(engine: &mut Engine) -> anyhow::Result<()> {
                             let turns = engine.messages.iter().filter(|m| m.role == "user").count();
                             tui.messages.push(KMsg::System(format!(
                                 "conv: {}  turns: {}  cwd: {}",
-                                engine.active_id, turns, engine.cwd
+                                &*engine.active_id, turns, engine.cwd
                             )));
                         }
                         "/memory" => {
@@ -963,6 +1070,10 @@ fn run_repl(engine: &mut Engine) -> anyhow::Result<()> {
                 tui.input_cursor += 1;
                 needs_redraw = true;
             }
+            Some(InputEvent::Paste(text)) => {
+                tui.paste(&text);
+                needs_redraw = true;
+            }
             Some(InputEvent::Resized { cols, rows }) => {
                 tui.cols = cols;
                 tui.rows = rows;
@@ -1064,10 +1175,11 @@ fn approval_answer(input: &str) -> ApprovalAnswer {
 #[cfg(test)]
 mod tests {
     use super::{
-        approval_answer, fit_to_cols, run_bounded, stream_one_shot, ApprovalAnswer, KMsg, Tui,
-        APPROVAL_KEYS,
+        approval_answer, fit_to_cols, read_answer, run_bounded, stream_one_shot, ApprovalAnswer,
+        KMsg, Tui, APPROVAL_KEYS,
     };
     use crate::ai_chat_engine::StreamMsg;
+    use std::sync::atomic::AtomicBool;
     use std::sync::mpsc::{channel, sync_channel, Receiver, Sender};
     use std::time::Duration;
     use termwiz::cell::unicode_column_width;
@@ -1138,6 +1250,48 @@ mod tests {
     }
 
     #[test]
+    fn piped_answers_are_read_one_line_each_and_never_block_the_turn() {
+        use std::io::Write;
+        use std::os::unix::io::AsRawFd;
+        let (reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let fd = reader.as_raw_fd();
+        let running = AtomicBool::new(false);
+        let (tx, rx) = channel();
+        writer.write_all(b"y\nn\n").unwrap();
+        assert!(matches!(
+            read_answer(fd, &rx, &running),
+            Ok(ApprovalAnswer::Allow)
+        ));
+        assert!(matches!(
+            read_answer(fd, &rx, &running),
+            Ok(ApprovalAnswer::Deny)
+        ));
+
+        // Nobody answers: the agent giving up, or Ctrl+C, ends the wait.
+        tx.send(StreamMsg::ToolFailed {
+            error: "timed out".into(),
+        })
+        .unwrap();
+        assert!(matches!(
+            read_answer(fd, &rx, &running),
+            Err(Some(StreamMsg::ToolFailed { .. }))
+        ));
+        assert!(matches!(
+            read_answer(fd, &rx, &AtomicBool::new(true)),
+            Err(None)
+        ));
+    }
+
+    #[test]
+    fn a_pasted_text_stays_one_message() {
+        let mut tui = Tui::new(80, 24);
+        tui.paste("if x:\r\n\ty()\u{1b}\r");
+        assert_eq!(tui.input, "if x:\n\ty()\n");
+        assert_eq!(tui.input_cursor, tui.input.chars().count());
+        assert_eq!(Tui::input_row(&tui.input), "if x:⏎ y()⏎");
+    }
+
+    #[test]
     fn enter_while_streaming_keeps_the_draft_and_the_turn() {
         let (_tx, rx) = channel();
         let mut tui = Tui::new(120, 24);
@@ -1190,6 +1344,11 @@ mod tests {
         assert_eq!(Tui::wrap("alpha beta gamma", 10), ["alpha beta", "gamma"]);
         assert_eq!(Tui::wrap("rm /a/very/long", 8), ["rm /a/ve", "ry/long"]);
         assert_eq!(Tui::wrap("\tx", 10), ["    x"]);
+        // No row holds only the indentation.
+        for text in ["        a/b/c/d", "    longword"] {
+            let rows = Tui::wrap(text, 8);
+            assert!(rows.iter().all(|row| !row.trim().is_empty()), "{:?}", rows);
+        }
     }
 
     #[test]
@@ -1197,30 +1356,42 @@ mod tests {
         let (tx, rx) = channel();
         tx.send(StreamMsg::Token("partial".into())).unwrap();
         tx.send(StreamMsg::Err("no network".into())).unwrap();
-        let turn = stream_one_shot(rx);
+        let turn = stream_one_shot(rx, libc::STDIN_FILENO, &AtomicBool::new(false));
         assert_eq!(turn.assistant, "partial");
         assert_eq!(turn.outcome.unwrap_err().to_string(), "no network");
 
         let (tx, rx) = channel();
         tx.send(StreamMsg::Done).unwrap();
-        assert!(stream_one_shot(rx).outcome.is_ok());
+        assert!(
+            stream_one_shot(rx, libc::STDIN_FILENO, &AtomicBool::new(false))
+                .outcome
+                .is_ok()
+        );
 
         let (tx, rx) = channel::<StreamMsg>();
         drop(tx);
-        assert!(stream_one_shot(rx).outcome.is_err());
+        assert!(
+            stream_one_shot(rx, libc::STDIN_FILENO, &AtomicBool::new(false))
+                .outcome
+                .is_err()
+        );
     }
 
     #[test]
     fn bounded_work_finishes_first_but_cannot_hang_the_exit() {
         let (tx, rx) = channel();
-        run_bounded(Duration::from_secs(30), move || {
-            std::thread::sleep(Duration::from_millis(50));
-            tx.send(()).unwrap();
-        });
+        run_bounded(
+            Duration::from_secs(30),
+            &AtomicBool::new(false),
+            move || {
+                std::thread::sleep(Duration::from_millis(50));
+                tx.send(()).unwrap();
+            },
+        );
         assert!(rx.try_recv().is_ok());
 
         let started = std::time::Instant::now();
-        run_bounded(Duration::from_millis(20), || {
+        run_bounded(Duration::from_millis(20), &AtomicBool::new(false), || {
             std::thread::sleep(Duration::from_secs(20))
         });
         assert!(started.elapsed() < Duration::from_secs(10));

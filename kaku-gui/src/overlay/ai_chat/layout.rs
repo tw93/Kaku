@@ -94,7 +94,9 @@ pub(super) fn layout_input(
     let mut cursor_col: usize = 0;
     let mut found_cursor = false;
 
-    for g in combined.graphemes(true) {
+    for source in combined.graphemes(true) {
+        // A raw tab would move the cursor past the counted columns.
+        let g = if source == "\t" { "    " } else { source };
         let is_hard_break = g == "\n";
         let gw = if is_hard_break {
             0
@@ -134,7 +136,7 @@ pub(super) fn layout_input(
             rows.last_mut().unwrap().push_str(g);
             *row_widths.last_mut().unwrap() += gw;
         }
-        byte_pos += g.len();
+        byte_pos += source.len();
     }
     if !found_cursor {
         if *row_widths.last().unwrap() >= width {

@@ -27,7 +27,13 @@ pub(super) fn handle_key(key: &KeyEvent, app: &mut App) -> Action {
     if app.pending_approval.is_some() {
         match (&key.key, key.modifiers) {
             (KeyCode::Escape, _) => app.activate_control(ChatControl::Deny),
-            (KeyCode::Enter, Modifiers::NONE) => app.activate_control(ChatControl::Approve),
+            // With a draft, Enter was meant to send it, not to allow a command.
+            (KeyCode::Enter, Modifiers::NONE) if app.input.trim().is_empty() => {
+                app.activate_control(ChatControl::Approve)
+            }
+            (KeyCode::Char('y' | 'Y'), Modifiers::CTRL) => {
+                app.activate_control(ChatControl::Approve)
+            }
             (KeyCode::UpArrow, _) => app.scroll_approval(true, 1),
             (KeyCode::DownArrow, _) => app.scroll_approval(false, 1),
             (KeyCode::PageUp, _) => app.scroll_approval(true, app.rows.saturating_sub(4).max(1)),

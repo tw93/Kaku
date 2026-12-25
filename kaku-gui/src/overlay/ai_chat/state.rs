@@ -99,7 +99,7 @@ pub(super) fn slash_command_options_for_token(token: &str) -> Vec<(&'static str,
     let builtins = [
         ("/new", "Start a new conversation"),
         ("/resume", "Resume a previous conversation"),
-        ("/clear", "Clear current conversation messages"),
+        ("/clear", "Clear the chat and start a new conversation"),
         ("/export", "Copy conversation to clipboard"),
         ("/memory", "Show memory file paths"),
         ("/status", "Show current session state"),
@@ -709,6 +709,10 @@ fn attach_responses_state(
     }
 }
 
+/// Drafts of chats closed since Kaku started, by conversation.
+static CLOSED_DRAFTS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, InputSnapshot>>> =
+    std::sync::LazyLock::new(Default::default);
+
 // ─── App struct ───────────────────────────────────────────────────────────────
 
 pub(crate) struct App {
@@ -930,7 +934,7 @@ impl App {
             ));
         }
 
-        Self {
+        let mut app = Self {
             mode: AppMode::Chat,
             messages,
             input: String::new(),
@@ -978,7 +982,9 @@ impl App {
             stream_is_transient: false,
             next_assistant_is_context: false,
             show_thinking: false,
-        }
+        };
+        app.restore_draft();
+        app
     }
 
     pub(crate) fn spinner_char(&self) -> &'static str {
@@ -1555,7 +1561,7 @@ impl App {
             .chars()
             .filter_map(|c| match c {
                 '\r' | '\n' => Some('\n'),
-                '\t' => Some(' '),
+                '\t' => Some('\t'),
                 c if !c.is_control() => Some(c),
                 _ => None,
             })
@@ -1573,6 +1579,10 @@ impl App {
     }
 
     pub(crate) fn remember_draft(&mut self) {
+        if self.input.trim().is_empty() {
+            self.drafts.remove(&*self.active_id);
+            return;
+        }
         self.drafts.insert(
             self.active_id.to_string(),
             InputSnapshot {
@@ -1588,7 +1598,12 @@ impl App {
         self.drag_origin = None;
         self.focused_control = None;
         self.pressed_control = None;
-        let draft = self.drafts.remove(&*self.active_id);
+        let draft = self.drafts.remove(&*self.active_id).or_else(|| {
+            CLOSED_DRAFTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&*self.active_id)
+        });
         self.input = draft.as_ref().map(|d| d.input.clone()).unwrap_or_default();
         self.input_cursor = draft
             .map(|d| d.cursor)
@@ -1728,6 +1743,8 @@ impl App {
             self.display_lines_dirty = true;
         }
         self.messages.push(Message::user_text(text, attachments));
+        // The question survives even if Kaku quits before the answer ends.
+        self.save_history();
         self.is_streaming = true;
         self.input_clicked_this_stream = false;
         self.display_lines_dirty = true;
@@ -2079,6 +2096,18 @@ impl App {
         changed
     }
 
+    /// Stop the running turn and keep the answer so far, the question and the
+    /// draft, however the chat was closed.
+    pub(crate) fn close(&mut self) {
+        self.cancel_stream();
+        self.save_history();
+        self.remember_draft();
+        CLOSED_DRAFTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(self.drafts.drain().filter(|(id, _)| !id.is_empty()));
+    }
+
     pub(crate) fn save_history(&self) {
         let msgs = self.collect_persisted_messages();
         if let Err(e) = ai_conversations::save_active_messages(&self.active_id, &msgs) {
@@ -2197,10 +2226,13 @@ impl App {
         ));
     }
 
-    /// Clear display messages from the current conversation without persisting or archiving.
+    /// Empty the chat. What was said stays in /resume, as with `/clear` in `k`.
     pub(crate) fn clear_conversation(&mut self) {
         if self.is_streaming {
             self.cancel_stream();
+        }
+        if !self.collect_persisted_messages().is_empty() {
+            self.start_new_conversation();
         }
         self.messages.clear();
         self.scroll_offset = 0;

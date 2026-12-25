@@ -932,12 +932,18 @@ fn render_approval(term: &mut TermWizTerminal, app: &App) -> termwiz::Result<()>
             pal,
             vec![(pal.ai_header_cell(), format!("  {}", label))],
         );
-        let hint = if lines.len() > height {
-            " Enter allow · Esc deny · PgUp/PgDn scroll "
+        let allow = if app.input.trim().is_empty() {
+            "Enter"
         } else {
-            " Enter allow · Esc deny "
+            "Ctrl+Y"
         };
-        let hint = truncate(hint, inner_w);
+        let scroll = if lines.len() > height {
+            "· PgUp/PgDn scroll "
+        } else {
+            ""
+        };
+        let hint = format!(" {allow} allow · Esc deny {scroll}");
+        let hint = truncate(&hint, inner_w);
         changes.push(Change::CursorPosition {
             x: Position::Absolute(0),
             y: Position::Absolute(app.rows - 1),

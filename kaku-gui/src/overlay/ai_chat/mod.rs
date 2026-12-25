@@ -192,6 +192,28 @@ pub fn ai_chat_overlay(
         rows,
         client,
     );
+    // Cmd+L, a closed tab and a quit end the loop with an error from a pane
+    // that is gone, so the turn is stopped and saved here, not on one key.
+    let result = chat_loop(pane_id, &mut term, &mut app, &palette_rx);
+    app.close();
+    crate::ai_tools::cleanup_spill_files();
+    result?;
+
+    // Clear screen before handing control back to the terminal.
+    term.render(&[
+        Change::AllAttributes(CellAttributes::default()),
+        Change::ClearScreen(ColorAttribute::Default),
+    ])?;
+
+    Ok(())
+}
+
+fn chat_loop(
+    pane_id: PaneId,
+    term: &mut TermWizTerminal,
+    app: &mut App,
+    palette_rx: &Receiver<ChatPalette>,
+) -> anyhow::Result<()> {
     let mut needs_redraw = true;
 
     app.display_lines_dirty = true;
@@ -220,10 +242,7 @@ pub fn ai_chat_overlay(
                 pane.send_paste(&command)
             }));
             match result {
-                Ok(()) => {
-                    app.save_history();
-                    break;
-                }
+                Ok(()) => return Ok(()),
                 Err(error) => {
                     app.model_status_flash = Some((format!("{}", error), std::time::Instant::now()))
                 }
@@ -231,7 +250,7 @@ pub fn ai_chat_overlay(
             needs_redraw = true;
         }
         if drain_palette_updates(
-            &palette_rx,
+            palette_rx,
             &mut app.context.colors,
             &mut app.display_lines_dirty,
         ) {
@@ -265,7 +284,7 @@ pub fn ai_chat_overlay(
 
         if needs_redraw {
             app.rebuild_display_cache();
-            render(&mut term, &app)?;
+            render(term, app)?;
             needs_redraw = false;
         }
 
@@ -286,20 +305,9 @@ pub fn ai_chat_overlay(
 
         match term.poll_input(timeout)? {
             Some(InputEvent::Key(key)) => {
-                match handle_key(&key, &mut app) {
+                match handle_key(&key, app) {
                     Action::Quit => {
-                        if app.is_streaming || app.stream_pending_done {
-                            if let Some(last) = app
-                                .messages
-                                .iter_mut()
-                                .rev()
-                                .find(|m| !m.is_tool() && !m.complete)
-                            {
-                                last.complete = true;
-                            }
-                        }
-                        app.save_history();
-                        break;
+                        return Ok(());
                     }
                     Action::Continue => {}
                 }
@@ -311,7 +319,7 @@ pub fn ai_chat_overlay(
             }
 
             Some(InputEvent::Mouse(mouse)) => {
-                handle_mouse(&mouse, &mut app);
+                handle_mouse(&mouse, app);
                 needs_redraw = true;
             }
             Some(InputEvent::Resized { cols, rows }) => {
@@ -333,16 +341,6 @@ pub fn ai_chat_overlay(
             }
         }
     }
-
-    // Clear screen before handing control back to the terminal.
-    term.render(&[
-        Change::AllAttributes(CellAttributes::default()),
-        Change::ClearScreen(ColorAttribute::Default),
-    ])?;
-
-    crate::ai_tools::cleanup_spill_files();
-
-    Ok(())
 }
 
 /// A poll timeout only changes the chat screen when its visible spinner frame

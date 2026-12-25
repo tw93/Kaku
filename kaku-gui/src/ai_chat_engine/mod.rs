@@ -988,47 +988,35 @@ pub(crate) const MAX_HISTORY_PAIRS: usize = 10;
 /// and dispatches to `run_agent`.
 #[allow(dead_code)]
 pub struct Engine {
-    pub active_id: String,
+    pub active_id: ai_conversations::OpenConversation,
     pub messages: Vec<PersistedMessage>,
     pub client: AiClient,
     pub model: String,
     pub cwd: String,
     cancel_flag: Arc<AtomicBool>,
+    /// Disconnects when the last turn's thread ends.
+    running: Option<std::sync::mpsc::Receiver<()>>,
 }
 
 #[allow(dead_code)]
 impl Engine {
-    /// Create a new engine for the given `cwd`, loading the active conversation.
-    pub fn new(cwd: String, client: AiClient, model: String) -> anyhow::Result<Self> {
+    /// Create an engine on a conversation this chat has opened.
+    pub fn new(
+        cwd: String,
+        client: AiClient,
+        model: String,
+        (active_id, messages): (ai_conversations::OpenConversation, Vec<PersistedMessage>),
+    ) -> Self {
         crate::soul::migrate_if_needed();
-        let (active_id, messages) = ai_conversations::ensure_active()?;
-        Ok(Self {
+        Self {
             active_id,
             messages,
             client,
             model,
             cwd,
             cancel_flag: Arc::new(AtomicBool::new(false)),
-        })
-    }
-
-    /// Create a new engine loaded with a specific conversation by ID.
-    pub fn with_conv_id(
-        cwd: String,
-        client: AiClient,
-        model: String,
-        conv_id: &str,
-    ) -> anyhow::Result<Self> {
-        crate::soul::migrate_if_needed();
-        let messages = ai_conversations::switch_active(conv_id)?;
-        Ok(Self {
-            active_id: conv_id.to_string(),
-            messages,
-            client,
-            model,
-            cwd,
-            cancel_flag: Arc::new(AtomicBool::new(false)),
-        })
+            running: None,
+        }
     }
 
     /// Submit a user turn. Returns a receiver for streaming events.
@@ -1062,10 +1050,13 @@ impl Engine {
         let client = self.client.clone();
         let model = self.model.clone();
         let cwd = self.cwd.clone();
-        let conv_id = self.active_id.clone();
+        let conv_id = self.active_id.to_string();
+        let (running_tx, running) = std::sync::mpsc::channel();
+        self.running = Some(running);
 
         crate::thread_util::spawn_with_pool(move || {
             run_agent(client, model, api_messages, tools, cwd, conv_id, cancel, tx);
+            drop(running_tx);
         });
 
         rx
@@ -1102,7 +1093,7 @@ impl Engine {
     pub fn spawn_post_round_tasks(&self) {
         let client = self.client.clone();
         let messages = self.messages.clone();
-        let active_id = self.active_id.clone();
+        let active_id = self.active_id.to_string();
         crate::thread_util::spawn_with_pool(move || {
             if let Ok(summary) = generate_summary(&client, &messages) {
                 let _ = ai_conversations::update_summary(&active_id, &summary);
@@ -1116,17 +1107,30 @@ impl Engine {
         self.cancel_flag.store(true, Ordering::Relaxed);
     }
 
+    /// Cancel and wait until the running tool's processes are stopped, since a
+    /// process that exits first would leave them behind.
+    pub fn cancel_and_wait(&mut self) {
+        self.cancel();
+        if let Some(running) = self.running.take() {
+            let _ = running.recv_timeout(std::time::Duration::from_secs(2));
+        }
+    }
+
     /// Switch to a new empty conversation.
     pub fn start_new(&mut self) -> anyhow::Result<()> {
-        self.active_id = ai_conversations::start_new_active()?;
+        self.active_id = ai_conversations::open_new()?;
         self.messages.clear();
         Ok(())
     }
 
     /// Switch to an existing conversation by ID.
     pub fn switch_to(&mut self, id: &str) -> anyhow::Result<()> {
-        self.messages = ai_conversations::switch_active(id)?;
-        self.active_id = id.to_string();
+        if *self.active_id != *id {
+            let open = ai_conversations::OpenConversation::claim(id)
+                .ok_or_else(|| anyhow::anyhow!("that conversation is open in another chat"))?;
+            self.messages = ai_conversations::switch_active(id)?;
+            self.active_id = open;
+        }
         Ok(())
     }
 
@@ -1407,7 +1411,8 @@ mod tests {
 
     fn test_engine(model: &str) -> Engine {
         Engine {
-            active_id: String::new(),
+            active_id: Default::default(),
+            running: None,
             messages: vec![],
             client: test_client(),
             model: model.to_string(),

@@ -1040,6 +1040,66 @@ mod interaction_tests {
     }
 
     #[test]
+    fn closing_mid_answer_keeps_the_answer_and_the_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        ai_conversations::TEST_DIR.with(|d| *d.borrow_mut() = Some(dir.path().to_path_buf()));
+        let mut first = app();
+        first.active_id = ai_conversations::open_new().unwrap();
+        let id = first.active_id.to_string();
+        first.is_streaming = true;
+        first.messages.push(Message::user_text("question", vec![]));
+        first
+            .messages
+            .push(Message::text(Role::Assistant, "partial", false, false));
+        first.input = "draft".into();
+        first.input_cursor = 5;
+        first.close();
+        assert!(first.cancel_flag.load(std::sync::atomic::Ordering::Relaxed));
+        drop(first);
+
+        let (open, saved) = ai_conversations::open_active().unwrap();
+        assert_eq!(*open, *id);
+        assert_eq!(saved[1].content, "partial");
+        let mut next = app();
+        next.active_id = open;
+        next.restore_draft();
+        assert_eq!(next.input, "draft");
+    }
+
+    #[test]
+    fn clear_keeps_the_old_conversation_in_the_history() {
+        let dir = tempfile::tempdir().unwrap();
+        ai_conversations::TEST_DIR.with(|d| *d.borrow_mut() = Some(dir.path().to_path_buf()));
+        let mut app = app();
+        app.active_id = ai_conversations::open_new().unwrap();
+        let old = app.active_id.to_string();
+        app.messages.push(Message::user_text("question", vec![]));
+        app.input = "/clear".into();
+        app.submit();
+        assert!(app.messages.is_empty());
+        assert_ne!(*app.active_id, *old);
+        let saved = ai_conversations::switch_active(&old).unwrap();
+        assert_eq!(saved[0].content, "question");
+    }
+
+    #[test]
+    fn enter_with_a_draft_does_not_approve() {
+        use termwiz::input::{KeyCode, KeyEvent, Modifiers};
+        let mut app = app();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        app.pending_approval = Some(("shell: rm build.log".into(), tx));
+        app.input = "next question".into();
+        let mut press = |key, modifiers| {
+            super::super::input::handle_key(&KeyEvent { key, modifiers }, &mut app);
+        };
+        press(KeyCode::Enter, Modifiers::NONE);
+        assert!(rx.try_recv().is_err());
+        press(KeyCode::Char('y'), Modifiers::CTRL);
+        assert_eq!(rx.try_recv(), Ok(true));
+        assert_eq!(app.input, "next question");
+    }
+
+    #[test]
     fn an_approval_the_agent_gave_up_on_closes() {
         let mut app = app();
         app.is_streaming = true;
@@ -1167,7 +1227,7 @@ mod interaction_tests {
         app.input_cursor = 7;
         app.is_streaming = true;
         app.paste_input("中文🙂\r\nnext\rline\tend\u{1b}");
-        assert_eq!(app.input, "before 中文🙂\nnext\nline endafter");
+        assert_eq!(app.input, "before 中文🙂\nnext\nline\tendafter");
         assert!(app.input_clicked_this_stream);
         app.undo_input();
         assert_eq!(app.input, "before after");

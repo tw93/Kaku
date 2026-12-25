@@ -2913,6 +2913,16 @@ impl TermWindow {
                     self.update_title_post_status();
                 }
                 MuxNotification::PaneRemoved(pane_id) => {
+                    // The overlay is a pane of its own, so a chat would run on
+                    // unseen and keep its conversation open.
+                    let has_overlay = self
+                        .pane_state
+                        .borrow()
+                        .get(&pane_id)
+                        .is_some_and(|state| state.overlay.is_some());
+                    if has_overlay {
+                        self.cancel_overlay_for_pane(pane_id);
+                    }
                     // Clean up pane state and adjust global bell count if needed
                     if let Some(state) = self.pane_state.borrow_mut().remove(&pane_id) {
                         if state.has_unread_bell {
@@ -2997,8 +3007,8 @@ impl TermWindow {
         let overlay_panes_to_cancel = self
             .pane_state
             .borrow()
-            .values()
-            .filter_map(|state| state.overlay.as_ref().map(|overlay| overlay.pane.pane_id()))
+            .iter()
+            .filter_map(|(pane_id, state)| state.overlay.as_ref().map(|_| *pane_id))
             .collect::<Vec<_>>();
 
         for pane_id in overlay_panes_to_cancel {
