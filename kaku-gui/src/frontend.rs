@@ -32,8 +32,15 @@ fn workspace_has_ordinary_windows(
 fn ordinary_window_for_service(
     windows: &[MuxWindowId],
     is_hotkey: impl Fn(MuxWindowId) -> bool,
+    is_closed: impl Fn(MuxWindowId) -> bool,
 ) -> Option<MuxWindowId> {
-    windows.iter().copied().filter(|id| !is_hotkey(*id)).max()
+    // A closed window is only hidden, so take one just when nothing else is
+    // left; the caller shows it.
+    windows
+        .iter()
+        .copied()
+        .filter(|id| !is_hotkey(*id))
+        .max_by_key(|id| (!is_closed(*id), *id))
 }
 
 const COLD_START_SERVICE_REPLACE_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
@@ -100,9 +107,16 @@ fn action_window_id(
     focused: Option<MuxWindowId>,
     windows: &[MuxWindowId],
     is_hotkey: impl Fn(MuxWindowId) -> bool,
+    is_closed: impl Fn(MuxWindowId) -> bool,
 ) -> Option<MuxWindowId> {
     focused
-        .filter(|id| windows.contains(id))
+        .filter(|id| windows.contains(id) && !is_closed(*id))
+        .or_else(|| {
+            windows
+                .iter()
+                .copied()
+                .find(|id| !is_hotkey(*id) && !is_closed(*id))
+        })
         .or_else(|| windows.iter().copied().find(|id| !is_hotkey(*id)))
         .or_else(|| windows.first().copied())
 }
@@ -999,9 +1013,11 @@ impl GuiFrontEnd {
             let mux = Mux::get();
             let workspace = mux.active_workspace();
             let window_id = if prefer_existing_window {
-                ordinary_window_for_service(&mux.iter_windows_in_workspace(&workspace), |id| {
-                    front_end().is_hotkey_window(id)
-                })
+                ordinary_window_for_service(
+                    &mux.iter_windows_in_workspace(&workspace),
+                    |id| front_end().is_hotkey_window(id),
+                    crate::session_restore::is_window_logically_closed,
+                )
             } else {
                 None
             };
@@ -1029,7 +1045,10 @@ impl GuiFrontEnd {
                 )
                 .await
             {
-                Ok((tab, pane, _window_id)) => {
+                Ok((tab, pane, window_id)) => {
+                    if crate::session_restore::is_window_logically_closed(window_id) {
+                        front_end().show_mux_window(window_id);
+                    }
                     if let Some(old_tab_id) = replace_cold_start_tab {
                         if old_tab_id != tab.tab_id() {
                             log::debug!(
@@ -1313,9 +1332,17 @@ impl GuiFrontEnd {
                         // Manual reload is intentionally disabled.
                     }
                     KeyAssignment::QuitApplication => {
-                        // If we get here, there are no windows that could have received
-                        // the QuitApplication command, therefore it must be ok to quit
-                        // immediately
+                        // No window is on screen, but a closed window is only
+                        // hidden and its programs still run: let it apply the
+                        // close confirmation. It shows itself if it must ask.
+                        if let Some(gui) = try_front_end().and_then(|fe| fe.gui_window_for_action())
+                        {
+                            gui.window
+                                .notify(TermWindowNotif::Apply(Box::new(move |tw| {
+                                    tw.quit_application();
+                                })));
+                            return;
+                        }
                         #[cfg(target_os = "macos")]
                         {
                             ::window::request_terminate(
@@ -1602,10 +1629,26 @@ impl GuiFrontEnd {
         let focused = Mux::get()
             .resolve_focused_pane(&self.client_id)
             .map(|(_, window_id, _, _)| window_id);
-        let selected = action_window_id(focused, &ids, |id| self.is_hotkey_window(id))?;
+        let selected = action_window_id(
+            focused,
+            &ids,
+            |id| self.is_hotkey_window(id),
+            crate::session_restore::is_window_logically_closed,
+        )?;
         windows
             .into_iter()
             .find(|gui| gui.mux_window_id == selected)
+    }
+
+    /// Bring the GUI window of `id` forward, un-hiding it when it was closed.
+    pub(crate) fn show_mux_window(&self, id: MuxWindowId) -> bool {
+        match self.gui_windows().iter().find(|w| w.mux_window_id == id) {
+            Some(gui) => {
+                gui.window.show();
+                true
+            }
+            None => false,
+        }
     }
 
     pub fn focused_mux_window_id(&self) -> Option<MuxWindowId> {
@@ -1717,11 +1760,11 @@ mod tests {
     #[test]
     fn action_window_selection_targets_focused_drawer_over_hidden_ordinary() {
         assert_eq!(
-            super::action_window_id(Some(42), &[7, 42], |id| id == 42),
+            super::action_window_id(Some(42), &[7, 42], |id| id == 42, |_| false),
             Some(42)
         );
         assert_eq!(
-            super::action_window_id(Some(7), &[7, 42], |id| id == 42),
+            super::action_window_id(Some(7), &[7, 42], |id| id == 42, |_| false),
             Some(7)
         );
     }
@@ -1729,24 +1772,27 @@ mod tests {
     #[test]
     fn action_window_selection_supports_drawer_only_and_no_windows() {
         assert_eq!(
-            super::action_window_id(Some(42), &[42], |id| id == 42),
+            super::action_window_id(Some(42), &[42], |id| id == 42, |_| false),
             Some(42)
         );
         assert_eq!(
-            super::action_window_id(None, &[42], |id| id == 42),
+            super::action_window_id(None, &[42], |id| id == 42, |_| false),
             Some(42)
         );
-        assert_eq!(super::action_window_id(None, &[], |_| false), None);
+        assert_eq!(
+            super::action_window_id(None, &[], |_| false, |_| false),
+            None
+        );
     }
 
     #[test]
     fn action_window_selection_rejects_stale_focus_and_prefers_ordinary_fallback() {
         assert_eq!(
-            super::action_window_id(Some(99), &[42, 7], |id| id == 42),
+            super::action_window_id(Some(99), &[42, 7], |id| id == 42, |_| false),
             Some(7)
         );
         assert_eq!(
-            super::action_window_id(None, &[42, 7], |id| id == 42),
+            super::action_window_id(None, &[42, 7], |id| id == 42, |_| false),
             Some(7)
         );
     }
@@ -1763,7 +1809,10 @@ mod tests {
                 "pub(crate) fn apply_update_now()",
             ),
             ("fn run_kaku_subcommand_in_new_tab(", "impl GuiFrontEnd {"),
-            ("fn app_event_handler(", "pub fn run_forever("),
+            (
+                "// Try to forward window-scoped actions",
+                "pub fn run_forever(",
+            ),
         ] {
             let route = source
                 .split(start)
@@ -1790,26 +1839,65 @@ mod tests {
     #[test]
     fn composition_service_chooses_highest_ordinary_id() {
         assert_eq!(
-            super::ordinary_window_for_service(&[3, 7, 42], |id| id == 42),
+            super::ordinary_window_for_service(&[3, 7, 42], |id| id == 42, |_| false),
             Some(7)
         );
         assert_eq!(
-            super::ordinary_window_for_service(&[3, 7], |_| false),
+            super::ordinary_window_for_service(&[3, 7], |_| false, |_| false),
             Some(7)
         );
         assert_eq!(
-            super::ordinary_window_for_service(&[3, 7, 42], |id| id == 7),
+            super::ordinary_window_for_service(&[3, 7, 42], |id| id == 7, |_| false),
             Some(42)
+        );
+    }
+
+    #[test]
+    fn closed_windows_are_only_a_last_resort() {
+        let closed = |id| id == 7;
+        assert_eq!(
+            super::ordinary_window_for_service(&[3, 7], |_| false, closed),
+            Some(3)
+        );
+        assert_eq!(
+            super::ordinary_window_for_service(&[7], |_| false, closed),
+            Some(7)
+        );
+        assert_eq!(
+            super::action_window_id(Some(7), &[7, 9], |_| false, closed),
+            Some(9)
+        );
+        assert_eq!(
+            super::action_window_id(Some(7), &[7], |_| false, closed),
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn quitting_with_every_window_closed_still_asks() {
+        let source = include_str!("frontend.rs");
+        let quit = source
+            .split("KeyAssignment::QuitApplication => {")
+            .nth(1)
+            .unwrap()
+            .split("KeyAssignment::SpawnWindow")
+            .next()
+            .unwrap();
+        assert!(
+            quit.find("tw.quit_application()").unwrap() < quit.find("request_terminate(").unwrap()
         );
     }
 
     #[test]
     fn composition_service_drawer_only_opens_an_ordinary_window() {
         assert_eq!(
-            super::ordinary_window_for_service(&[42], |id| id == 42),
+            super::ordinary_window_for_service(&[42], |id| id == 42, |_| false),
             None
         );
-        assert_eq!(super::ordinary_window_for_service(&[], |_| false), None);
+        assert_eq!(
+            super::ordinary_window_for_service(&[], |_| false, |_| false),
+            None
+        );
     }
 
     #[test]
@@ -1855,8 +1943,9 @@ mod tests {
             .split("fn activate_tab_for_tty(")
             .next()
             .unwrap();
-        assert!(service
-            .contains("ordinary_window_for_service(&mux.iter_windows_in_workspace(&workspace)"));
+        assert!(service.contains("ordinary_window_for_service("));
+        assert!(service.contains("&mux.iter_windows_in_workspace(&workspace)"));
+        assert!(service.contains("front_end().show_mux_window(window_id)"));
         assert!(service.contains("front_end().is_hotkey_window(id)"));
         let focus = source
             .split("pub(crate) fn focused_ordinary_mux_window_id(")

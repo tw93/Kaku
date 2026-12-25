@@ -2173,6 +2173,13 @@ impl TabInner {
             self.active = active_idx.saturating_sub(removed_indices.len());
         }
 
+        // Re-laying out the tree gave a still-zoomed pane its split size.
+        if !dead_panes.is_empty() {
+            if let Some(zoomed) = &self.zoomed {
+                zoomed.resize(self.size).ok();
+            }
+        }
+
         if !dead_panes.is_empty() && kill {
             let to_kill: Vec<_> = dead_panes.iter().map(|p| p.pane_id()).collect();
             promise::spawn::spawn_into_main_thread(async move {
@@ -2924,6 +2931,38 @@ mod test {
         tab.inner.lock().set_zoomed(true);
         tab.inner.lock().focus_pane_unzooming(&second);
         assert_eq!(tab.get_zoomed_pane().unwrap().pane_id(), PaneId::new(2));
+    }
+
+    #[test]
+    fn closing_a_sibling_keeps_the_zoomed_pane_full_size() {
+        let size = TerminalSize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 800,
+            pixel_height: 600,
+            dpi: 96,
+        };
+        let mux = Arc::new(Mux::new(None));
+        Mux::set_mux(&mux);
+        let _reset_mux = ResetMux;
+        let tab = Tab::new(&size);
+        tab.assign_pane(&FakePane::new_arc(PaneId::new(1), size));
+        for (index, id) in [(0, 2), (1, 3)] {
+            let request = SplitRequest {
+                direction: SplitDirection::Horizontal,
+                ..Default::default()
+            };
+            let split = tab.compute_split_size(index, request).unwrap();
+            let pane = FakePane::new_arc(PaneId::new(id), split.second);
+            tab.split_and_insert(index, request, pane).unwrap();
+        }
+        tab.set_active_idx(1);
+        tab.set_zoomed(true);
+        let zoomed = tab.get_zoomed_pane().unwrap();
+        assert!(tab.remove_pane(PaneId::new(3)).is_some());
+        assert!(tab.get_zoomed_pane().is_some());
+        let zoomed = zoomed.downcast_ref::<FakePane>().unwrap();
+        assert_eq!(*zoomed.size.lock(), size);
     }
 
     #[test]

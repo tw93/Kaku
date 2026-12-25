@@ -745,7 +745,16 @@ fn route_quit_to_frontmost_window() -> bool {
                 .find(|w| w.borrow().is_main_window())
                 .cloned()
         })
-        .or_else(|| existing.first().cloned());
+        .or_else(|| {
+            // Closed windows are only hidden; the asking window shows itself.
+            existing
+                .iter()
+                .max_by_key(|w| {
+                    let w = w.borrow();
+                    (w.is_visible(), !w.is_dedicated_hotkey())
+                })
+                .cloned()
+        });
     let Some(target) = target else {
         return false;
     };

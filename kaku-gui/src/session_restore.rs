@@ -9,7 +9,7 @@ use mux::Mux;
 use parking_lot::Mutex;
 use promise::spawn::spawn;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -782,6 +782,48 @@ fn logically_closed() -> &'static Mutex<HashSet<MuxWindowId>> {
     SET.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+/// The live window behind the closed-window snapshot, with the snapshot's
+/// content dir so a file written by another instance is not mistaken for it.
+fn last_closed_window() -> &'static Mutex<Option<(MuxWindowId, String)>> {
+    static LAST: std::sync::OnceLock<Mutex<Option<(MuxWindowId, String)>>> =
+        std::sync::OnceLock::new();
+    LAST.get_or_init(|| Mutex::new(None))
+}
+
+/// Windows the gui-startup handlers opened in this launch, with their panes.
+fn gui_startup_windows() -> &'static Mutex<HashMap<MuxWindowId, Vec<PaneId>>> {
+    static MAP: std::sync::OnceLock<Mutex<HashMap<MuxWindowId, Vec<PaneId>>>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn window_panes(window_id: MuxWindowId) -> Vec<Arc<dyn Pane>> {
+    let mux = Mux::get();
+    let Some(window) = mux.get_window(window_id) else {
+        return Vec::new();
+    };
+    window
+        .iter()
+        .flat_map(|tab| tab.iter_panes_ignoring_zoom())
+        .map(|pos| pos.pane)
+        .collect()
+}
+
+/// A gui-startup window nobody used: the handler opens it again on the next
+/// launch, so saving it would add one more window every time.
+fn is_untouched_startup_window(window_id: MuxWindowId) -> bool {
+    let startup = gui_startup_windows().lock();
+    let Some(opened) = startup.get(&window_id) else {
+        return false;
+    };
+    let panes = window_panes(window_id);
+    panes.iter().map(|p| p.pane_id()).eq(opened.iter().copied())
+        && panes.iter().all(|pane| {
+            let dims = pane.get_dimensions();
+            dims.scrollback_rows <= dims.viewport_rows && pane.get_program_resume(false).is_none()
+        })
+}
+
 pub fn mark_dirty() {
     if RESTORING_DEPTH.load(Ordering::Acquire) > 0 {
         return;
@@ -1114,12 +1156,15 @@ pub fn save_closed_window_snapshot(window_id: MuxWindowId) -> anyhow::Result<()>
     };
     let envelope = SavedClosedWindow {
         version: SNAPSHOT_VERSION,
-        content_dir: content_dir_name,
+        content_dir: content_dir_name.clone(),
         window: snapshot,
     };
     let result = write_json_atomic(&closed_window_file(), &envelope);
     match &result {
-        Ok(()) => gc_kept_content_dirs(),
+        Ok(()) => {
+            *last_closed_window().lock() = Some((window_id, content_dir_name));
+            gc_kept_content_dirs()
+        }
         // Envelope was never persisted, so gc (which keeps only referenced
         // dirs) would not have caught this one until some later successful
         // save. Remove the now-unreferenced sidecars now.
@@ -1191,7 +1236,8 @@ fn save_session_snapshot_impl(checkpoint: bool) -> anyhow::Result<()> {
     let mut windows = Vec::new();
     let mut snapshot_errors = false;
     for id in window_ids {
-        if is_window_logically_closed(id) || is_hotkey_window(id) {
+        if is_window_logically_closed(id) || is_hotkey_window(id) || is_untouched_startup_window(id)
+        {
             continue;
         }
         match build_snapshot_for_window(id, Some(&content_dir), Some(checkpoint)) {
@@ -2010,6 +2056,17 @@ pub fn restore_previous_window_from_menu(current_window_id: Option<MuxWindowId>)
         let result = async {
             match load_closed_window()? {
                 Some(closed) => {
+                    // A window closed in this run is only hidden, with its
+                    // programs alive. Bring that one back, not a copy of it.
+                    let live = last_closed_window().lock().take();
+                    if let Some((window_id, content_dir)) = live {
+                        if content_dir == closed.content_dir
+                            && crate::frontend::front_end().show_mux_window(window_id)
+                        {
+                            delete_closed_window_file();
+                            return Ok(true);
+                        }
+                    }
                     let guard = RestoringGuard::for_menu();
                     // The menu path must preserve the user's current work.
                     // Only force-reuse `current_window_id` when it is empty;
@@ -2074,6 +2131,12 @@ fn startup_restore_target(
 }
 
 pub async fn try_restore_on_startup(startup_windows: &[MuxWindowId]) -> anyhow::Result<bool> {
+    gui_startup_windows()
+        .lock()
+        .extend(startup_windows.iter().map(|id| {
+            let panes = window_panes(*id).iter().map(|p| p.pane_id()).collect();
+            (*id, panes)
+        }));
     match load_session()? {
         Some(session) => {
             // macOS's applicationOpenUntitledFile can dispatch a SpawnWindow

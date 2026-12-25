@@ -4172,8 +4172,56 @@ impl TermWindow {
         }
     }
 
+    /// Quit, asking first when `window_close_confirmation` calls for it.
+    pub(crate) fn quit_application(&mut self) {
+        let mux = Mux::get();
+        let prompt = match self.config.window_close_confirmation {
+            WindowCloseConfirmation::NeverPrompt => false,
+            WindowCloseConfirmation::AlwaysPrompt => true,
+            // Prompt only when some window still has a stateful
+            // process running; quit silently otherwise.
+            WindowCloseConfirmation::SmartPrompt => mux.iter_windows().iter().any(|id| {
+                mux.get_window(*id)
+                    .map_or(false, |w| !w.can_close_without_prompting())
+            }),
+        };
+
+        if prompt {
+            if let (Some(tab), Some(window)) = (
+                mux.get_active_tab_for_window(self.mux_window_id),
+                self.window.clone(),
+            ) {
+                // The question must be visible, and this window may be a
+                // closed one or the hotkey panel, both hidden.
+                if crate::session_restore::is_window_logically_closed(self.mux_window_id)
+                    || front_end().is_hotkey_window(self.mux_window_id)
+                {
+                    window.show();
+                }
+                let running_processes = collect_running_processes_across_windows(&mux);
+                let frame = self.confirm_frame_color();
+                let (overlay, future) = start_overlay(self, &tab, move |tab_id, term| {
+                    confirm_quit_program(frame, term, window, tab_id, running_processes)
+                });
+                self.assign_overlay(tab.tab_id(), overlay);
+                promise::spawn::spawn(future).detach();
+                return;
+            }
+            log::warn!("no tab can host the quit confirmation; quitting");
+        }
+        #[cfg(target_os = "macos")]
+        ::window::request_terminate(::window::QuitOrigin::WindowScopeQuitApplication);
+    }
+
+    /// Windows a window switch can land on; a closed one is hidden, not gone.
+    fn switchable_windows() -> Vec<crate::scripting::guiwin::GuiWin> {
+        let mut windows = front_end().gui_windows();
+        windows.retain(|w| !crate::session_restore::is_window_logically_closed(w.mux_window_id));
+        windows
+    }
+
     fn activate_window(&mut self, window_idx: usize) -> anyhow::Result<()> {
-        let windows = front_end().gui_windows();
+        let windows = Self::switchable_windows();
         if let Some(win) = windows.get(window_idx) {
             win.window.focus();
         }
@@ -4181,7 +4229,7 @@ impl TermWindow {
     }
 
     fn activate_window_relative(&mut self, delta: isize, wrap: bool) -> anyhow::Result<()> {
-        let windows = front_end().gui_windows();
+        let windows = Self::switchable_windows();
         let my_idx = windows
             .iter()
             .position(|w| Some(&w.window) == self.window.as_ref())
@@ -5266,45 +5314,7 @@ impl TermWindow {
                 let con = Connection::get().expect("call on gui thread");
                 con.hide_application();
             }
-            QuitApplication => {
-                let mux = Mux::get();
-                let config = &self.config;
-
-                let prompt = match config.window_close_confirmation {
-                    WindowCloseConfirmation::NeverPrompt => false,
-                    WindowCloseConfirmation::AlwaysPrompt => true,
-                    // Prompt only when some window still has a stateful
-                    // process running; quit silently otherwise.
-                    WindowCloseConfirmation::SmartPrompt => mux.iter_windows().iter().any(|id| {
-                        mux.get_window(*id)
-                            .map_or(false, |w| !w.can_close_without_prompting())
-                    }),
-                };
-
-                if prompt {
-                    let tab = match mux.get_active_tab_for_window(self.mux_window_id) {
-                        Some(tab) => tab,
-                        None => anyhow::bail!("no active tab!?"),
-                    };
-
-                    if let Some(window) = self.window.clone() {
-                        let running_processes = collect_running_processes_across_windows(&mux);
-                        let frame = self.confirm_frame_color();
-                        let (overlay, future) = start_overlay(self, &tab, move |tab_id, term| {
-                            confirm_quit_program(frame, term, window, tab_id, running_processes)
-                        });
-                        self.assign_overlay(tab.tab_id(), overlay);
-                        promise::spawn::spawn(future).detach();
-                    }
-                } else {
-                    #[cfg(target_os = "macos")]
-                    {
-                        ::window::request_terminate(
-                            ::window::QuitOrigin::WindowScopeQuitApplication,
-                        );
-                    }
-                }
-            }
+            QuitApplication => self.quit_application(),
             SelectTextAtMouseCursor(mode) => self.select_text_at_mouse_cursor(*mode, pane),
             ExtendSelectionToMouseCursor(mode) => {
                 self.extend_selection_at_mouse_cursor(*mode, pane)
