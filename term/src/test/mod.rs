@@ -2105,6 +2105,17 @@ fn program_title_follows_root_renames_without_changing_the_pane_title() {
     assert_eq!(term.get_title(), "shell");
     assert_eq!(*alerts.1.lock().unwrap(), 2);
     assert!(alerts.0.lock().unwrap().is_empty());
+
+    term.print("\x1b]7501;state=done:app=antigravity:title=VHdv\x07");
+    let fired = alerts.0.lock().unwrap();
+    assert_eq!(
+        fired.as_slice(),
+        &[Alert::ToastNotification {
+            title: Some("Antigravity".to_string()),
+            body: "Done".to_string(),
+            focus: true,
+        }]
+    );
 }
 
 #[test]

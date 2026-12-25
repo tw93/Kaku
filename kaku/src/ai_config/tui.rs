@@ -890,7 +890,30 @@ fn save_assistant_models_cache(path: &Path, base_url: &str, models: &[String]) {
 ///
 /// The API key is passed via stdin (curl --config -) to avoid exposing it in
 /// process arguments visible to ps/audit logs.
-fn fetch_kaku_assistant_models(api_key: &str, base_url: &str) -> Vec<String> {
+fn build_assistant_models_curl_config(api_key: &str, custom_headers: &[String]) -> String {
+    let authorization = format!("Bearer {api_key}");
+    let mut config = curl_config_header("Authorization", &authorization);
+    for entry in custom_headers {
+        if let Some((name, value)) = entry.split_once(':') {
+            let name = name.trim();
+            let value = value.trim();
+            if name.is_empty()
+                || name.eq_ignore_ascii_case("authorization")
+                || name.eq_ignore_ascii_case("content-type")
+            {
+                continue;
+            }
+            config.push_str(&curl_config_header(name, value));
+        }
+    }
+    config
+}
+
+fn fetch_kaku_assistant_models(
+    api_key: &str,
+    base_url: &str,
+    custom_headers: &[String],
+) -> Vec<String> {
     let api_key = api_key.trim();
     let base_url = base_url.trim().trim_end_matches('/');
     if api_key.is_empty() || base_url.is_empty() {
@@ -900,16 +923,15 @@ fn fetch_kaku_assistant_models(api_key: &str, base_url: &str) -> Vec<String> {
     let cache_path = assistant_models_cache_path();
 
     let url = format!("{}/models", base_url);
-    // Pass Authorization header via --config - (stdin) to avoid argv exposure.
-    let authorization = format!("Bearer {api_key}");
-    let curl_config = curl_config_header("Authorization", &authorization);
-    let mut child = match std::process::Command::new("/usr/bin/curl")
-        .args(["-sS", "--fail", "--max-time", "3", "--config", "-", &url])
+    // Pass Authorization and custom headers via --config - (stdin) to avoid argv exposure.
+    let curl_config = build_assistant_models_curl_config(api_key, custom_headers);
+    let mut cmd = std::process::Command::new("/usr/bin/curl");
+    cmd.args(["-sS", "--fail", "--max-time", "3", "--config", "-", &url])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-    {
+        .stderr(std::process::Stdio::piped());
+    config::proxy::apply_to_command_for_url(&mut cmd, &url, &config::proxy::detect_system_proxy());
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             log::debug!("assistant models fetch: curl spawn failed: {}", e);
@@ -1020,7 +1042,8 @@ fn assistant_model_options_for_config(cfg: &KakuAssistantConfig) -> Vec<String> 
 }
 
 fn assistant_model_options_for_config_remote(cfg: &KakuAssistantConfig) -> Vec<String> {
-    let mut models = fetch_kaku_assistant_models(cfg.api_key(), cfg.base_url());
+    let mut models =
+        fetch_kaku_assistant_models(cfg.api_key(), cfg.base_url(), cfg.custom_headers());
 
     if models.is_empty() {
         models = ASSISTANT_MODEL_FALLBACKS
@@ -1254,11 +1277,12 @@ fn load_models_dev_json() -> Option<serde_json::Value> {
 fn fetch_models_dev_json() -> Option<serde_json::Value> {
     let cache_dir = config::HOME_DIR.join(".cache").join("kaku");
     let cache_path = cache_dir.join("models.json");
+    let url = "https://models.dev/api.json";
 
-    let output = match std::process::Command::new("curl")
-        .args(["-sS", "--max-time", "10", "https://models.dev/api.json"])
-        .output()
-    {
+    let mut cmd = std::process::Command::new("/usr/bin/curl");
+    cmd.args(["-sS", "--fail", "--max-time", "10", url]);
+    config::proxy::apply_to_command_for_url(&mut cmd, url, &config::proxy::detect_system_proxy());
+    let output = match cmd.output() {
         Ok(output) => output,
         Err(e) => {
             log::debug!("models.dev fetch failed to launch curl: {}", e);
@@ -1282,10 +1306,14 @@ fn fetch_models_dev_json() -> Option<serde_json::Value> {
     let v: serde_json::Value = serde_json::from_str(&raw)
         .map_err(|e| log::debug!("failed to parse models.dev json: {}", e))
         .ok()?;
+    if !v.is_object() {
+        log::debug!("models.dev fetch returned non-object json");
+        return None;
+    }
     if let Err(e) = config::create_user_owned_dirs(&cache_dir) {
         log::debug!("Failed to create cache directory: {}", e);
     }
-    if let Err(e) = std::fs::write(&cache_path, &raw) {
+    if let Err(e) = crate::utils::write_atomic(&cache_path, raw.as_bytes()) {
         log::debug!("Failed to write models cache: {}", e);
     }
     Some(v)
@@ -3487,6 +3515,22 @@ mod tests {
             outer.extend(encode_len_delimited(1, &entry));
         }
         base64::engine::general_purpose::STANDARD.encode(outer)
+    }
+
+    #[test]
+    fn assistant_models_curl_config_includes_custom_headers_and_skips_reserved() {
+        let config = build_assistant_models_curl_config(
+            "sk-test",
+            &[
+                "X-Tenant: acme".to_string(),
+                "Authorization: Bearer override".to_string(),
+                "Content-Type: text/plain".to_string(),
+            ],
+        );
+        assert!(config.contains("header = \"Authorization: Bearer sk-test\"\n"));
+        assert!(config.contains("header = \"X-Tenant: acme\"\n"));
+        assert!(!config.contains("override"));
+        assert!(!config.contains("Content-Type"));
     }
 
     #[test]

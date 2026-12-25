@@ -1440,6 +1440,17 @@ pub(super) fn run_curl_with_config(args: &[&str], curl_config: &str) -> Option<s
         .args(args)
         .args(["--config", "-"])
         .stdin(std::process::Stdio::piped());
+    if let Some(url) = args
+        .iter()
+        .copied()
+        .find(|arg| arg.starts_with("https://") || arg.starts_with("http://"))
+    {
+        config::proxy::apply_to_command_for_url(
+            &mut command,
+            url,
+            &config::proxy::detect_system_proxy(),
+        );
+    }
 
     let mut child = command
         .stdout(std::process::Stdio::piped())

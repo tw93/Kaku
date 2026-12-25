@@ -395,7 +395,6 @@ local xdg_config_home = os.getenv("XDG_CONFIG_HOME")
 local kaku_config_dir = xdg_config_home and xdg_config_home ~= ""
     and (xdg_config_home .. "/kaku")
   or kaku_state_dir
-local lazygit_state_file = kaku_state_dir and (kaku_state_dir .. "/lazygit_state.json") or nil
 local last_cwd_file = kaku_state_dir and (kaku_state_dir .. "/last_cwd") or nil
 local last_saved_cwd = nil
 
@@ -410,20 +409,23 @@ local function save_last_cwd(path)
   end
 end
 
-local lazygit_state_cache = nil
-local lazygit_repo_probe_cache = {}
-local lazygit_repo_probe_interval_secs = 5
-local lazygit_command_probe = { value = nil, command = nil, checked_at = 0 }
-local lazygit_command_probe_interval_secs = 30
-local yazi_command_probe = { value = nil, command = nil, checked_at = 0 }
-local yazi_command_probe_interval_secs = 30
-local sshfs_command_probe = { value = nil, command = nil, checked_at = 0 }
-local sshfs_command_probe_interval_secs = 30
-local remote_files_mount_root = home_dir and (home_dir .. "/Library/Caches/dev.kaku/sshfs") or nil
-local lazygit_hint_startup_grace_secs = 3
-local lazygit_hint_warmup_until_secs = now_secs() + lazygit_hint_startup_grace_secs
-local lazygit_hint_schedule_cooldown_secs = 8
-local lazygit_hint_probe_state_by_pane = {}
+-- Keep probe/state caches in one table so the top-level chunk stays well below
+-- Lua's 200-local limit.
+local tool_probes = {
+  lazygit_state_file = kaku_state_dir and (kaku_state_dir .. "/lazygit_state.json") or nil,
+  lazygit_state_cache = nil,
+  lazygit_repo_cache = {},
+  lazygit_repo_interval_secs = 5,
+  lazygit = { value = nil, command = nil, checked_at = 0 },
+  yazi = { value = nil, command = nil, checked_at = 0 },
+  sshfs = { value = nil, command = nil, checked_at = 0 },
+  command_interval_secs = 30,
+  remote_files_mount_root = home_dir and (home_dir .. "/Library/Caches/dev.kaku/sshfs") or nil,
+  hint_startup_grace_secs = 3,
+  hint_warmup_until_secs = now_secs() + 3,
+  hint_schedule_cooldown_secs = 8,
+  hint_state_by_pane = {},
+}
 
 local function trim_trailing_whitespace(value)
   if type(value) ~= "string" then
@@ -2314,17 +2316,17 @@ local function ensure_kaku_state_dir()
 end
 
 local function load_lazygit_state()
-  if lazygit_state_cache then
-    return lazygit_state_cache
+  if tool_probes.lazygit_state_cache then
+    return tool_probes.lazygit_state_cache
   end
 
   local state = { repos = {} }
-  if not lazygit_state_file then
-    lazygit_state_cache = state
+  if not tool_probes.lazygit_state_file then
+    tool_probes.lazygit_state_cache = state
     return state
   end
 
-  local file = io.open(lazygit_state_file, "r")
+  local file = io.open(tool_probes.lazygit_state_file, "r")
   if file then
     local raw = file:read("*all")
     file:close()
@@ -2340,12 +2342,12 @@ local function load_lazygit_state()
     state.repos = {}
   end
 
-  lazygit_state_cache = state
+  tool_probes.lazygit_state_cache = state
   return state
 end
 
 local function save_lazygit_state()
-  if not lazygit_state_file then
+  if not tool_probes.lazygit_state_file then
     return
   end
 
@@ -2356,7 +2358,7 @@ local function save_lazygit_state()
     return
   end
 
-  local file = io.open(lazygit_state_file, "w")
+  local file = io.open(tool_probes.lazygit_state_file, "w")
   if not file then
     return
   end
@@ -2459,8 +2461,8 @@ end
 
 local function git_repo_context(path)
   local now = now_secs()
-  local cached = lazygit_repo_probe_cache[path]
-  if cached and (now - cached.checked_at) < lazygit_repo_probe_interval_secs then
+  local cached = tool_probes.lazygit_repo_cache[path]
+  if cached and (now - cached.checked_at) < tool_probes.lazygit_repo_interval_secs then
     return cached.repo_root, cached.has_changes
   end
 
@@ -2470,7 +2472,7 @@ local function git_repo_context(path)
     has_changes = repo_has_pending_changes(repo_root)
   end
 
-  lazygit_repo_probe_cache[path] = {
+  tool_probes.lazygit_repo_cache[path] = {
     checked_at = now,
     repo_root = repo_root,
     has_changes = has_changes,
@@ -2481,11 +2483,11 @@ end
 
 local function resolve_lazygit_command()
   local now = now_secs()
-  local cached_value = lazygit_command_probe.value
+  local cached_value = tool_probes.lazygit.value
   if cached_value ~= nil then
-    local age = now - lazygit_command_probe.checked_at
-    if cached_value or age < lazygit_command_probe_interval_secs then
-      return lazygit_command_probe.command
+    local age = now - tool_probes.lazygit.checked_at
+    if cached_value or age < tool_probes.command_interval_secs then
+      return tool_probes.lazygit.command
     end
   end
 
@@ -2505,9 +2507,9 @@ local function resolve_lazygit_command()
     end
   end
 
-  lazygit_command_probe.value = resolved ~= nil
-  lazygit_command_probe.command = resolved
-  lazygit_command_probe.checked_at = now
+  tool_probes.lazygit.value = resolved ~= nil
+  tool_probes.lazygit.command = resolved
+  tool_probes.lazygit.checked_at = now
   return resolved
 end
 
@@ -2517,11 +2519,11 @@ end
 
 local function resolve_yazi_command()
   local now = now_secs()
-  local cached_value = yazi_command_probe.value
+  local cached_value = tool_probes.yazi.value
   if cached_value ~= nil then
-    local age = now - yazi_command_probe.checked_at
-    if cached_value or age < yazi_command_probe_interval_secs then
-      return yazi_command_probe.command
+    local age = now - tool_probes.yazi.checked_at
+    if cached_value or age < tool_probes.command_interval_secs then
+      return tool_probes.yazi.command
     end
   end
 
@@ -2542,9 +2544,9 @@ local function resolve_yazi_command()
     end
   end
 
-  yazi_command_probe.value = resolved ~= nil
-  yazi_command_probe.command = resolved
-  yazi_command_probe.checked_at = now
+  tool_probes.yazi.value = resolved ~= nil
+  tool_probes.yazi.command = resolved
+  tool_probes.yazi.checked_at = now
   return resolved
 end
 
@@ -2687,11 +2689,11 @@ end
 
 local function resolve_sshfs_command()
   local now = now_secs()
-  local cached_value = sshfs_command_probe.value
+  local cached_value = tool_probes.sshfs.value
   if cached_value ~= nil then
-    local age = now - sshfs_command_probe.checked_at
-    if cached_value or age < sshfs_command_probe_interval_secs then
-      return sshfs_command_probe.command
+    local age = now - tool_probes.sshfs.checked_at
+    if cached_value or age < tool_probes.command_interval_secs then
+      return tool_probes.sshfs.command
     end
   end
 
@@ -2711,9 +2713,9 @@ local function resolve_sshfs_command()
     end
   end
 
-  sshfs_command_probe.value = resolved ~= nil
-  sshfs_command_probe.command = resolved
-  sshfs_command_probe.checked_at = now
+  tool_probes.sshfs.value = resolved ~= nil
+  tool_probes.sshfs.command = resolved
+  tool_probes.sshfs.checked_at = now
   return resolved
 end
 
@@ -3179,17 +3181,17 @@ local function path_exists(path)
 end
 
 local function ensure_remote_mount_root()
-  if not remote_files_mount_root or remote_files_mount_root == "" then
+  if not tool_probes.remote_files_mount_root or tool_probes.remote_files_mount_root == "" then
     return false, "HOME is unavailable; cannot prepare a mount directory."
   end
 
   local ok, _, stderr = run_process({
     "/bin/mkdir",
     "-p",
-    remote_files_mount_root,
+    tool_probes.remote_files_mount_root,
   })
   if ok then
-    return true, remote_files_mount_root
+    return true, tool_probes.remote_files_mount_root
   end
 
   local message = trim_surrounding_whitespace(stderr)
@@ -3302,12 +3304,12 @@ local function open_remote_files(window, pane)
     return
   end
 
-  if not remote_files_mount_root or remote_files_mount_root == "" then
+  if not tool_probes.remote_files_mount_root or tool_probes.remote_files_mount_root == "" then
     show_remote_files_toast(window, "HOME is unavailable; cannot prepare a mount directory.", 5000)
     return
   end
 
-  local mount_path = remote_files_mount_root .. "/" .. sanitize_mount_component(remote_target)
+  local mount_path = tool_probes.remote_files_mount_root .. "/" .. sanitize_mount_component(remote_target)
   local mount_ok, mount_or_err = ensure_remote_mount(sshfs_cmd, remote_target, mount_path)
   if not mount_ok then
     show_remote_files_toast(window, "Mount failed: " .. mount_or_err, 6000)
@@ -3331,7 +3333,7 @@ local function open_remote_files(window, pane)
 end
 
 local function maybe_show_lazygit_hint(window, pane)
-  if now_secs() < lazygit_hint_warmup_until_secs then
+  if now_secs() < tool_probes.hint_warmup_until_secs then
     return
   end
 
@@ -3379,22 +3381,22 @@ local function schedule_lazygit_hint_probe(window, pane)
   end
 
   local pane_id = tostring(pane_id_value)
-  local state = lazygit_hint_probe_state_by_pane[pane_id] or {}
-  lazygit_hint_probe_state_by_pane[pane_id] = state
+  local state = tool_probes.hint_state_by_pane[pane_id] or {}
+  tool_probes.hint_state_by_pane[pane_id] = state
 
   if state.scheduled then
     return
   end
 
   local now = now_secs()
-  if state.last_scheduled_at and (now - state.last_scheduled_at) < lazygit_hint_schedule_cooldown_secs then
+  if state.last_scheduled_at and (now - state.last_scheduled_at) < tool_probes.hint_schedule_cooldown_secs then
     return
   end
 
   state.scheduled = true
   state.last_scheduled_at = now
 
-  local delay = math.max(0, lazygit_hint_warmup_until_secs - now)
+  local delay = math.max(0, tool_probes.hint_warmup_until_secs - now)
   wezterm.time.call_after(delay, function()
     state.scheduled = false
     pcall(function()
@@ -5518,7 +5520,7 @@ config.swallow_mouse_click_on_window_focus = true
 
 -- ===== First Run Experience & Config Version Check =====
 wezterm.on('gui-startup', function()
-  lazygit_hint_warmup_until_secs = now_secs() + lazygit_hint_startup_grace_secs
+  tool_probes.hint_warmup_until_secs = now_secs() + tool_probes.hint_startup_grace_secs
   runtime_cwd_warmup_until_secs = now_secs() + runtime_cwd_startup_grace_secs
 
   local function read_current_config_version()

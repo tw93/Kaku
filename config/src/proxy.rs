@@ -9,6 +9,7 @@
 //! On non-macOS platforms `scutil` will simply fail to spawn and the
 //! detection returns `None`, which is the correct fallback.
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::process::Command;
 
 const PROXY_ENV_VARS: &[&str] = &[
@@ -174,9 +175,185 @@ pub fn apply_to_command(cmd: &mut Command, proxy: &Option<String>) {
     }
 }
 
+/// Apply `proxy` to `cmd` only when `url` is an external endpoint that should
+/// not bypass the system proxy (loopback, private LAN, link-local, CGNAT,
+/// `.local`, `NO_PROXY`, and macOS `ExceptionsList` all connect directly).
+pub fn apply_to_command_for_url(cmd: &mut Command, url: &str, proxy: &Option<String>) {
+    if proxy.is_none() {
+        return;
+    }
+    let mut exceptions = system_proxy_exceptions();
+    for var in ["NO_PROXY", "no_proxy"] {
+        if let Ok(v) = std::env::var(var) {
+            exceptions.extend(
+                v.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(normalize_no_proxy_entry),
+            );
+        }
+    }
+    if !url_bypasses_system_proxy(url, &exceptions) {
+        apply_to_command(cmd, proxy);
+    }
+}
+
+/// Returns `true` when `url` targets a loopback, private/LAN, link-local,
+/// CGNAT/Tailscale, `.local`, or exception-listed host that must connect
+/// directly instead of through a detected system proxy.
+pub fn url_bypasses_system_proxy(url: &str, exceptions: &[String]) -> bool {
+    let Some(host) = extract_url_host(url) else {
+        return false;
+    };
+    let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if host_lower.is_empty() {
+        return false;
+    }
+    if host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+        || host_lower.ends_with(".local")
+    {
+        return true;
+    }
+    if let Ok(ip) = host_lower.parse::<IpAddr>() {
+        if is_local_or_private_ip(ip) {
+            return true;
+        }
+        return exceptions
+            .iter()
+            .any(|entry| exception_matches_ip(entry, ip));
+    }
+    exceptions
+        .iter()
+        .any(|entry| exception_matches_host(entry, &host_lower))
+}
+
+fn extract_url_host(url: &str) -> Option<&str> {
+    let rest = url.split_once("://").map(|(_, after)| after).unwrap_or(url);
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    if let Some(after_open) = host_port.strip_prefix('[') {
+        after_open.split(']').next()
+    } else {
+        Some(host_port.split(':').next().unwrap_or(host_port))
+    }
+}
+
+fn is_local_or_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || (a == 100 && (64..=127).contains(&b))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_local_or_private_ip(IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback() || (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn exception_matches_host(entry: &str, host_lower: &str) -> bool {
+    let e = entry.trim().to_ascii_lowercase();
+    if e.is_empty() {
+        return false;
+    }
+    if e == "*" {
+        return true;
+    }
+    if let Some(suffix) = e.strip_prefix('.') {
+        return host_lower == suffix || host_lower.ends_with(&format!(".{suffix}"));
+    }
+    host_lower == e || host_lower.ends_with(&format!(".{e}"))
+}
+
+fn exception_matches_ip(entry: &str, ip: IpAddr) -> bool {
+    let e = entry.trim();
+    if e == "*" {
+        return true;
+    }
+    if let Some((net_str, prefix_str)) = e.split_once('/') {
+        let Ok(prefix) = prefix_str.parse::<u32>() else {
+            return false;
+        };
+        return match (net_str.parse::<IpAddr>(), ip) {
+            (Ok(IpAddr::V4(net)), IpAddr::V4(addr)) if prefix <= 32 => {
+                ipv4_in_cidr(addr, net, prefix)
+            }
+            (Ok(IpAddr::V6(net)), IpAddr::V6(addr)) if prefix <= 128 => {
+                ipv6_in_cidr(addr, net, prefix)
+            }
+            _ => false,
+        };
+    }
+    e.parse::<IpAddr>().ok() == Some(ip)
+}
+
+fn ipv4_in_cidr(addr: Ipv4Addr, net: Ipv4Addr, prefix: u32) -> bool {
+    let mask = if prefix == 0 {
+        0
+    } else {
+        !0u32 << (32 - prefix)
+    };
+    (u32::from(addr) & mask) == (u32::from(net) & mask)
+}
+
+fn ipv6_in_cidr(addr: Ipv6Addr, net: Ipv6Addr, prefix: u32) -> bool {
+    let mask = if prefix == 0 {
+        0
+    } else {
+        !0u128 << (128 - prefix)
+    };
+    (u128::from(addr) & mask) == (u128::from(net) & mask)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{normalize_no_proxy_entry, parse_scutil_exceptions, parse_scutil_proxy};
+    use super::{
+        normalize_no_proxy_entry, parse_scutil_exceptions, parse_scutil_proxy,
+        url_bypasses_system_proxy,
+    };
+
+    #[test]
+    fn bypasses_local_private_and_exception_hosts_only() {
+        let exceptions = vec![".corp.internal".to_string(), "198.51.100.0/24".to_string()];
+        for direct in [
+            "http://localhost:11434/v1/models",
+            "http://127.0.0.1:8080/v1/models",
+            "http://[::1]:11434/v1/models",
+            "http://192.168.1.50:8000/v1/models",
+            "http://10.0.0.5:8000/v1/models",
+            "http://100.64.1.2:8000/v1/models",
+            "http://mac-studio.local:11434/v1/models",
+            "https://llm.corp.internal/v1/models",
+            "https://198.51.100.42/v1/models",
+        ] {
+            assert!(
+                url_bypasses_system_proxy(direct, &exceptions),
+                "expected direct bypass for {}",
+                direct
+            );
+        }
+        for external in [
+            "https://api.openai.com/v1/models",
+            "https://models.dev/api.json",
+            "https://api.anthropic.com/api/oauth/usage",
+        ] {
+            assert!(
+                !url_bypasses_system_proxy(external, &exceptions),
+                "expected proxy usage for {}",
+                external
+            );
+        }
+    }
 
     #[test]
     fn normalizes_macos_exception_forms() {

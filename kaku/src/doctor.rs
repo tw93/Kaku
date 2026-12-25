@@ -1404,28 +1404,30 @@ fn zshrc_path() -> PathBuf {
     }
 }
 
-fn kaku_bin_candidates() -> Vec<PathBuf> {
+fn kaku_bin_candidates_for_exe(
+    env_bin: Option<PathBuf>,
+    current_exe: Option<PathBuf>,
+    home: &Path,
+) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
 
-    if let Some(path) = std::env::var_os("KAKU_BIN") {
-        candidates.push(PathBuf::from(path));
+    if let Some(path) = env_bin {
+        candidates.push(path);
     }
 
-    if let Ok(exe) = std::env::current_exe() {
-        if exe
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|n| n.eq_ignore_ascii_case("kaku"))
-            .unwrap_or(false)
-        {
-            candidates.push(exe);
+    if let Some(exe) = current_exe {
+        if let Some(name) = exe.file_name().and_then(|n| n.to_str()) {
+            if name.eq_ignore_ascii_case("kaku") {
+                candidates.push(exe);
+            } else if name.eq_ignore_ascii_case("kaku-gui") {
+                candidates.push(exe.with_file_name("kaku"));
+            }
         }
     }
 
     candidates.push(PathBuf::from("/Applications/Kaku.app/Contents/MacOS/kaku"));
     candidates.push(
-        home_dir()
-            .join("Applications")
+        home.join("Applications")
             .join("Kaku.app")
             .join("Contents")
             .join("MacOS")
@@ -1433,6 +1435,14 @@ fn kaku_bin_candidates() -> Vec<PathBuf> {
     );
 
     candidates
+}
+
+fn kaku_bin_candidates() -> Vec<PathBuf> {
+    kaku_bin_candidates_for_exe(
+        std::env::var_os("KAKU_BIN").map(PathBuf::from),
+        std::env::current_exe().ok(),
+        &home_dir(),
+    )
 }
 
 pub(crate) fn doctor_version_string() -> String {
@@ -1448,6 +1458,18 @@ pub(crate) fn doctor_version_string() -> String {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn kaku_bin_candidates_includes_sibling_kaku_when_exe_is_kaku_gui() {
+        let exe = PathBuf::from("/Users/test/Custom/Kaku.app/Contents/MacOS/kaku-gui");
+        let candidates = kaku_bin_candidates_for_exe(None, Some(exe), Path::new("/Users/test"));
+        assert_eq!(
+            candidates.first(),
+            Some(&PathBuf::from(
+                "/Users/test/Custom/Kaku.app/Contents/MacOS/kaku"
+            ))
+        );
+    }
 
     #[test]
     fn missing_zshrc_is_not_read_error() {

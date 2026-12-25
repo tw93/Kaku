@@ -423,27 +423,59 @@ fn run_remote(reset: bool, action: Option<RemoteAction>) -> anyhow::Result<()> {
     }
 }
 
+/// Temporarily installs an empty non-restarting SIGINT handler so `read(2)`
+/// returns `EINTR` on Ctrl+C instead of terminating the process before cleanup,
+/// and restores the prior disposition on drop.
+#[cfg(feature = "remote")]
+struct SigintInterruptGuard {
+    previous: libc::sigaction,
+    installed: bool,
+}
+
+#[cfg(feature = "remote")]
+impl SigintInterruptGuard {
+    fn install() -> Self {
+        extern "C" fn interrupted(_: libc::c_int) {}
+        // SAFETY: an empty handler installed without SA_RESTART so `read(2)`
+        // returns `EINTR`; the previous action is saved and restored on Drop.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            let mut previous: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = interrupted as *const () as usize;
+            libc::sigemptyset(&mut action.sa_mask);
+            let installed = libc::sigaction(libc::SIGINT, &action, &mut previous) == 0;
+            Self {
+                previous,
+                installed,
+            }
+        }
+    }
+}
+
+#[cfg(feature = "remote")]
+impl Drop for SigintInterruptGuard {
+    fn drop(&mut self) {
+        if self.installed {
+            unsafe {
+                libc::sigaction(libc::SIGINT, &self.previous, std::ptr::null_mut());
+            }
+        }
+    }
+}
+
 /// Wait for Enter on stdin. Ctrl+C (or the end of input) returns false
 /// instead of ending the process, so a refused browser is told at once
 /// rather than when the link runs out. `read_line` would retry the read
 /// that Ctrl+C interrupts, so this reads the descriptor itself.
 #[cfg(feature = "remote")]
 fn enter_pressed() -> bool {
-    extern "C" fn interrupted(_: libc::c_int) {}
-    // SAFETY: an empty handler, installed without SA_RESTART so read(2)
-    // returns EINTR; reads go into a one-byte buffer we own.
-    unsafe {
-        let mut action: libc::sigaction = std::mem::zeroed();
-        action.sa_sigaction = interrupted as *const () as usize;
-        libc::sigemptyset(&mut action.sa_mask);
-        libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
-        let mut byte = 0u8;
-        loop {
-            match libc::read(libc::STDIN_FILENO, (&mut byte as *mut u8).cast(), 1) {
-                1 if byte == b'\n' => return true,
-                1 => continue,
-                _ => return false,
-            }
+    let _sigint = SigintInterruptGuard::install();
+    let mut byte = 0u8;
+    loop {
+        match unsafe { libc::read(libc::STDIN_FILENO, (&mut byte as *mut u8).cast(), 1) } {
+            1 if byte == b'\n' => return true,
+            1 => continue,
+            _ => return false,
         }
     }
 }
@@ -665,6 +697,17 @@ fn ensure_relay_access() -> anyhow::Result<()> {
 fn read_hidden_line(prompt: &str) -> anyhow::Result<String> {
     use std::io::Write;
     use std::os::unix::io::AsRawFd;
+
+    struct EchoGuard {
+        fd: libc::c_int,
+        original: termios::Termios,
+    }
+    impl Drop for EchoGuard {
+        fn drop(&mut self) {
+            let _ = termios::tcsetattr(self.fd, termios::TCSANOW, &self.original);
+        }
+    }
+
     print!("{prompt}");
     std::io::stdout().flush()?;
     let fd = std::io::stdin().as_raw_fd();
@@ -672,11 +715,29 @@ fn read_hidden_line(prompt: &str) -> anyhow::Result<String> {
     let mut quiet = original;
     quiet.c_lflag &= !termios::ECHO;
     termios::tcsetattr(fd, termios::TCSANOW, &quiet)?;
-    let mut line = String::new();
-    let read = std::io::stdin().read_line(&mut line);
-    termios::tcsetattr(fd, termios::TCSANOW, &original)?;
+    let _echo_guard = EchoGuard { fd, original };
+    let _sigint_guard = SigintInterruptGuard::install();
+
+    let mut bytes = Vec::new();
+    let mut byte = 0u8;
+    let result = loop {
+        match unsafe { libc::read(fd, (&mut byte as *mut u8).cast(), 1) } {
+            1 if byte == b'\n' => break Ok(()),
+            1 => bytes.push(byte),
+            0 => break Ok(()),
+            _ => {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    break Err(anyhow::anyhow!("cancelled"));
+                }
+                break Err(err.into());
+            }
+        }
+    };
+    drop(_echo_guard);
     println!();
-    read?;
+    result?;
+    let line = String::from_utf8(bytes).context("access code must be valid UTF-8")?;
     Ok(line.trim_end_matches(['\r', '\n']).to_string())
 }
 

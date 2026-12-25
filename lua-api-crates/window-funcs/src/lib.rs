@@ -2,24 +2,8 @@ use config::lua::get_or_create_sub_module;
 use config::lua::mlua::{self, Lua};
 use luahelper::impl_lua_conversion_dynamic;
 use std::collections::HashMap;
-use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use wezterm_dynamic::{FromDynamic, ToDynamic};
 use window::{Connection, ConnectionOps};
-
-static APPEARANCE_QUERIED_BEFORE_GUI_READY: AtomicBool = AtomicBool::new(false);
-
-/// Returns whether the config used `wezterm.gui.get_appearance()` before
-/// the GUI connection was initialized, and clears the flag.
-pub fn take_appearance_queried_before_gui_ready() -> bool {
-    APPEARANCE_QUERIED_BEFORE_GUI_READY.swap(false, Ordering::Relaxed)
-}
-
-fn get_conn() -> mlua::Result<Rc<Connection>> {
-    Connection::get().ok_or_else(|| {
-        mlua::Error::external("cannot get window Connection: not running on the gui thread?")
-    })
-}
 
 #[derive(Debug, Clone, FromDynamic, ToDynamic)]
 pub struct ScreenInfo {
@@ -89,9 +73,22 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
     window_mod.set(
         "screens",
         lua.create_function(|_, _: ()| {
-            let conn = get_conn()?;
-            let screens: Screens = conn
-                .screens()
+            let raw = match Connection::get() {
+                Some(conn) => conn.screens(),
+                None => {
+                    #[cfg(target_os = "macos")]
+                    {
+                        window::query_screens_early()
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        anyhow::bail!(
+                            "cannot get window Connection: not running on the gui thread?"
+                        )
+                    }
+                }
+            };
+            let screens: Screens = raw
                 .map_err(|err| mlua::Error::external(format!("{err:#}")))?
                 .into();
             Ok(screens)

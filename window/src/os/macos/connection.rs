@@ -13,7 +13,7 @@ use crate::spawn::*;
 use crate::Appearance;
 use cocoa::appkit::{NSApp, NSApplication, NSApplicationActivationPolicyRegular, NSScreen};
 use cocoa::base::{id, nil};
-use cocoa::foundation::{NSArray, NSInteger, NSPoint, NSString, NSUInteger};
+use cocoa::foundation::{NSArray, NSInteger, NSPoint, NSUInteger};
 use core_foundation::base::TCFType;
 use core_foundation::string::{CFString, CFStringRef};
 use objc::runtime::{Object, BOOL, YES};
@@ -316,30 +316,51 @@ impl ConnectionOps for Connection {
     }
 
     fn screens(&self) -> anyhow::Result<Screens> {
-        let mut by_name = HashMap::new();
-        let mut virtual_rect = euclid::rect(0, 0, 0, 0);
-
-        let screens = unsafe { NSScreen::screens(nil) };
-        for idx in 0..unsafe { screens.count() } {
-            let screen = unsafe { screens.objectAtIndex(idx) };
-            let screen = nsscreen_to_screen_info(screen);
-            virtual_rect = virtual_rect.union(&screen.rect);
-            by_name.insert(screen.name.clone(), screen);
-        }
-
-        // The screen with the menu bar is always index 0
-        let main = nsscreen_to_screen_info(unsafe { screens.objectAtIndex(0) });
-
-        // The active screen is known as the "main" screen in macOS
-        let active = nsscreen_to_screen_info(unsafe { NSScreen::mainScreen(nil) });
-
-        Ok(Screens {
-            by_name,
-            active,
-            main,
-            virtual_rect,
-        })
+        query_screens_early()
     }
+}
+
+/// Query macOS displays directly via `NSScreen` without requiring `Connection`
+/// to be initialized yet, so cold-start Lua config evaluation (`wezterm.gui.screens()`)
+/// can pick the right screen-tier font size and padding on the first frame.
+pub fn query_screens_early() -> anyhow::Result<Screens> {
+    let mut by_name = HashMap::new();
+    let mut virtual_rect = euclid::rect(0, 0, 0, 0);
+
+    let screens = unsafe { NSScreen::screens(nil) };
+    let count = if screens == nil {
+        0
+    } else {
+        unsafe { screens.count() }
+    };
+    if count == 0 {
+        anyhow::bail!("no macOS screens available");
+    }
+
+    for idx in 0..count {
+        let screen = unsafe { screens.objectAtIndex(idx) };
+        let screen = nsscreen_to_screen_info(screen);
+        virtual_rect = virtual_rect.union(&screen.rect);
+        by_name.insert(screen.name.clone(), screen);
+    }
+
+    // The screen with the menu bar is always index 0
+    let main = nsscreen_to_screen_info(unsafe { screens.objectAtIndex(0) });
+
+    // The active screen is known as the "main" screen in macOS
+    let active_ns = unsafe { NSScreen::mainScreen(nil) };
+    let active = if active_ns == nil {
+        main.clone()
+    } else {
+        nsscreen_to_screen_info(active_ns)
+    };
+
+    Ok(Screens {
+        by_name,
+        active,
+        main,
+        virtual_rect,
+    })
 }
 
 // NOTE: LSSetDefaultRoleHandlerForContentType is deprecated since macOS 12 (Monterey).
@@ -436,8 +457,8 @@ pub fn nsscreen_to_screen_info(screen: *mut Object) -> ScreenInfo {
 pub fn query_appearance_early() -> Appearance {
     unsafe {
         let defaults: id = msg_send![class!(NSUserDefaults), standardUserDefaults];
-        let key = cocoa::foundation::NSString::alloc(nil).init_str("AppleInterfaceStyle");
-        let value: id = msg_send![defaults, stringForKey: key];
+        let key = super::nsstring("AppleInterfaceStyle");
+        let value: id = msg_send![defaults, stringForKey: *key];
         if value == nil {
             return Appearance::Light;
         }

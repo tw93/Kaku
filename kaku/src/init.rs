@@ -317,6 +317,24 @@ exit 127
             .join("kaku")
     }
 
+    /// Resolve the `kaku` CLI executable from the running binary path.
+    /// In a packaged app bundle, `Contents/MacOS/kaku` is a symlink to
+    /// `kaku-gui`, so `current_exe()` resolves to `kaku-gui` and the CLI
+    /// entry point sits alongside it as `kaku`.
+    fn kaku_bin_from_exe(exe: &Path) -> Option<PathBuf> {
+        let name = exe.file_name().and_then(|n| n.to_str())?;
+        if name.eq_ignore_ascii_case("kaku") && is_executable_file(exe) {
+            return Some(exe.to_path_buf());
+        }
+        if name.eq_ignore_ascii_case("kaku-gui") {
+            let sibling = exe.with_file_name("kaku");
+            if is_executable_file(&sibling) {
+                return Some(sibling);
+            }
+        }
+        None
+    }
+
     fn resolve_preferred_kaku_bin() -> Option<PathBuf> {
         if let Some(path) = std::env::var_os("KAKU_BIN") {
             let path = PathBuf::from(path);
@@ -326,14 +344,8 @@ exit 127
         }
 
         if let Ok(exe) = std::env::current_exe() {
-            if exe
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n.eq_ignore_ascii_case("kaku"))
-                .unwrap_or(false)
-                && is_executable_file(&exe)
-            {
-                return Some(exe);
+            if let Some(bin) = kaku_bin_from_exe(&exe) {
+                return Some(bin);
             }
         }
 
@@ -531,6 +543,25 @@ exit 127
                 body.contains("cfg!(debug_assertions)"),
                 "the working directory is gated on debug builds"
             );
+        }
+
+        #[test]
+        fn kaku_bin_from_exe_finds_sibling_kaku_next_to_kaku_gui() {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let macos_dir = dir.path().join("Kaku.app/Contents/MacOS");
+            std::fs::create_dir_all(&macos_dir).expect("mkdir");
+            let gui = macos_dir.join("kaku-gui");
+            std::fs::write(&gui, b"#!/bin/sh\n").expect("write gui");
+            std::fs::set_permissions(&gui, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod gui");
+            let kaku_link = macos_dir.join("kaku");
+            symlink("kaku-gui", &kaku_link).expect("symlink kaku");
+
+            assert_eq!(kaku_bin_from_exe(&gui), Some(kaku_link.clone()));
+            assert_eq!(kaku_bin_from_exe(&kaku_link), Some(kaku_link));
+            assert_eq!(kaku_bin_from_exe(&macos_dir.join("other")), None);
         }
     }
 }

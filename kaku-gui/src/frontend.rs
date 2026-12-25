@@ -960,21 +960,6 @@ impl GuiFrontEnd {
             true
         });
         startup_trace::mark("    mux.subscribe registered");
-        // When `wezterm.gui.get_appearance()` is called during initial Lua
-        // load, the GUI connection does not yet exist and the helper returns
-        // `Appearance::Light` unconditionally. Re-parsing the whole Lua
-        // config after the connection is ready costs ~38ms, so only do it
-        // when the real appearance differs from that assumption.
-        if window_funcs::take_appearance_queried_before_gui_ready() {
-            let real_appearance = front_end.connection.get_appearance();
-            if real_appearance != Appearance::Light {
-                startup_trace::mark("    config::reload start (real appearance != Light)");
-                config::reload();
-                startup_trace::mark("    config::reload done");
-            } else {
-                startup_trace::mark("    config::reload skipped (Light)");
-            }
-        }
         refresh_fast_config_snapshot();
         startup_trace::mark("    refresh_fast_config_snapshot done");
 

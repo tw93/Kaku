@@ -1323,6 +1323,8 @@ impl<'a> Performer<'a> {
         let title = report.app.as_deref().map(|app| match app {
             "claude-code" => "Claude Code".to_string(),
             "codex" => "Codex".to_string(),
+            "antigravity" => "Antigravity".to_string(),
+            "kimi" => "Kimi".to_string(),
             app => app.to_string(),
         });
         if let Some(handler) = self.alert_handler.as_mut() {
