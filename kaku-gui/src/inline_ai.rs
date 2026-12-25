@@ -276,6 +276,67 @@ mod tests {
     }
 
     #[test]
+    fn suggested_command_drops_control_characters() {
+        use config::lua::mlua::{Function, Lua};
+        let script = format!(
+            "{}\n{}\nreturn sanitize_suggested_command",
+            bundled_lua_section(
+                "local function trim_surrounding_whitespace",
+                "local function strip_wrapping_quotes"
+            ),
+            bundled_lua_section("local function sanitize_suggested_command", "\nend\n") + "\nend",
+        );
+        let lua = Lua::new();
+        let sanitize: Function = lua.load(&script).eval().unwrap();
+        // Ctrl+O accepts the line in zsh and Escape starts a key binding.
+        for (input, expected) in [
+            ("rm -rf x\u{f}", "rm -rf x"),
+            ("echo \u{1b}[201~hi", "echo [201~hi"),
+            ("$ ls 目录", "ls 目录"),
+        ] {
+            let value: String = sanitize.call(input).unwrap();
+            assert_eq!(value, expected);
+        }
+    }
+
+    #[test]
+    fn remote_targets_never_reach_ssh_as_options() {
+        use config::lua::mlua::{Function, Lua};
+        let script = format!(
+            "local wezterm = {{ hostname = function() return 'My-Mac.local' end }}\n{}\n{}\n{}\nreturn normalize_ssh_target, kaku_remote_cwd_host",
+            bundled_lua_section(
+                "local function trim_surrounding_whitespace",
+                "local function strip_wrapping_quotes"
+            ),
+            bundled_lua_section("local function normalize_ssh_target", "\nend\n") + "\nend",
+            bundled_lua_section("function kaku_remote_cwd_host", "\nend\n") + "\nend",
+        );
+        let lua = Lua::new();
+        let (normalize, remote_host): (Function, Function) = lua.load(&script).eval().unwrap();
+        for (input, expected) in [
+            ("-oProxyCommand=touch /tmp/x", None),
+            ("me@-oProxyCommand=x", None),
+            ("me@box:22", Some("box")),
+            ("[::1]", Some("::1")),
+        ] {
+            let value: Option<String> = normalize.call(input).unwrap();
+            assert_eq!(value.as_deref(), expected, "{input}");
+        }
+        for (host, expected) in [
+            ("", ""),
+            ("localhost", ""),
+            ("my-mac", ""),
+            ("My-Mac.lan", ""),
+            ("box.example.com", "box.example.com"),
+        ] {
+            let cwd = lua.create_table().unwrap();
+            cwd.set("host", host).unwrap();
+            let value: String = remote_host.call(cwd).unwrap();
+            assert_eq!(value, expected, "{host}");
+        }
+    }
+
+    #[test]
     fn fixes_that_quit_or_kill_apps_are_pasted_not_run() {
         use config::lua::mlua::{Function, Lua};
         let script = format!(

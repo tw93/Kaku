@@ -110,6 +110,7 @@ backup_tmuxrc_once() {
 # write. Copy its permissions before writing into a temporary sibling file.
 write_through() {
 	if [[ ! -L "$2" ]]; then
+		[[ ! -e "$2" ]] || chmod "$(/usr/bin/stat -f %Lp "$2")" "$1" || return 1
 		mv "$1" "$2"
 		return
 	fi
@@ -420,6 +421,7 @@ current_flavor() {
 # write. Copy its permissions before writing into a temporary sibling file.
 write_through() {
 	if [[ ! -L "$2" ]]; then
+		[[ ! -e "$2" ]] || chmod "$(/usr/bin/stat -f %Lp "$2")" "$1" || return 1
 		mv "$1" "$2"
 		return
 	fi
@@ -1047,8 +1049,13 @@ if { (( _kaku_in_kaku )) || [[ -n "\${KAKU_PROMPT_EVERYWHERE:-}" ]]; } && comman
                     fi
                     evaled="\$(eval "\$cmd" 2>/dev/null)"
                 fi
+                # Starship turns on prompt_subst, which would run a \$(...) in the
+                # rendered text, such as a branch name, so zsh expands a
+                # variable instead: its value is not evaluated again.
+                _kaku_starship_rprompt_text="\$evaled"
                 RPROMPT="\$evaled"
-                _kaku_last_injected_rprompt="\$evaled"
+                [[ ! -o prompt_subst ]] || RPROMPT='\${_kaku_starship_rprompt_text}'
+                _kaku_last_injected_rprompt="\$RPROMPT"
             fi
         fi
     }

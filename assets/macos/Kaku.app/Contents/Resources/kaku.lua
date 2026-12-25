@@ -1151,6 +1151,8 @@ local function sanitize_suggested_command(value)
   local first_line = command:match("([^\n]+)") or command
   first_line = trim_surrounding_whitespace(first_line)
   first_line = first_line:gsub("^%$%s*", "")
+  -- A control character such as Ctrl+O would run the command unreviewed.
+  first_line = first_line:gsub("%c", "")
   return first_line
 end
 
@@ -2443,10 +2445,10 @@ local function repo_has_pending_changes(repo_root)
     "git",
     "-C",
     repo_root,
+    "--no-optional-locks",
     "status",
     "--porcelain",
     "--untracked-files=no",
-    "--no-optional-locks",
   })
   if not ok then
     return false
@@ -2840,7 +2842,7 @@ local function normalize_ssh_target(target)
   end
 
   local bracketed = host:match("^%[([^%]]+)%]")
-  if bracketed and bracketed ~= "" then
+  if bracketed and bracketed ~= "" and bracketed:sub(1, 1) ~= "-" then
     return bracketed
   end
 
@@ -2849,7 +2851,8 @@ local function normalize_ssh_target(target)
     host = maybe_host
   end
 
-  if host == "" then
+  -- ssh would read a leading dash as an option, and pane output can set this.
+  if host == "" or host:sub(1, 1) == "-" then
     return nil
   end
   return host
@@ -3096,6 +3099,17 @@ local function pane_cwd_value(pane)
   return value
 end
 
+-- The host in a pane's reported directory, or "" for this Mac. fish reports the
+-- local hostname too, which must not read as a remote session.
+function kaku_remote_cwd_host(cwd)
+  local host = trim_surrounding_whitespace(cwd.host or "")
+  local function label(name) return (name:lower():match("^[^.]*")) end
+  if label(host) == "localhost" or label(host) == label(wezterm.hostname()) then
+    return ""
+  end
+  return host
+end
+
 local function resolve_remote_target_from_pane(pane)
   if not pane then
     return nil
@@ -3128,9 +3142,9 @@ local function resolve_remote_target_from_pane(pane)
 
   local cwd = pane_cwd_value(pane)
   if cwd and (type(cwd) == "table" or type(cwd) == "userdata") then
-    local host = trim_surrounding_whitespace(cwd.host or "")
-    if host ~= "" then
-      local username = trim_surrounding_whitespace(cwd.username or "")
+    local host = kaku_remote_cwd_host(cwd)
+    local username = trim_surrounding_whitespace(cwd.username or "")
+    if host ~= "" and host:sub(1, 1) ~= "-" and username:sub(1, 1) ~= "-" then
       if username ~= "" then
         return username .. "@" .. host
       end
@@ -3212,6 +3226,7 @@ local function ensure_remote_mount(sshfs_cmd, remote_target, mount_path)
     "/usr/bin/ssh",
     "-o",
     "BatchMode=yes",
+    "--",
     remote_target,
     "true",
   })
@@ -4368,8 +4383,7 @@ wezterm.on('update-right-status', function(window, pane)
   if should_remember_last_cwd() then
     local ok, cwd = pcall(function() return pane:get_current_working_dir() end)
     if ok and cwd then
-      -- Url userdata: .host is nil for local file:/// URLs, hostname string for SSH.
-      local is_local = (cwd.host == nil or cwd.host == '')
+      local is_local = kaku_remote_cwd_host(cwd) == ''
       if is_local then
         save_last_cwd(extract_path_from_cwd(cwd))
       end

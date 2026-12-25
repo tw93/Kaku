@@ -367,6 +367,7 @@ expect "read-only .zshrc target mode changed" test "$(file_mode "$readonly_dotfi
 regular_home="$tmp_dir/regular-home"
 mkdir -p "$regular_home"
 printf '%s' "$stale_zshrc" >"$regular_home/.zshrc"
+chmod 0644 "$regular_home/.zshrc"
 regular_inode_before="$(stat -f %i "$regular_home/.zshrc")"
 run_linked_update_only "$regular_home" \
   || { cat "$output_log" "$error_log" >&2; fail "setup_zsh.sh --update-only failed with a regular .zshrc"; }
@@ -376,6 +377,7 @@ expect "regular .zshrc is no longer a regular file" test -f "$regular_home/.zshr
 regular_inode_after="$(stat -f %i "$regular_home/.zshrc" 2>/dev/null || echo missing)"
 expect "regular .zshrc was truncated in place (inode $regular_inode_before kept)" \
   test "$regular_inode_after" != "$regular_inode_before"
+expect "regular .zshrc mode changed" test "$(file_mode "$regular_home/.zshrc")" = 644
 expect "regular .zshrc lacks the current source line" grep -Fqx "$kaku_source_line" "$regular_home/.zshrc"
 expect "regular .zshrc lost the user's own line" grep -Fqx 'export FOO=1' "$regular_home/.zshrc"
 

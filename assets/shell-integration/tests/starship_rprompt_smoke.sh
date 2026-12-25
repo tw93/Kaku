@@ -155,4 +155,28 @@ case "$seeded_output" in
     ;;
 esac
 
+# Starship sets prompt_subst; a branch named like a command must stay text.
+marker="$tmp_dir/ran"
+hostile_output="$(
+  TERM=xterm-256color \
+  TERM_PROGRAM=Kaku \
+  PATH="$tmp_dir/bin:$PATH" \
+  HOME="$HOME" \
+  ZDOTDIR="$ZDOTDIR" \
+  MARKER="$marker" \
+  zsh -f -c '
+source "$HOME/.config/kaku/zsh/kaku.zsh"
+setopt prompt_subst
+RPROMPT='\''$(print -r -- "branch-\$(touch $MARKER)")'\''
+_kaku_starship_rprompt_cmd="$RPROMPT"
+_kaku_fix_starship_rprompt
+print -rP -- "__KAKU_HOSTILE__:$RPROMPT"
+' 2>&1
+)"
+if [[ -e "$marker" || "$hostile_output" != *'__KAKU_HOSTILE__:branch-$(touch '* ]]; then
+  echo "starship_rprompt: a branch name was run as a command:" >&2
+  echo "$hostile_output" >&2
+  exit 1
+fi
+
 echo "starship_rprompt smoke test passed"
