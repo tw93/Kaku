@@ -49,6 +49,10 @@ fn load_copilot_auth() -> Option<CopilotAuthFile> {
         .ok()
 }
 
+pub fn copilot_signed_in() -> bool {
+    load_copilot_auth().is_some_and(|auth| !auth.github_token.trim().is_empty())
+}
+
 fn save_copilot_auth(auth: &CopilotAuthFile) -> Result<()> {
     let path = copilot_auth_file_path()
         .ok_or_else(|| anyhow::anyhow!("cannot determine copilot auth path"))?;

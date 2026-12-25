@@ -57,6 +57,13 @@ pub fn run(args: CliArgs) -> anyhow::Result<()> {
 
     // Load assistant config.
     let cfg = crate::ai_client::AssistantConfig::load()?;
+    // Listing conversations sends nothing. Everything else stops here, before
+    // a question that cannot be answered is saved to the conversation.
+    if !matches!(args.resume, Some(None)) {
+        if let Some(problem) = cfg.setup_problem() {
+            anyhow::bail!("{}. Run `kaku ai` to set it up.", problem);
+        }
+    }
     let model = cfg.chat_model.clone();
     let client = crate::ai_client::AiClient::new(cfg);
 

@@ -5,7 +5,7 @@ use reqwest::header::{HeaderName, HeaderValue};
 use std::path::{Path, PathBuf};
 
 use super::{DEFAULT_BASE_URL, DEFAULT_MODEL};
-use crate::codex_connection;
+use crate::{ai_auth, codex_connection};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ApiMode {
@@ -88,6 +88,38 @@ impl AssistantConfig {
             .unwrap_or(false)
     }
 
+    /// What the user has to do before a request can be authenticated, or None
+    /// when nothing is known to be missing. Endpoints other than OpenAI's may
+    /// need no key (Ollama, LM Studio, a company gateway) or take one in
+    /// `custom_headers`, so only the template's own endpoint counts as missing
+    /// one.
+    pub fn setup_problem(&self) -> Option<String> {
+        self.setup_problem_with(
+            || codex_connection::load_codex_connection().map(|_| ()),
+            ai_auth::copilot_signed_in,
+        )
+    }
+
+    fn setup_problem_with(
+        &self,
+        codex: impl FnOnce() -> Result<()>,
+        copilot_signed_in: impl FnOnce() -> bool,
+    ) -> Option<String> {
+        const ADD_KEY: &str = "Add an API key or sign in with Codex to start chatting";
+        match self.auth_type.as_str() {
+            "codex" => codex().err().map(|err| format!("{err:#}")),
+            "copilot" => {
+                (!copilot_signed_in()).then(|| "GitHub Copilot is not signed in".to_string())
+            }
+            _ => {
+                let missing_key = self.api_key.trim().is_empty()
+                    && self.custom_headers.is_empty()
+                    && self.base_url.trim().trim_end_matches('/') == DEFAULT_BASE_URL;
+                missing_key.then(|| ADD_KEY.to_string())
+            }
+        }
+    }
+
     pub fn load() -> Result<Self> {
         let path = assistant_toml_path()?;
         let raw = std::fs::read_to_string(&path)
@@ -157,15 +189,20 @@ impl AssistantConfig {
             && (simple_model == codex_connection::FOLLOW_CODEX_MODEL
                 || chat_model == codex_connection::FOLLOW_CODEX_MODEL)
         {
-            if let Some(codex_model) = codex_connection::load_configured_codex_model()
-                .context("resolve configured Follow Codex model")?
-            {
-                if simple_model == codex_connection::FOLLOW_CODEX_MODEL {
-                    simple_model = codex_model.clone();
+            // A logged-out Codex keeps the placeholder: `setup_problem` and the
+            // request itself then name the login problem, instead of the whole
+            // configuration reading as broken.
+            match codex_connection::load_configured_codex_model() {
+                Ok(Some(codex_model)) => {
+                    if simple_model == codex_connection::FOLLOW_CODEX_MODEL {
+                        simple_model = codex_model.clone();
+                    }
+                    if chat_model == codex_connection::FOLLOW_CODEX_MODEL {
+                        chat_model = codex_model;
+                    }
                 }
-                if chat_model == codex_connection::FOLLOW_CODEX_MODEL {
-                    chat_model = codex_model;
-                }
+                Ok(None) => {}
+                Err(err) => log::warn!("resolve configured Follow Codex model: {err:#}"),
             }
         }
 
@@ -343,6 +380,35 @@ fn detect_provider_with_auth(base_url: &str, auth_type: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{detect_provider_with_auth, parse_custom_headers, AssistantConfig};
+
+    #[test]
+    fn setup_is_needed_only_where_the_endpoint_needs_a_login() {
+        let ready = |raw: &str, signed_in: bool| {
+            AssistantConfig::parse(raw, std::path::Path::new("assistant.toml"))
+                .unwrap()
+                .setup_problem_with(
+                    || {
+                        anyhow::ensure!(signed_in, "Codex is not logged in");
+                        Ok(())
+                    },
+                    || signed_in,
+                )
+                .is_none()
+        };
+        assert!(!ready("", true));
+        assert!(!ready("base_url = 'https://api.openai.com/v1/'", true));
+        assert!(!ready("api_key = ' '", true));
+        assert!(ready("api_key = 'sk-x'", false));
+        assert!(ready("base_url = 'http://127.0.0.1:11434/v1'", false));
+        assert!(ready("custom_headers = ['X-Key: abc']", false));
+        for auth in ["codex", "copilot"] {
+            // `kaku ai` writes this model with Codex; it must parse while
+            // logged out, or the login problem never gets named.
+            let raw = format!("auth_type = '{auth}'\nmodel = 'Follow Codex'");
+            assert!(!ready(&raw, false), "{}", auth);
+            assert!(ready(&raw, true), "{}", auth);
+        }
+    }
 
     /// `kaku ai` writes assistant.toml and the GUI reads it; both sides assert
     /// the same fixture so neither can reinterpret a key on its own.

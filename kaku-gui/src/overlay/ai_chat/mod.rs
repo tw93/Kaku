@@ -53,10 +53,10 @@ use mux::pane::PaneId;
 use mux::termwiztermtab::TermWizTerminal;
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
-use termwiz::cell::CellAttributes;
+use termwiz::cell::{unicode_column_width, CellAttributes};
 use termwiz::color::ColorAttribute;
-use termwiz::input::InputEvent;
-use termwiz::surface::{Change, Position};
+use termwiz::input::{InputEvent, KeyCode, Modifiers};
+use termwiz::surface::{Change, CursorVisibility, Position};
 use termwiz::terminal::Terminal;
 
 // Items from sibling submodules that tests reach via `use super::super::*` or
@@ -72,12 +72,82 @@ use self::state::{
     resolve_input_attachments, slash_command_options_for_token, slash_command_submits_immediately,
 };
 #[cfg(test)]
-use termwiz::cell::unicode_column_width;
-#[cfg(test)]
 use termwiz::color::SrgbaTuple;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn setup_lines_wrap_long_errors_above_the_hint() {
+    let lines = setup_lines("title", &format!("{}\u{1b}[2J中文", "x".repeat(30)), 20);
+    assert_eq!(lines.last().map(String::as_str), Some(SETUP_HINT));
+    assert!(lines[..lines.len() - 1]
+        .iter()
+        .all(|line| unicode_column_width(line, None) <= 20 && !line.contains('\u{1b}')));
+    assert_eq!(lines[2].len(), 20);
+    assert!(lines[3].ends_with("中文"));
+}
+
+const NOT_SET_UP: &str = "Kaku AI is not set up yet";
+const SETUP_HINT: &str = "Enter  Open AI settings    Esc  Close";
+
+fn setup_lines(title: &str, detail: &str, cols: usize) -> Vec<String> {
+    let mut lines = vec![title.to_string(), String::new()];
+    // The detail can quote a config file, so keep its control characters out
+    // of the terminal.
+    let (mut line, mut width) = (String::new(), 0);
+    for c in detail.chars().map(|c| if c.is_control() { ' ' } else { c }) {
+        let char_width = unicode_column_width(c.encode_utf8(&mut [0; 4]), None);
+        if width + char_width > cols.max(2) {
+            lines.push(std::mem::take(&mut line));
+            width = 0;
+        }
+        line.push(c);
+        width += char_width;
+    }
+    lines.extend([line, String::new(), SETUP_HINT.to_string()]);
+    lines
+}
+
+/// Shown instead of the chat when no request could succeed, so the user learns
+/// that before typing a question.
+fn setup_screen(term: &mut TermWizTerminal, title: &str, detail: &str) -> anyhow::Result<()> {
+    loop {
+        let cols = term.get_screen_size()?.cols;
+        let lines = setup_lines(title, detail, cols.saturating_sub(4));
+        let mut changes = vec![
+            Change::AllAttributes(CellAttributes::default()),
+            Change::ClearScreen(ColorAttribute::Default),
+            Change::CursorVisibility(CursorVisibility::Hidden),
+        ];
+        for (row, line) in lines.iter().enumerate() {
+            changes.push(Change::CursorPosition {
+                x: Position::Absolute(2),
+                y: Position::Absolute(row + 1),
+            });
+            changes.push(Change::Text(line.clone()));
+        }
+        term.render(&changes)?;
+        term.flush()?;
+
+        match term.poll_input(None)? {
+            Some(InputEvent::Key(key)) => match (key.key, key.modifiers) {
+                (KeyCode::Enter, _) => {
+                    promise::spawn::spawn_into_main_thread(async {
+                        crate::frontend::open_kaku_ai_config();
+                    })
+                    .detach();
+                    return Ok(());
+                }
+                (KeyCode::Escape, _) | (KeyCode::Char('c' | 'C'), Modifiers::CTRL) => return Ok(()),
+                _ => {}
+            },
+            Some(_) => {}
+            None => return Ok(()),
+        }
+    }
+}
 
 pub fn ai_chat_overlay(
     pane_id: PaneId,
@@ -93,19 +163,21 @@ pub fn ai_chat_overlay(
 
     let client_cfg = match AssistantConfig::load() {
         Ok(c) => c,
+        Err(_) if !AssistantConfig::file_exists() => {
+            return setup_screen(
+                &mut term,
+                NOT_SET_UP,
+                "Open AI settings to choose a provider",
+            );
+        }
         Err(e) => {
-            // Show error briefly and exit
-            term.render(&[
-                Change::CursorPosition {
-                    x: Position::Absolute(0),
-                    y: Position::Absolute(0),
-                },
-                Change::Text(format!("Kaku AI: {}", e)),
-            ])?;
-            std::thread::sleep(Duration::from_secs(3));
-            return Ok(());
+            let detail = format!("{e:#}");
+            return setup_screen(&mut term, "Kaku AI could not read its settings", &detail);
         }
     };
+    if let Some(problem) = client_cfg.setup_problem() {
+        return setup_screen(&mut term, NOT_SET_UP, &problem);
+    }
 
     let chat_model = client_cfg.chat_model.clone();
     let chat_model_choices = client_cfg.chat_model_choices.clone();
