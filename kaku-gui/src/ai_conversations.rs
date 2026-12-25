@@ -12,6 +12,7 @@
 
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 const MAX_CONVERSATIONS: usize = 100;
 
@@ -80,7 +81,18 @@ struct ConversationFile {
 
 // ── Path helpers ──────────────────────────────────────────────────────────────
 
+#[cfg(test)]
+thread_local! {
+    /// Keeps tests out of the user's real conversations.
+    pub(crate) static TEST_DIR: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub(crate) fn conversations_dir() -> Result<PathBuf> {
+    #[cfg(test)]
+    if let Some(dir) = TEST_DIR.with(|dir| dir.borrow().clone()) {
+        return Ok(dir);
+    }
     let user_config_path = config::user_config_path();
     let config_dir = user_config_path
         .parent()
@@ -172,7 +184,7 @@ fn evict_excess(idx: &mut IndexFile, dir: &Path) {
             .conversations
             .iter()
             .enumerate()
-            .filter(|(_, e)| Some(&e.id) != active_id.as_ref())
+            .filter(|(_, e)| Some(&e.id) != active_id.as_ref() && !is_open(&e.id))
             .min_by_key(|(_, e)| e.updated_at)
             .map(|(i, _)| i);
         match oldest_pos {
@@ -186,7 +198,82 @@ fn evict_excess(idx: &mut IndexFile, dir: &Path) {
     }
 }
 
+// ── Open conversations ────────────────────────────────────────────────────────
+
+/// Conversations shown by a chat in this process.
+static OPEN_CONVERSATIONS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn is_open(id: &str) -> bool {
+    OPEN_CONVERSATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|open| open == id)
+}
+
+/// Holds a conversation for one chat until dropped. Every save writes the whole
+/// message list, so two chats on one conversation would erase each other's
+/// messages. The default value names no conversation.
+#[derive(Default)]
+pub struct OpenConversation(String);
+
+impl OpenConversation {
+    /// `None` when another chat in this process already shows `id`.
+    pub fn claim(id: &str) -> Option<Self> {
+        let mut open = OPEN_CONVERSATIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if open.iter().any(|other| other == id) {
+            return None;
+        }
+        open.push(id.to_string());
+        Some(Self(id.to_string()))
+    }
+}
+
+impl std::ops::Deref for OpenConversation {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for OpenConversation {
+    fn drop(&mut self) {
+        OPEN_CONVERSATIONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|open| *open != self.0);
+    }
+}
+
 // ── Public API ────────────────────────────────────────────────────────────────
+
+/// Open the active conversation for a chat, or one of its own when another chat
+/// already shows the active one.
+pub fn open_active() -> Result<(OpenConversation, Vec<PersistedMessage>)> {
+    let (id, messages) = ensure_active()?;
+    if let Some(open) = OpenConversation::claim(&id) {
+        return Ok((open, messages));
+    }
+    // Reuse a conversation nobody wrote in, so reopening chats does not fill
+    // the capped history with empty entries.
+    for meta in load_index().iter().filter(|meta| meta.message_count == 0) {
+        if let Some(open) = OpenConversation::claim(&meta.id) {
+            if switch_active(&meta.id).is_ok_and(|messages| messages.is_empty()) {
+                return Ok((open, vec![]));
+            }
+        }
+    }
+    Ok((open_new()?, vec![]))
+}
+
+/// Start a new active conversation and open it.
+pub fn open_new() -> Result<OpenConversation> {
+    let id = generate_id();
+    // Claimed before it becomes the active one, so no other chat can take it.
+    let open = OpenConversation::claim(&id).context("new conversation id is already in use")?;
+    create_active(&id)?;
+    Ok(open)
+}
 
 /// Load all conversation metadata. Caller may filter out the active_id entry
 /// when building the /resume picker list.
@@ -278,29 +365,33 @@ pub fn save_active_messages(active_id: &str, messages: &[PersistedMessage]) -> R
 /// The old active stays in the index (its summary is updated asynchronously).
 /// Returns the new `active_id`.
 pub fn start_new_active() -> Result<String> {
+    let new_id = generate_id();
+    create_active(&new_id)?;
+    Ok(new_id)
+}
+
+fn create_active(new_id: &str) -> Result<()> {
     let dir = conversations_dir()?;
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
 
-    let new_id = generate_id();
-    write_conversation_to(&dir, &new_id, "…", &[])?;
+    write_conversation_to(&dir, new_id, "…", &[])?;
 
     let mut idx = load_index_from(&dir);
     let now = unix_now();
     idx.conversations.insert(
         0,
         ConversationMeta {
-            id: new_id.clone(),
+            id: new_id.to_string(),
             summary: "…".to_string(),
             created_at: now,
             updated_at: now,
             message_count: 0,
         },
     );
-    idx.active_id = Some(new_id.clone());
+    idx.active_id = Some(new_id.to_string());
     idx.version = 1;
     evict_excess(&mut idx, &dir);
-    save_index_to(&idx, &dir)?;
-    Ok(new_id)
+    save_index_to(&idx, &dir)
 }
 
 /// Switch the active conversation to `target_id` (for /resume).
@@ -464,6 +555,59 @@ fn unix_now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn message(content: &str) -> PersistedMessage {
+        PersistedMessage {
+            role: "user".into(),
+            content: content.into(),
+            reasoning_content: String::new(),
+            responses_items: vec![],
+            attachments: vec![],
+            round_id: 0,
+        }
+    }
+
+    #[test]
+    fn a_second_open_chat_keeps_the_first_ones_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        TEST_DIR.with(|d| *d.borrow_mut() = Some(dir.path().to_path_buf()));
+
+        let (first, _) = open_active().unwrap();
+        let (second, messages) = open_active().unwrap();
+        assert!(messages.is_empty());
+        assert_ne!(*first, *second);
+        save_active_messages(&first, &[message("first")]).unwrap();
+        save_active_messages(&second, &[message("second")]).unwrap();
+        let saved = load_conversation_from(dir.path(), &first).unwrap();
+        assert_eq!(saved[0].content, "first");
+
+        // Resuming cannot take a conversation that is still open elsewhere.
+        assert!(OpenConversation::claim(&first).is_none());
+
+        // Closing a chat releases its conversation for the next one.
+        let second_id = second.to_string();
+        drop(second);
+        let (reopened, messages) = open_active().unwrap();
+        assert_eq!(*reopened, *second_id);
+        assert_eq!(messages[0].content, "second");
+    }
+
+    #[test]
+    fn reopening_beside_another_chat_reuses_an_empty_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        TEST_DIR.with(|d| *d.borrow_mut() = Some(dir.path().to_path_buf()));
+
+        let (mut one, _) = open_active().unwrap();
+        let (mut two, _) = open_active().unwrap();
+        for _ in 0..3 {
+            drop(std::mem::take(&mut one));
+            one = open_active().unwrap().0;
+            drop(std::mem::take(&mut two));
+            two = open_active().unwrap().0;
+        }
+        assert_ne!(*one, *two);
+        assert_eq!(load_index().len(), 2);
+    }
 
     #[test]
     fn index_round_trip_with_active_id() {

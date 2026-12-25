@@ -444,6 +444,15 @@ pub(crate) fn segments_to_plain(segments: &[InlineSpan]) -> String {
     s
 }
 
+/// A raw tab would move the cursor by an amount the width math cannot see.
+fn expand_tab(grapheme: &str) -> &str {
+    if grapheme == "\t" {
+        "    "
+    } else {
+        grapheme
+    }
+}
+
 /// Word-wrap a list of styled spans into one or more wrapped lines. Preserves
 /// span boundaries: a wrapped line contains a subset of the input spans, split
 /// at whitespace where possible. If a single token exceeds `width`, it stays
@@ -460,15 +469,15 @@ pub(crate) fn wrap_segments(segments: &[InlineSpan], width: usize) -> Vec<Vec<In
         for g in seg.text.graphemes(true) {
             let g_is_ws = g.chars().all(|c| c == ' ' || c == '\t');
             match buf_ws {
-                Some(prev) if prev == g_is_ws => buf.push_str(g),
+                Some(prev) if prev == g_is_ws => buf.push_str(expand_tab(g)),
                 Some(_) => {
                     let w = unicode_column_width(&buf, None);
                     tokens.push((std::mem::take(&mut buf), seg.style, w, buf_ws.unwrap()));
-                    buf.push_str(g);
+                    buf.push_str(expand_tab(g));
                     buf_ws = Some(g_is_ws);
                 }
                 None => {
-                    buf.push_str(g);
+                    buf.push_str(expand_tab(g));
                     buf_ws = Some(g_is_ws);
                 }
             }
@@ -484,8 +493,9 @@ pub(crate) fn wrap_segments(segments: &[InlineSpan], width: usize) -> Vec<Vec<In
     let mut current_w = 0usize;
 
     for (text, style, w, is_ws) in tokens {
-        // Skip leading whitespace on a fresh line.
-        if current_w == 0 && is_ws {
+        // Skip whitespace at a wrap point, but keep the indentation the text
+        // itself starts with.
+        if current_w == 0 && is_ws && !(lines.is_empty() && w < width) {
             continue;
         }
         if current_w + w > width && !current.is_empty() {

@@ -345,6 +345,31 @@ mod markdown_tests {
     }
 
     #[test]
+    fn resolve_input_attachments_keeps_lines_and_indentation() {
+        let code = "fix this\n\ndef f():\n    if x:\n        return  1";
+        let (text, attachments) = resolve_input_attachments(code, &test_context()).unwrap();
+        assert_eq!(text, code);
+        assert!(attachments.is_empty());
+
+        let (text, attachments) = resolve_input_attachments(
+            "@tab why @cwd\ndef f():\n    return  1 @cwd",
+            &test_context(),
+        )
+        .unwrap();
+        assert_eq!(text, "why\ndef f():\n    return  1");
+        assert_eq!(attachments.len(), 2);
+    }
+
+    #[test]
+    fn wrap_keeps_leading_indentation_and_expands_tabs() {
+        let lines = wrap_segments(&[plain("    alpha beta")], 10);
+        let lines: Vec<_> = lines.iter().map(|l| segments_to_plain(l)).collect();
+        assert_eq!(lines, ["    alpha ", "beta"]);
+        let lines = wrap_segments(&[plain("\tx")], 10);
+        assert_eq!(segments_to_plain(&lines[0]), "    x");
+    }
+
+    #[test]
     fn resolve_input_attachments_requires_question_after_tokens() {
         let err = resolve_input_attachments("@cwd @tab", &test_context()).unwrap_err();
         assert!(err.contains("Add a question"));
@@ -882,6 +907,8 @@ mod undo_tests {
 mod interaction_tests {
     use super::super::state::App;
     use super::super::*;
+    use crate::ai_chat_engine::StreamMsg;
+    use crate::ai_conversations::{self, OpenConversation};
     use std::collections::{HashMap, VecDeque};
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
@@ -896,7 +923,7 @@ mod interaction_tests {
         let model_index = 0;
         let model_fetch = ModelFetch::Loaded;
         let model_fetch_rx = None;
-        let active_id = String::new();
+        let active_id = Default::default();
         let onboarding_pending = false;
         let client = AiClient::new(AssistantConfig {
             api_key: String::new(),
@@ -964,6 +991,88 @@ mod interaction_tests {
             next_assistant_is_context: false,
             show_thinking: false,
         }
+    }
+
+    #[test]
+    fn a_submitted_message_keeps_its_lines_and_indentation() {
+        let mut app = app();
+        app.input = "\n    if x:\n        y()\n".into();
+        app.submit();
+        assert_eq!(app.messages[0].content, "    if x:\n        y()");
+        app.rebuild_display_cache();
+        let shown: Vec<_> = app
+            .display_lines()
+            .iter()
+            .filter_map(|line| match line {
+                DisplayLine::Text { segments, .. } => Some(segments_to_plain(segments)),
+                _ => None,
+            })
+            .collect();
+        assert!(shown.contains(&"        y()".to_string()), "{:?}", shown);
+    }
+
+    #[test]
+    fn stopping_a_side_question_leaves_the_next_one_normal() {
+        let mut app = app();
+        app.submit_btw("quick aside".into());
+        assert!(app.stream_is_transient && app.next_assistant_is_context);
+        app.cancel_stream();
+        assert!(!app.stream_is_transient);
+        assert!(!app.next_assistant_is_context);
+    }
+
+    #[test]
+    fn starting_a_new_conversation_saves_a_stopped_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        ai_conversations::TEST_DIR.with(|d| *d.borrow_mut() = Some(dir.path().to_path_buf()));
+        let mut app = app();
+        app.active_id = ai_conversations::open_new().unwrap();
+        let old = app.active_id.to_string();
+        app.is_streaming = true;
+        app.messages.push(Message::user_text("question", vec![]));
+        app.messages
+            .push(Message::text(Role::Assistant, "partial", false, false));
+        app.cancel_stream();
+        app.start_new_conversation();
+        assert_ne!(*app.active_id, *old);
+        let saved = ai_conversations::switch_active(&old).unwrap();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[1].content, "partial");
+    }
+
+    #[test]
+    fn an_approval_the_agent_gave_up_on_closes() {
+        let mut app = app();
+        app.is_streaming = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.token_rx = Some(rx);
+        let request = |name: &str| {
+            let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(0);
+            tx.send(StreamMsg::ApprovalRequired {
+                summary: name.into(),
+                reply_tx,
+            })
+            .unwrap();
+            reply_rx
+        };
+        let _first = request("first");
+        app.drain_tokens();
+        app.drain_tokens();
+        assert!(app.pending_approval.is_some());
+
+        tx.send(StreamMsg::ToolFailed {
+            error: "Approval timed out; operation cancelled.".into(),
+        })
+        .unwrap();
+        assert!(app.drain_tokens());
+        assert!(app.pending_approval.is_none());
+
+        let _second = request("second");
+        app.drain_tokens();
+        assert_eq!(app.pending_approval.as_ref().unwrap().0, "second");
+        drop(tx);
+        app.drain_tokens();
+        assert!(app.pending_approval.is_none());
     }
 
     #[test]
@@ -1161,17 +1270,17 @@ mod interaction_tests {
     #[test]
     fn conversation_drafts_restore_cursor_without_crossing_undo_history() {
         let mut app = app();
-        app.active_id = "one".into();
+        app.active_id = OpenConversation::claim("one").unwrap();
         app.input = "中文 draft".into();
         app.input_cursor = 2;
         app.remember_draft();
-        app.active_id = "two".into();
+        app.active_id = OpenConversation::claim("two").unwrap();
         app.restore_draft();
         assert!(app.input.is_empty());
         app.input = "second".into();
         app.input_cursor = 3;
         app.remember_draft();
-        app.active_id = "one".into();
+        app.active_id = OpenConversation::claim("one").unwrap();
         app.restore_draft();
         assert_eq!(app.input, "中文 draft");
         assert_eq!(app.input_cursor, 2);

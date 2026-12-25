@@ -144,14 +144,26 @@ pub(super) fn push_waza_instruction(
     }
 }
 
+/// Drop blank lines around a message but keep its first line's indentation.
+fn trim_message(text: &str) -> &str {
+    text.trim_end().trim_start_matches('\n')
+}
+
 pub(super) fn resolve_input_attachments(
     text: &str,
     context: &TerminalContext,
 ) -> Result<(String, Vec<MessageAttachment>), String> {
-    let mut cleaned_tokens: Vec<String> = Vec::new();
+    let mut cleaned = String::with_capacity(text.len());
     let mut requested: Vec<AttachmentOption> = Vec::new();
+    let mut rest = text;
 
-    for token in text.split_whitespace() {
+    // Cut only the attachment tokens: the rest may be pasted code or logs whose
+    // line breaks and indentation matter.
+    while let Some(start) = rest.find(|c: char| !c.is_whitespace()) {
+        let (gap, tail) = rest.split_at(start);
+        let (token, after) = tail.split_at(tail.find(char::is_whitespace).unwrap_or(tail.len()));
+        cleaned.push_str(gap);
+        rest = after;
         if let Some(option) = attachment_option_by_label(token) {
             if !requested
                 .iter()
@@ -159,13 +171,22 @@ pub(super) fn resolve_input_attachments(
             {
                 requested.push(option);
             }
+            // Take one neighbouring space along with the token.
+            if let Some(after) = rest.strip_prefix(' ') {
+                rest = after;
+            } else if cleaned.ends_with(' ') {
+                cleaned.pop();
+            }
         } else {
-            cleaned_tokens.push(token.to_string());
+            cleaned.push_str(token);
         }
     }
 
-    let cleaned = cleaned_tokens.join(" ").trim().to_string();
-    if !requested.is_empty() && cleaned.is_empty() {
+    if requested.is_empty() {
+        return Ok((text.to_string(), Vec::new()));
+    }
+    let cleaned = trim_message(&cleaned).to_string();
+    if cleaned.is_empty() {
         return Err("Add a question after the attachment token.".to_string());
     }
 
@@ -761,8 +782,8 @@ pub(crate) struct App {
     /// Pending approval request from the agent: (summary string, response sender).
     /// When Some, the UI blocks the agent thread until the user allows or denies.
     pub(crate) pending_approval: Option<(String, std::sync::mpsc::SyncSender<bool>)>,
-    /// ID of the current active conversation in ai_conversations/.
-    pub(crate) active_id: String,
+    /// This chat's conversation in ai_conversations/, held until the chat closes.
+    pub(crate) active_id: ai_conversations::OpenConversation,
     pub(crate) attachment_picker_index: usize,
     /// Current braille spinner frame index (0-9).
     pub(crate) spinner_frame: usize,
@@ -854,14 +875,14 @@ impl App {
 
         // Ensure there is an active conversation and load its messages.
         // If that fails, try to create a fresh one so the session can still be persisted.
-        let (active_id, history) = ai_conversations::ensure_active()
+        let (active_id, history) = ai_conversations::open_active()
             .or_else(|e| {
                 log::warn!("Failed to load active conversation ({e}), creating new one");
-                ai_conversations::start_new_active().map(|id| (id, vec![]))
+                ai_conversations::open_new().map(|id| (id, vec![]))
             })
             .unwrap_or_else(|e| {
                 log::warn!("Failed to create active conversation: {e}");
-                (String::new(), vec![])
+                (Default::default(), vec![])
             });
         let mut messages: Vec<Message> = history
             .into_iter()
@@ -1553,7 +1574,7 @@ impl App {
 
     pub(crate) fn remember_draft(&mut self) {
         self.drafts.insert(
-            self.active_id.clone(),
+            self.active_id.to_string(),
             InputSnapshot {
                 input: self.input.clone(),
                 cursor: self.input_cursor,
@@ -1567,7 +1588,7 @@ impl App {
         self.drag_origin = None;
         self.focused_control = None;
         self.pressed_control = None;
-        let draft = self.drafts.remove(&self.active_id);
+        let draft = self.drafts.remove(&*self.active_id);
         self.input = draft.as_ref().map(|d| d.input.clone()).unwrap_or_default();
         self.input_cursor = draft
             .map(|d| d.cursor)
@@ -1682,7 +1703,7 @@ impl App {
                     return;
                 }
             },
-            None => raw_input.clone(),
+            None => trim_message(&self.input).to_string(),
         };
 
         let (text, attachments) = match resolve_input_attachments(&input_for_message, &self.context)
@@ -1724,7 +1745,7 @@ impl App {
         let model = self.current_model();
         let initial_messages = self.build_api_messages(active_waza_skill);
         let cwd = self.context.cwd.clone();
-        let conv_id = self.active_id.clone();
+        let conv_id = self.active_id.to_string();
         let transient = self.stream_is_transient;
         // Tools execute on this machine; inside an ssh session the pane cwd
         // belongs to the remote host, so running them locally would target
@@ -1816,7 +1837,17 @@ impl App {
         // and queuing token graphemes for paced delivery.
         if let Some(rx) = &self.token_rx {
             loop {
-                match rx.try_recv() {
+                let received = rx.try_recv();
+                // The agent waits while a request is unanswered, so anything it
+                // sends means it gave up on that request (timeout) or is gone.
+                if !matches!(received, Err(mpsc::TryRecvError::Empty))
+                    && self.pending_approval.take().is_some()
+                {
+                    self.pressed_control = None;
+                    self.focused_control = None;
+                    changed = true;
+                }
+                match received {
                     Ok(StreamMsg::AssistantStart) => {
                         let is_ctx = self.next_assistant_is_context;
                         self.next_assistant_is_context = false;
@@ -2060,6 +2091,9 @@ impl App {
         self.cancel_flag.store(true, Ordering::Relaxed);
         self.token_rx = None;
         self.is_streaming = false;
+        // A stopped /btw must not make the next question a side question too.
+        self.stream_is_transient = false;
+        self.next_assistant_is_context = false;
         self.grapheme_queue.clear();
         self.stream_pending_done = false;
         self.stream_pending_err = None;
@@ -2133,9 +2167,11 @@ impl App {
             self.display_lines_dirty = true;
             return;
         }
+        // A stopped answer has not been saved yet.
+        self.save_history();
         // Spawn async summary generation for the outgoing active_id.
         let client = self.client.clone();
-        let old_id = self.active_id.clone();
+        let old_id = self.active_id.to_string();
         let msgs_clone = msgs.clone();
         crate::thread_util::spawn_with_pool(move || {
             if let Ok(summary) = crate::ai_chat_engine::generate_summary(&client, &msgs_clone) {
@@ -2146,7 +2182,7 @@ impl App {
                 }
             }
         });
-        match ai_conversations::start_new_active() {
+        match ai_conversations::open_new() {
             Ok(new_id) => self.active_id = new_id,
             Err(e) => log::warn!("Failed to start new active conversation: {e}"),
         }
@@ -2398,7 +2434,7 @@ impl App {
         let client = self.client.clone();
         let model = self.current_model();
         let cwd = self.context.cwd.clone();
-        let conv_id = self.active_id.clone();
+        let conv_id = self.active_id.to_string();
 
         crate::thread_util::spawn_with_pool(move || {
             crate::ai_chat_engine::run_agent(
@@ -2424,8 +2460,10 @@ impl App {
     /// Load the conversation index and enter picker mode (showing all except the active).
     pub(crate) fn enter_resume_picker(&mut self) {
         let all = ai_conversations::load_index();
-        let items: Vec<ai_conversations::ConversationMeta> =
-            all.into_iter().filter(|m| m.id != self.active_id).collect();
+        let items: Vec<ai_conversations::ConversationMeta> = all
+            .into_iter()
+            .filter(|m| *m.id != *self.active_id)
+            .collect();
         if items.is_empty() {
             self.display_lines_dirty = true;
             self.messages.push(Message::text(
@@ -2450,6 +2488,10 @@ impl App {
         };
         let Some(meta) = items.get(idx) else { return };
         let meta = meta.clone();
+        let Some(opened) = ai_conversations::OpenConversation::claim(&meta.id) else {
+            self.push_info("That conversation is open in another chat.");
+            return;
+        };
         self.remember_draft();
         self.save_history();
 
@@ -2457,7 +2499,7 @@ impl App {
         let current = self.collect_persisted_messages();
         if !current.is_empty() {
             let client = self.client.clone();
-            let old_id = self.active_id.clone();
+            let old_id = self.active_id.to_string();
             let msgs_clone = current.clone();
             crate::thread_util::spawn_with_pool(move || {
                 if let Ok(summary) = crate::ai_chat_engine::generate_summary(&client, &msgs_clone) {
@@ -2471,7 +2513,7 @@ impl App {
         // Switch active to the selected conversation.
         match ai_conversations::switch_active(&meta.id) {
             Ok(loaded) => {
-                self.active_id = meta.id.clone();
+                self.active_id = opened;
                 self.restore_draft();
                 self.messages.clear();
                 let restored: Vec<Message> = loaded
