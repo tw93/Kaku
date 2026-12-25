@@ -198,6 +198,10 @@ mod imp {
             None => (LATEST_ZIP_URL, LATEST_SHA_URL),
         };
 
+        // Name an unwritable folder before the download, not after it.
+        let target_app = resolve_target_app_path().context("resolve installed Kaku.app path")?;
+        ensure_can_write_target(&target_app)?;
+
         let update_root = config::DATA_DIR.join("updates");
         config::create_user_owned_dirs(&update_root).context("create updates directory")?;
 
@@ -257,9 +261,6 @@ mod imp {
 
         verify_app_signature(&new_app_path)
             .context("downloaded update failed code-signature verification; refusing to install")?;
-
-        let target_app = resolve_target_app_path().context("resolve installed Kaku.app path")?;
-        ensure_can_write_target(&target_app)?;
 
         let helper_script = update_root.join(format!("apply-update-{}.sh", now));
         write_helper_script(&helper_script).context("write update helper script")?;

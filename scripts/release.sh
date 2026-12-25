@@ -374,7 +374,11 @@ check_build_commit() {
     built=$(cat "$OUT_DIR/.build-commit" 2>/dev/null || true)
     expected=$(git rev-parse -q --verify "refs/tags/V${version}^{commit}" || git rev-parse HEAD)
     if [[ "$built" != "$expected" ]]; then
-        die "$OUT_DIR/Kaku.dmg was built from ${built:-an unknown commit}, but V${version} is $expected. Rebuild it."
+        die "$OUT_DIR/Kaku.dmg was built from ${built:-an unknown commit}, but V${version} is $expected."
+    fi
+    # Notarizing signs off on Kaku.app too, which an --app-only build replaces.
+    if [[ "$SKIP_NOTARIZE" -eq 0 && "$(cat "$OUT_DIR/.app-commit" 2>/dev/null || true)" != "$expected" ]]; then
+        die "$OUT_DIR/Kaku.app was rebuilt after the DMG. Run a full build."
     fi
 }
 

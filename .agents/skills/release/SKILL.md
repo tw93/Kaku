@@ -21,7 +21,7 @@ KAKU_ASC_API_KEY_PATH=/dev/null ./scripts/release.sh          # known rcodesign 
 ./scripts/nightly.sh                                        # rolling Nightly DMG for fixes already on main
 ```
 
-`release.sh` must run on `main`, with a clean tree, in sync with `origin/main`. `nightly.sh` has no branch or clean-tree gate; it only refuses to publish when HEAD is not yet on `tw93/Kaku`. Both auto-detect the signing identity and read notarization creds from the login keychain.
+`release.sh` must run on `main`, with a clean tree, in sync with `origin/main`. `nightly.sh` has no branch gate; it refuses a dirty tree and a commit that is not yet on `tw93/Kaku`. `build.sh` records the commit in `dist/.build-commit`, and both scripts refuse artifacts whose record is not the commit they name. Both auto-detect the signing identity and read notarization creds from the login keychain.
 
 The `KAKU_ASC_API_KEY_PATH=/dev/null` prefix selects notarytool before submission for a known non-network compatibility issue. Do not switch backends or disable S3 acceleration to bypass a network failure. Submission and timestamp failures allow one retry on the same route; if it fails again, stop, diagnose read-only, and wait for the maintainer to resolve the network before resuming. A stored profile name does not prove that its notarytool login exists; verify the profile or use the API-key recovery below.
 
