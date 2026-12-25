@@ -1052,7 +1052,9 @@ impl Engine {
         };
 
         let (tx, rx) = std::sync::mpsc::channel();
-        self.cancel_flag.store(false, Ordering::Relaxed);
+        // A flag of its own, so a turn cancelled just before this one still
+        // sees the cancel instead of running on.
+        self.cancel_flag = Arc::new(AtomicBool::new(false));
         let cancel = Arc::clone(&self.cancel_flag);
         let client = self.client.clone();
         let model = self.model.clone();
