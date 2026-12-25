@@ -366,6 +366,18 @@ notarize_release() {
     ./scripts/notarize.sh
 }
 
+# The artifacts must come from the commit being released: a Nightly uses the same
+# dist/Kaku.dmg, and HEAD can move during a long build.
+check_build_commit() {
+    local version="$1"
+    local built expected
+    built=$(cat "$OUT_DIR/.build-commit" 2>/dev/null || true)
+    expected=$(git rev-parse -q --verify "refs/tags/V${version}^{commit}" || git rev-parse HEAD)
+    if [[ "$built" != "$expected" ]]; then
+        die "$OUT_DIR/Kaku.dmg was built from ${built:-an unknown commit}, but V${version} is $expected. Rebuild it."
+    fi
+}
+
 # Create and push git tag
 create_tag() {
     local version="$1"
@@ -644,6 +656,7 @@ main() {
         if [[ ! -f "$OUT_DIR/Kaku.dmg" ]]; then
             die "Resume requires prior build; $OUT_DIR/Kaku.dmg not found."
         fi
+        check_build_commit "$version"
         detect_signing_identity
     fi
 
@@ -655,6 +668,7 @@ main() {
     fi
 
     if [[ "$SKIP_UPLOAD" -eq 0 ]]; then
+        check_build_commit "$version"
         time_stage "tag" create_tag "$version"
         time_stage "upload" create_github_release "$version"
     else

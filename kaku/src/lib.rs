@@ -43,7 +43,7 @@ mod update;
 mod utils;
 
 #[cfg(target_os = "macos")]
-pub use update::verify_app_signature;
+pub use update::{ensure_can_write_target, verify_app_signature};
 
 #[derive(Debug, Parser)]
 #[command(

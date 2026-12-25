@@ -118,6 +118,10 @@ if [[ "$UPLOAD_ONLY" -eq 0 ]]; then
 fi
 
 [[ -f "$DMG_PATH" ]] || die "$DMG_PATH not found. Run without --upload-only to build it."
+# Name the commit the DMG was built from, which is not HEAD once main moved on.
+FULL_SHA=$(cat "$OUT_DIR/.build-commit" 2>/dev/null || true)
+[[ -n "$FULL_SHA" ]] || die "$DMG_PATH does not record its commit. Run without --upload-only to build it."
+SHORT_SHA=$(git rev-parse --short "$FULL_SHA")
 
 # Rename for download clarity; cp preserves the stapled notarization ticket.
 cp -f "$DMG_PATH" "$DMG_ASSET_PATH"

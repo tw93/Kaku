@@ -23,6 +23,12 @@ pub fn verify_app_signature(app_path: &std::path::Path) -> anyhow::Result<()> {
     imp::verify_app_signature(app_path)
 }
 
+/// Refuse an install folder this user cannot write, before anything is staged.
+#[cfg(target_os = "macos")]
+pub fn ensure_can_write_target(target_app: &std::path::Path) -> anyhow::Result<()> {
+    imp::ensure_can_write_target(target_app)
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use super::*;
@@ -718,7 +724,7 @@ mod imp {
         bail!("cannot locate installed Kaku.app; run this from installed Kaku")
     }
 
-    fn ensure_can_write_target(target_app: &Path) -> anyhow::Result<()> {
+    pub(super) fn ensure_can_write_target(target_app: &Path) -> anyhow::Result<()> {
         let parent = target_app
             .parent()
             .ok_or_else(|| anyhow!("invalid app path: {}", target_app.display()))?;

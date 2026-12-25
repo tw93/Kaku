@@ -569,7 +569,10 @@ pub fn restart_to_update() {
     // been staged by a version that only compared the checksum. It takes
     // seconds, so it runs off the main thread.
     crate::thread_util::spawn_with_pool(move || {
-        let verified = kaku::verify_app_signature(&new_app);
+        // An unwritable folder would only fail in the helper, where nothing can
+        // tell the user; the manual update names the folder.
+        let verified = kaku::ensure_can_write_target(&target_app)
+            .and_then(|()| kaku::verify_app_signature(&new_app));
         promise::spawn::spawn_into_main_thread(async move {
             match verified {
                 Ok(()) => replace_with_staged_update(info, target_app, new_app),

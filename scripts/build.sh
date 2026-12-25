@@ -240,6 +240,11 @@ lipo -info "$BIN_DIR/kaku-gui"
 echo "[2/7] Preparing app bundle..."
 rm -rf "$APP_BUNDLE_OUT"
 mkdir -p "$OUT_DIR"
+# Which commit the artifacts come from, so a resumed release or Nightly never
+# publishes another build's DMG. Written only once the DMG is complete.
+BUILD_COMMIT_FILE="$OUT_DIR/.build-commit"
+rm -f "$BUILD_COMMIT_FILE"
+BUILD_COMMIT="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)"
 cp -R "$APP_BUNDLE_SRC" "$APP_BUNDLE_OUT"
 
 mkdir -p "$APP_BUNDLE_OUT/Contents/MacOS"
@@ -568,6 +573,7 @@ fi
 rm -rf "$STAGING_DIR" "$TEMP_DMG_PATH"
 
 echo "DMG created: $DMG_PATH"
+printf '%s\n' "$BUILD_COMMIT" >"$BUILD_COMMIT_FILE"
 
 echo "Done: $APP_BUNDLE_OUT"
 if [[ "$OPEN_APP" == "1" ]]; then
