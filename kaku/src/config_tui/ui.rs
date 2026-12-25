@@ -198,6 +198,14 @@ fn render_header(frame: &mut ratatui::Frame, area: Rect) {
     frame.render_widget(Paragraph::new(vec![line, Line::from("")]), area);
 }
 
+// A TUI can show the host terminal's glyphs, never an uncommitted family.
+fn append_font_sample(line: &mut Line<'_>, width: u16) {
+    const SAMPLE: &str = "  Current terminal  0O 1lI != =>";
+    if line.width() + SAMPLE.len() <= usize::from(width) {
+        line.push_span(Span::styled(SAMPLE, Style::default().fg(muted())));
+    }
+}
+
 fn render_fields(frame: &mut ratatui::Frame, area: Rect, app: &App) {
     let area = area.inner(Margin::new(0, 0));
     let mut items: Vec<ListItem> = Vec::new();
@@ -284,6 +292,10 @@ fn render_fields(frame: &mut ratatui::Frame, area: Rect, app: &App) {
             ),
             Span::styled(format!("{}{}", display_value, suffix), value_style),
         ]);
+
+        if is_selected && field.lua_key == "font" && app.mode == Mode::Normal {
+            append_font_sample(&mut line, area.width);
+        }
 
         if let Some(note) = override_note {
             line.push_span(Span::styled(note, Style::default().fg(muted())));
@@ -519,6 +531,17 @@ mod tests {
         MainLayoutMode, NORMAL_FOOTER_ACTIONS,
     };
     use crate::config_tui::Mode;
+
+    #[test]
+    fn font_sample_fits_without_truncating_the_font_name() {
+        let mut line = super::Line::from("等宽");
+        let width = 4 + "  Current terminal  0O 1lI != =>".len() as u16;
+        super::append_font_sample(&mut line, width - 1);
+        assert_eq!(line.width(), 4);
+        super::append_font_sample(&mut line, width);
+        assert_eq!(line.width(), usize::from(width));
+        assert!(line.to_string().contains("0O 1lI"));
+    }
 
     #[test]
     fn keeps_spacer_in_compact_layout() {
