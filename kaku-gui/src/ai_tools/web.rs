@@ -68,6 +68,12 @@ pub(super) fn run_fetch_script(
     if !run.status.is_some_and(|status| status.success()) {
         anyhow::bail!("fetch script failed: {}", run.stderr);
     }
+    if run.output_held {
+        anyhow::bail!("fetch script left a process running that still holds its output");
+    }
+    if run.total_bytes >= MAX_FETCH_SCRIPT_BYTES {
+        return Ok(format!("{}\n[truncated]", run.stdout));
+    }
     Ok(run.stdout)
 }
 

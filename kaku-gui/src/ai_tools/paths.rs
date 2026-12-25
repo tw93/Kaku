@@ -28,7 +28,8 @@ pub(crate) fn expand_user_prefix(s: &str) -> Option<PathBuf> {
     }
     for prefix in ["~/", "$HOME/", "${HOME}/"] {
         if let Some(rest) = s.strip_prefix(prefix) {
-            return Some(home.join(rest));
+            // A second slash would make `rest` absolute and discard the home.
+            return Some(home.join(rest.trim_start_matches('/')));
         }
     }
     None
@@ -73,6 +74,56 @@ pub(crate) fn reject_if_sensitive(path: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether a protected file sits anywhere below `root`, for commands that
+/// print whole trees. Dependency and build folders are skipped. A tree too
+/// large to check counts as holding one.
+pub(crate) fn tree_holds_protected_file(root: &Path, hidden: bool) -> bool {
+    const MAX_VISITED: usize = 50_000;
+
+    if !root.is_dir() {
+        return false;
+    }
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    if hidden
+        && blocked_locations().iter().any(|blocked| {
+            std::fs::canonicalize(blocked).is_ok_and(|blocked| blocked.starts_with(&root))
+        })
+    {
+        return true;
+    }
+    let mut visited = 0usize;
+    let mut pending = vec![root];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > MAX_VISITED {
+                return true;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') && !hidden {
+                continue;
+            }
+            if is_sensitive_filename(&name) || is_sensitive_directory_name(&name) {
+                return true;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_symlink() && reject_if_sensitive(&entry.path()).is_err() {
+                return true;
+            }
+            if kind.is_dir() && !matches!(name.as_ref(), ".git" | "node_modules" | "target") {
+                pending.push(entry.path());
+            }
+        }
+    }
+    false
 }
 
 fn blocked_locations() -> Vec<PathBuf> {

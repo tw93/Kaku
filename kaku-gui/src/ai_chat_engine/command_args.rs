@@ -149,6 +149,24 @@ fn header_is_harmless(header: &str) -> bool {
     !header.starts_with('@') && !header.to_ascii_lowercase().contains("method-override")
 }
 
+/// curl expands `{}` and `[]` in a URL and reads a list of them from `@file`,
+/// so only a literal web address or a plain host counts.
+fn url_is_web(url: &str) -> bool {
+    let url = url.to_ascii_lowercase();
+    if url.starts_with("http://") || url.starts_with("https://") {
+        return true;
+    }
+    let host = url.split(['/', '?', '#']).next().unwrap_or_default();
+    let (name, port) = host.split_once(':').unwrap_or((host, "80"));
+    !name.is_empty()
+        && !url.contains("://")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c))
+        && !port.is_empty()
+        && port.chars().all(|c| c.is_ascii_digit())
+}
+
 pub(super) fn curl_is_read_only(args: &[String]) -> bool {
     const SPEC: FlagSpec = FlagSpec {
         short: "#01234afgIijkLlNpqRSsv",
@@ -206,14 +224,6 @@ pub(super) fn curl_is_read_only(args: &[String]) -> bool {
     };
     let Some(parsed) = SPEC.parse(args) else {
         return false;
-    };
-    let url_is_web = |url: &str| {
-        let url = url.to_ascii_lowercase();
-        if url.contains("://") {
-            url.starts_with("http://") || url.starts_with("https://")
-        } else {
-            !url.starts_with("file:")
-        }
     };
     // `-w` can read its format from a file and redirect output into one.
     let format_is_plain = |format: &str| !format.starts_with('@') && !format.contains("output{");
@@ -282,15 +292,214 @@ pub(super) fn git_ref_listing(args: &[String]) -> bool {
 }
 
 /// Whether a read-only git subcommand is told to write a file or run a
-/// program. Git accepts any unambiguous abbreviation of a long option.
+/// program. Git accepts any unambiguous abbreviation of a long option. A `--`
+/// does not end the scan, since it can be the value of an earlier flag.
 pub(super) fn git_flag_writes_or_executes(subcommand: &str, args: &[String]) -> bool {
-    const UNSAFE: [&str; 3] = ["--output", "--ext-diff", "--open-files-in-pager"];
-    let options = args.split(|arg| arg == "--").next().unwrap_or_default();
-    (subcommand == "grep" && short_flag_present(options, &['O']))
-        || options.iter().any(|arg| {
+    const UNSAFE: [&str; 4] = [
+        "--output",
+        "--ext-diff",
+        "--open-files-in-pager",
+        "--no-index",
+    ];
+    (subcommand == "grep" && short_flag_present(args, &['O']))
+        || args.iter().any(|arg| {
             let name = arg.split('=').next().unwrap_or_default();
-            name.len() > 2 && UNSAFE.iter().any(|flag| flag.starts_with(name))
+            name.len() > 2
+                && UNSAFE
+                    .iter()
+                    .filter(|flag| subcommand == "grep" || **flag != "--no-index")
+                    .any(|flag| flag.starts_with(name))
         })
+}
+
+/// `args` follow `git config`. The read action has to come first: git takes a
+/// later `-l` or `--get` as a value or lets a write win.
+pub(super) fn git_config_reads(args: &[String]) -> bool {
+    const SCOPES: [&str; 6] = [
+        "--global",
+        "--local",
+        "--system",
+        "--worktree",
+        "--show-origin",
+        "--show-scope",
+    ];
+    let mut args = args
+        .iter()
+        .map(String::as_str)
+        .skip_while(|arg| SCOPES.contains(arg));
+    match args.next() {
+        Some("--list" | "-l" | "list") => args.next().is_none(),
+        Some("--get" | "--get-all" | "--get-regexp" | "--get-urlmatch" | "get") => {
+            args.all(|arg| !arg.starts_with('-'))
+        }
+        _ => false,
+    }
+}
+
+/// `args` follow `gh auth status`, which prints the token when asked to.
+pub(super) fn gh_auth_status_hides_token(args: &[String]) -> bool {
+    args.iter().all(|arg| {
+        !arg.starts_with('-') || matches!(arg.as_str(), "--active" | "-a" | "--hostname" | "-h")
+    })
+}
+
+/// Cargo subcommands that only read or build the current project.
+pub(super) fn cargo_is_routine(args: &[String]) -> bool {
+    const FLAGS_THAT_REACH_FURTHER: [&str; 9] = [
+        "--artifact-dir",
+        "--config",
+        "--fix",
+        "--lockfile-path",
+        "--manifest-path",
+        "--out-dir",
+        "--target-dir",
+        "-C",
+        "-Z",
+    ];
+    let args = match args.first().map(String::as_str) {
+        Some("+stable" | "+beta" | "+nightly") => &args[1..],
+        _ => args,
+    };
+    let Some(subcommand) = args.first() else {
+        return true;
+    };
+    matches!(
+        subcommand.as_str(),
+        "b" | "build"
+            | "c"
+            | "check"
+            | "clippy"
+            | "metadata"
+            | "t"
+            | "test"
+            | "tree"
+            | "help"
+            | "version"
+            | "--version"
+            | "-V"
+            | "--help"
+            | "--list"
+    ) && !args[1..].iter().take_while(|arg| *arg != "--").any(|arg| {
+        FLAGS_THAT_REACH_FURTHER
+            .iter()
+            .any(|flag| arg.starts_with(flag))
+    })
+}
+
+/// The usual build and test targets, without a way to name other commands.
+pub(super) fn make_is_routine(args: &[String]) -> bool {
+    args.iter().all(|arg| {
+        if let Some((name, value)) = arg.split_once('=') {
+            return match name {
+                "CC" | "CXX" => {
+                    matches!(value, "cc" | "c++" | "gcc" | "g++" | "clang" | "clang++")
+                }
+                "V" | "VERBOSE" => value.chars().all(|c| c.is_ascii_digit()),
+                _ => false,
+            };
+        }
+        let jobs = arg.strip_prefix("-j").unwrap_or(arg);
+        jobs.chars().all(|c| c.is_ascii_digit())
+            || matches!(
+                arg.as_str(),
+                "-s" | "-k"
+                    | "-n"
+                    | "-B"
+                    | "all"
+                    | "app"
+                    | "build"
+                    | "check"
+                    | "debug"
+                    | "fmt-check"
+                    | "help"
+                    | "lint"
+                    | "test"
+                    | "tests"
+            )
+    })
+}
+
+/// `ps -E` and the BSD `e` option print each process's environment.
+pub(super) fn ps_shows_environment(args: &[String]) -> bool {
+    args.iter().any(|arg| match arg.strip_prefix('-') {
+        Some(flags) => flags.contains('E'),
+        None => arg.contains('e') && arg.chars().all(|c| "aACcefhjlMmrSTuvwx".contains(c)),
+    })
+}
+
+/// jq reads the environment through `env` and `$ENV`.
+pub(super) fn jq_reads_environment(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        arg.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|word| word == "env" || word == "ENV")
+    })
+}
+
+pub(super) struct RecursiveRead {
+    pub roots: Vec<String>,
+    pub hidden: bool,
+}
+
+/// The directories a recursive `grep`, `rg` or `diff` would print from. When a
+/// flag may take the next word as its value, the current directory is added,
+/// because the split between pattern and paths is then a guess.
+pub(super) fn recursive_read(command: &str, args: &[String]) -> Option<RecursiveRead> {
+    let long = |names: &[&str]| {
+        args.iter()
+            .any(|arg| names.iter().any(|name| arg.starts_with(name)))
+    };
+    let hidden = match command {
+        "grep" if short_flag_present(args, &['r', 'R', 'd']) || long(&["--r", "--d"]) => true,
+        "diff" if short_flag_present(args, &['r']) || long(&["--r"]) => true,
+        "rg" => short_flag_present(args, &['u', '.']) || long(&["--hidden", "--unrestricted"]),
+        _ => return None,
+    };
+    let value_flags: &[char] = match command {
+        "grep" => &['A', 'B', 'C', 'D', 'd', 'e', 'f', 'm'],
+        "rg" => &[
+            'A', 'B', 'C', 'E', 'M', 'T', 'd', 'e', 'f', 'g', 'j', 'm', 'r', 't',
+        ],
+        _ => &[],
+    };
+    const LONG_WITHOUT_VALUE: [&str; 8] = [
+        "--count",
+        "--files-with-matches",
+        "--hidden",
+        "--ignore-case",
+        "--line-number",
+        "--no-heading",
+        "--recursive",
+        "--unrestricted",
+    ];
+    let mut guess = false;
+    let mut roots: Vec<String> = Vec::new();
+    let mut words = args.iter();
+    while let Some(arg) = words.next() {
+        if arg == "--" {
+            roots.extend(words.cloned());
+            break;
+        }
+        if arg.starts_with("--") {
+            guess |= !arg.contains('=') && !LONG_WITHOUT_VALUE.contains(&arg.as_str());
+        } else if arg.len() > 1 && arg.starts_with('-') {
+            guess |= arg.contains(value_flags);
+        } else {
+            roots.push(arg.clone());
+        }
+    }
+    if command != "diff" {
+        if guess {
+            roots.push(".".to_string());
+        } else {
+            if !roots.is_empty() {
+                roots.remove(0);
+            }
+            if roots.is_empty() {
+                roots.push(".".to_string());
+            }
+        }
+    }
+    Some(RecursiveRead { roots, hidden })
 }
 
 pub(super) fn sed_is_read_only(args: &[String]) -> bool {

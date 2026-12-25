@@ -395,6 +395,7 @@ pub(crate) fn run_agent(
     cancel: Arc<AtomicBool>,
     tx: Sender<StreamMsg>,
 ) {
+    let start_cwd = cwd.clone();
     // Local aliases so the body keeps reading naturally.
     const MAX_ROUNDS: usize = MAX_AGENT_ROUNDS;
     // Rounds to skip summarization after an attempt that couldn't fold (model
@@ -639,7 +640,9 @@ pub(crate) fn run_agent(
                 .map(|s| middle_truncate(s, 80))
                 .unwrap_or_default();
 
-            if let Some(summary) = approval::approval_summary_in_cwd(&tc.name, &args, &cwd) {
+            if let Some(summary) =
+                approval::approval_summary_in_cwd(&tc.name, &args, &cwd, &start_cwd)
+            {
                 const APPROVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
                 let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel::<bool>(0);
                 let _ = tx.send(StreamMsg::ApprovalRequired { summary, reply_tx });

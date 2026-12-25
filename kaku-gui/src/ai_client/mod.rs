@@ -573,6 +573,7 @@ impl AiClient {
             // Reasoning delta (DeepSeek et al. via dedicated field).
             if let Some(reasoning) = reasoning_delta_text(choice, delta) {
                 if !reasoning.is_empty() {
+                    saw_content = true;
                     on_reasoning(reasoning);
                 }
             }
@@ -963,7 +964,13 @@ fn provider_error_message(value: &serde_json::Value) -> Option<String> {
     let value = value.get(0).unwrap_or(value);
     let error = &value["error"];
     let has_error = match error {
-        serde_json::Value::Object(fields) => !fields.is_empty(),
+        // Some gateways send `{"code":0,"message":""}` with every chunk.
+        serde_json::Value::Object(fields) => fields.values().any(|field| match field {
+            serde_json::Value::Null => false,
+            serde_json::Value::String(text) => !text.trim().is_empty(),
+            serde_json::Value::Number(code) => code.as_f64() != Some(0.0),
+            _ => true,
+        }),
         serde_json::Value::String(text) => !text.is_empty(),
         serde_json::Value::Bool(flag) => *flag,
         _ => false,

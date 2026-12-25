@@ -655,7 +655,6 @@ mod markdown_tests {
             "addr2line -e /usr/bin/true 0x1000",
             "objdump -d /usr/bin/true",
             // syntax-check only interpreters (read-only)
-            "perl -c script.pl",
             "ruby -c script.rb",
             "node --check script.js",
             // piped safe commands
