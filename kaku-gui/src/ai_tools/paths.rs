@@ -76,51 +76,79 @@ pub(crate) fn reject_if_sensitive(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Which files a tree search reads.
+pub(crate) struct TreeScope {
+    pub hidden: bool,
+    /// Files that `.gitignore` and the like leave out.
+    pub ignored: bool,
+    /// Whether it goes into linked directories.
+    pub follow: bool,
+}
+
 /// Whether a protected file sits anywhere below `root`, for commands that
 /// print whole trees. Dependency and build folders are skipped. A tree too
 /// large to check counts as holding one.
-pub(crate) fn tree_holds_protected_file(root: &Path, hidden: bool) -> bool {
+pub(crate) fn tree_holds_protected_file(root: &Path, scope: &TreeScope) -> bool {
     const MAX_VISITED: usize = 50_000;
 
     if !root.is_dir() {
         return false;
     }
     let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    if hidden
-        && blocked_locations().iter().any(|blocked| {
-            std::fs::canonicalize(blocked).is_ok_and(|blocked| blocked.starts_with(&root))
+    let blocked: Vec<PathBuf> = blocked_locations()
+        .iter()
+        .filter_map(|path| std::fs::canonicalize(path).ok())
+        .collect();
+    let reaches_blocked = |dir: &Path| {
+        blocked.iter().any(|path| {
+            path.strip_prefix(dir).is_ok_and(|rest| {
+                scope.hidden
+                    || !rest
+                        .iter()
+                        .any(|part| part.to_string_lossy().starts_with('.'))
+            })
         })
-    {
+    };
+    if reaches_blocked(&root) {
         return true;
     }
-    let mut visited = 0usize;
-    let mut pending = vec![root];
-    while let Some(dir) = pending.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+    // The walker rg itself uses, so both agree on what is ignored.
+    let mut walk = ignore::WalkBuilder::new(&root);
+    if !scope.ignored {
+        walk.add_custom_ignore_filename(".rgignore");
+    }
+    let walk = walk
+        .standard_filters(!scope.ignored)
+        .hidden(!scope.hidden)
+        .follow_links(scope.follow)
+        .filter_entry(|entry| {
+            entry.depth() == 0
+                || !matches!(
+                    entry.file_name().to_str(),
+                    Some(".git" | "node_modules" | "target")
+                )
+        })
+        .build();
+    for (visited, entry) in walk.enumerate() {
+        if visited > MAX_VISITED {
+            return true;
+        }
+        let Ok(entry) = entry else {
             continue;
         };
-        for entry in entries.flatten() {
-            visited += 1;
-            if visited > MAX_VISITED {
-                return true;
-            }
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with('.') && !hidden {
-                continue;
-            }
-            if is_sensitive_filename(&name) || is_sensitive_directory_name(&name) {
-                return true;
-            }
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            if kind.is_symlink() && reject_if_sensitive(&entry.path()).is_err() {
-                return true;
-            }
-            if kind.is_dir() && !matches!(name.as_ref(), ".git" | "node_modules" | "target") {
-                pending.push(entry.path());
-            }
+        if entry.depth() == 0 {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy();
+        if is_sensitive_filename(&name) || is_sensitive_directory_name(&name) {
+            return true;
+        }
+        if entry.path_is_symlink()
+            && (reject_if_sensitive(entry.path()).is_err()
+                || (scope.follow
+                    && std::fs::canonicalize(entry.path()).is_ok_and(|dir| reaches_blocked(&dir))))
+        {
+            return true;
         }
     }
     false
@@ -176,6 +204,11 @@ fn is_sensitive_filename(name: &str) -> bool {
     // Dotenv files: `.env`, `.env.local`, `.env.production`, ...
     if lower == ".env" || lower.starts_with(".env.") {
         return true;
+    }
+
+    // The public CA list that Python and others ship.
+    if lower == "cacert.pem" {
+        return false;
     }
 
     // Private key material by extension.

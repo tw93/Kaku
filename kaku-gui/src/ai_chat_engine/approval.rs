@@ -278,11 +278,28 @@ fn add_cd_targets(args: &[String], cwds: &mut Vec<String>) -> bool {
         return false;
     }
     for dir in targets {
-        if !cwds.contains(&dir) {
-            cwds.push(dir);
+        // Shells drop `link/..` by name, the file system follows the link.
+        let by_name = without_dot_dots(&dir);
+        for dir in [dir, by_name] {
+            if !cwds.contains(&dir) {
+                cwds.push(dir);
+            }
         }
     }
     cwds.len() <= MAX_CWDS
+}
+
+fn without_dot_dots(dir: &str) -> String {
+    let mut path = PathBuf::new();
+    for component in Path::new(dir).components() {
+        match component {
+            std::path::Component::ParentDir if path.file_name().is_some() => {
+                path.pop();
+            }
+            component => path.push(component),
+        }
+    }
+    path.to_string_lossy().into_owned()
 }
 
 // Unquoted glob and brace characters are swapped for private-use code points
@@ -358,11 +375,10 @@ fn variables_are_harmless(words: &[String]) -> bool {
     words.iter().all(|word| {
         !word.contains(VARIABLE)
             || (words[0] == "echo"
-                && word
-                    .split(VARIABLE)
-                    .skip(1)
-                    .step_by(2)
-                    .all(|name| HARMLESS_VARIABLES.contains(&name)))
+                && word.split(VARIABLE).skip(1).step_by(2).all(|name| {
+                    // `$5` in a price is an unset script argument.
+                    HARMLESS_VARIABLES.contains(&name) || name.chars().all(|c| c.is_ascii_digit())
+                }))
     })
 }
 
@@ -444,14 +460,21 @@ const PLAIN_READERS: &[&str] = &[
 ];
 
 /// A glob expands to file names, and a file can be named like a flag, a script
-/// or a second operand. Past the first `/` it can only be a path.
+/// or a second operand. Past the first `/` it can only be a path. The argument
+/// checks read a brace group unexpanded, so for other commands it asks.
 fn globs_can_change_command(words: &[String]) -> bool {
     if PLAIN_READERS.contains(&words[0].as_str()) {
         return false;
     }
+    // These take any number of files, so a name that cannot be a flag is safe.
+    let takes_files = matches!(words[0].as_str(), "rg" | "sort" | "find" | "tree" | "file");
     words[1..].iter().any(|word| {
-        word.find(GLOB_MARKS)
-            .is_some_and(|glob| words[0] == "uniq" || !word[..glob].contains('/'))
+        word.contains(BRACE_OPEN)
+            || word.find(GLOB_MARKS).is_some_and(|glob| {
+                let fixed = &word[..glob];
+                let named = takes_files && !fixed.is_empty() && !fixed.starts_with('-');
+                words[0] == "uniq" || (!fixed.contains('/') && !named)
+            })
     })
 }
 
@@ -475,7 +498,7 @@ fn recursive_read_reaches_secrets(words: &[String], cwds: &[String]) -> bool {
     }
     roots
         .iter()
-        .any(|root| paths::tree_holds_protected_file(root, read.hidden))
+        .any(|root| paths::tree_holds_protected_file(root, &read.scope))
 }
 
 /// Splits a shell command on sequencing operators so each segment can be
@@ -538,6 +561,8 @@ fn split_shell_segments(command: &str) -> Option<Vec<String>> {
             let ends_name = chars.peek().is_none_or(|c| " \t/\"|&;<>".contains(*c));
             if name == "HOME" && starts_word && ends_name {
                 current.push('~');
+            } else if name == "PWD" && in_double && starts_word && ends_name {
+                current.push('.');
             } else {
                 current.push(VARIABLE);
                 current.push_str(&name);
@@ -706,8 +731,7 @@ fn shell_tokens_are_dangerous(tokens: &[String]) -> bool {
 
     match cmd {
         cmd if PLAIN_READERS.contains(&cmd) => false,
-        // zsh and bash `printf -v` assign a variable such as PATH.
-        "printf" => args.first().is_some_and(|arg| arg.starts_with('-')),
+        "printf" => !command_args::printf_only_prints(args),
         "printenv" => {
             args.is_empty()
                 || !args
@@ -776,15 +800,19 @@ fn shell_word_references_sensitive_path(word: &str, cwds: &[String]) -> bool {
         return true;
     }
     words.iter().any(|word| {
-        path_spellings(word)
-            .into_iter()
-            .any(|raw| spelling_is_sensitive(raw, cwds))
+        path_spellings(word).is_none_or(|spellings| {
+            spellings
+                .into_iter()
+                .any(|raw| spelling_is_sensitive(raw, cwds))
+        })
     })
 }
 
 /// The parts of an argument that may name a path: the whole word, the value of
-/// `--flag=path`, `-fpath`, `@path` and `rev:path`.
-fn path_spellings(word: &str) -> Vec<&str> {
+/// `--flag=path`, `-fpath`, `@path` and `rev:path`. `None` when there are too
+/// many to check.
+fn path_spellings(word: &str) -> Option<Vec<&str>> {
+    const MAX_SPELLINGS: usize = 256;
     let mut spellings = Vec::new();
     let mut pending = vec![word];
     while let Some(raw) = pending.pop() {
@@ -795,6 +823,9 @@ fn path_spellings(word: &str) -> Vec<&str> {
             || raw.starts_with("https://")
         {
             continue;
+        }
+        if spellings.len() >= MAX_SPELLINGS {
+            return None;
         }
         spellings.push(raw);
         for separator in ['=', ':'] {
@@ -811,7 +842,7 @@ fn path_spellings(word: &str) -> Vec<&str> {
             }
         }
     }
-    spellings
+    Some(spellings)
 }
 
 fn spelling_is_sensitive(raw: &str, cwds: &[String]) -> bool {
@@ -821,8 +852,13 @@ fn spelling_is_sensitive(raw: &str, cwds: &[String]) -> bool {
         vec![PathBuf::from(raw)]
     } else if raw.starts_with('-') {
         return false;
-    } else if raw.starts_with('~') && raw.contains('/') {
-        // `~user/`, `~+/` and `~-/` lead somewhere this check cannot resolve.
+    } else if raw.strip_prefix('~').is_some_and(|name| {
+        name.contains('/')
+            || name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._+-".contains(c))
+    }) {
+        // `~user`, `~+` and `~-` lead somewhere this check cannot resolve.
         return true;
     } else {
         cwds.iter().map(|cwd| Path::new(cwd).join(raw)).collect()
@@ -955,20 +991,26 @@ fn glob_component_regex(text: &str) -> Option<regex::Regex> {
             QUESTION => pattern.push('.'),
             CLASS_OPEN => {
                 pattern.push('[');
-                if chars.next_if(|c| matches!(c, '!' | '^')).is_some() {
-                    pattern.push('^');
+                // Quoted, these are plain characters, and the quotes are gone.
+                if matches!(chars.peek(), Some('!' | '^')) {
+                    return None;
                 }
+                let mut dash = false;
                 loop {
                     match chars.next()? {
                         CLASS_CLOSE => break,
                         CLASS_OPEN => return None,
                         // `--` is set difference to the regex crate.
                         '-' if chars.peek() == Some(&'-') => return None,
-                        '-' => pattern.push('-'),
+                        // A range, or a quoted dash.
+                        '-' => {
+                            dash = true;
+                            pattern.push('-');
+                        }
                         c => pattern.push_str(&regex::escape(&unmark_globs(&c.to_string()))),
                     }
                 }
-                pattern.push(']');
+                pattern.push_str(if dash { "\\-]" } else { "]" });
             }
             c => pattern.push_str(&regex::escape(&unmark_globs(&c.to_string()))),
         }
@@ -1131,6 +1173,27 @@ mod tests {
             "printenv",
             "printenv OPENAI_API_KEY",
             "ps eww",
+            "ps axeo command",
+            "ps eo command",
+            "ps -uo e",
+            "sed -n /h/s{'|h|b|w pwn{',y'{'} in",
+            "jq -n 'null//'{en,x}v",
+            "jq -n 'import \"config\" as $c {search:\"/x\"}; $c'",
+            "jq -f prog.jq in",
+            "printf %d 'PATH=5'",
+            "printf '%*s' 'PATH=5' x",
+            "cargo test -- --logfile /tmp/x",
+            "cargo clippy -- --emit=dep-info=/tmp/x",
+            "cargo clippy -- @args",
+            "cargo doc --open",
+            "cargo check -qC /tmp",
+            "cargo +evil check",
+            "git diff --no-index a b",
+            "git grep --untracked x",
+            "git config edit",
+            "git config --default --get a.b c",
+            "git config --file --get a.b c",
+            "make -v install",
             "ps -E",
             "jq -n env",
             "jq -n '$ENV.HOME'",
@@ -1270,6 +1333,29 @@ mod tests {
             "printf '%s' x",
             "printenv PATH",
             "ps aux",
+            "ps -axo user,command",
+            "ps -o user -p 1",
+            "echo \"price is $5\"",
+            "ls \"$PWD\"",
+            "ls \"$PWD/src\"",
+            "printf '%s: %5d%%\\n' x 12",
+            "jq '.scripts.env' package.json",
+            "jq '.include' tsconfig.json",
+            "cargo -q check",
+            "cargo --locked check",
+            "cargo +1.75.0 check",
+            "cargo doc --no-deps",
+            "cargo fmt --all --check",
+            "cargo test -- --test-threads=1 foo",
+            "cargo test -- --test-threads 1",
+            "make --version",
+            "make docs",
+            "git config user.name",
+            "git config --list --show-origin",
+            "git config --get --local user.name",
+            "git config --file .gitmodules --list",
+            "git config --default x --get a.b",
+            "find . -name Cargo*",
             "ps -ef",
             "ps -o user,etime -p 1",
             "jq '.environment' x.json",
@@ -1331,6 +1417,13 @@ mod tests {
         std::fs::create_dir_all(root.join("clean")).unwrap();
         std::fs::write(root.join("src/a.rs"), "").unwrap();
         std::fs::write(root.join("src/.env"), "").unwrap();
+        for dir in ["linked", ".loose", "keys", ".git"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::os::unix::fs::symlink(root.join("src"), root.join("linked/src")).unwrap();
+        std::fs::write(root.join(".loose/server.key"), "").unwrap();
+        std::fs::write(root.join("keys/server.key"), "").unwrap();
+        std::fs::write(root.join("keys/.gitignore"), "*.key").unwrap();
         let root = root.to_str().unwrap();
         for command in [
             "grep -r '' .",
@@ -1344,6 +1437,18 @@ mod tests {
             "diff -rN src clean",
             "cd src && grep -r ''",
             "grep -r '' ./*",
+            "grep -r --regexp='' ../project/src",
+            "grep -rS '' linked",
+            "rg -uuL '' linked",
+            "diff -r linked clean",
+            "diff src clean",
+            "git diff src clean",
+            "rg -g '.en*' '' src",
+            "rg -ng'*' '' src",
+            "rg --iglob '*env' '' src",
+            "rg -tsh '' src",
+            "rg --no-ignore '' keys",
+            "rg '' .loose",
         ] {
             assert!(
                 shell_command_requires_approval_in_cwd(command, root),
@@ -1355,6 +1460,11 @@ mod tests {
             "grep -rn x clean",
             "grep x src/a.rs",
             "rg x src",
+            "rg x keys",
+            "rg -g '*.{rs,ts}' x src",
+            "rg -g '!*.lock' x src",
+            "grep -rn x linked",
+            "git diff HEAD clean",
             "diff -r clean clean",
         ] {
             assert!(
@@ -1415,6 +1525,7 @@ mod tests {
         let root = sandbox.path().join("project");
         std::fs::create_dir_all(root.join("conf/secrets")).unwrap();
         std::fs::create_dir_all(root.join("src")).unwrap();
+        std::os::unix::fs::symlink(root.join("src"), root.join("conf/link")).unwrap();
         for file in [
             ".env",
             "conf/secrets/a",
@@ -1443,6 +1554,10 @@ mod tests {
             "cd $DIR && cat a",
             "cd - && cat a",
             "cat ~someone/x",
+            "cat ~someone",
+            "cat ./.['!'e]nv",
+            r"cat ./.[\!e]nv",
+            "cd conf/link/.. && cat secrets/a",
         ] {
             assert!(
                 shell_command_requires_approval_in_cwd(command, root),
