@@ -14,6 +14,7 @@ pub mod window;
 
 mod keycodes;
 
+pub use self::app::has_pending_or_recent_service_open;
 pub use self::window::*;
 pub use bitmap::*;
 pub use connection::*;

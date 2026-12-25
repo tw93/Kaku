@@ -263,8 +263,9 @@ async fn spawn_tab_in_domain_if_mux_is_empty(
     });
 
     let dpi = config.dpi.unwrap_or_else(|| ::window::default_dpi());
+    let is_default_cold_start_tab = cmd.is_none() && !is_connecting;
     startup_trace::mark("  domain.spawn start (PTY fork)");
-    let _tab = domain
+    let tab = domain
         .spawn(
             &mux,
             // Keep spawn path light; GUI will publish definitive pixel geometry
@@ -276,6 +277,9 @@ async fn spawn_tab_in_domain_if_mux_is_empty(
             window_id,
         )
         .await?;
+    if is_default_cold_start_tab {
+        crate::frontend::record_cold_start_default_tab(window_id, tab.tab_id());
+    }
     startup_trace::mark("  domain.spawn done (PTY forked)");
     trigger_and_log_gui_attached(MuxDomain(domain.domain_id())).await;
     startup_trace::mark("  gui-attached event done");
@@ -487,6 +491,18 @@ async fn async_run_terminal_gui(
                 }
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    if cmd.is_none()
+        && domain.is_none()
+        && !is_connecting
+        && ::window::os::macos::has_pending_or_recent_service_open()
+    {
+        log::debug!(
+            "skipping default cold-start tab because a macOS service open request is pending"
+        );
+        return Ok(());
     }
 
     startup_trace::mark("  spawn_tab_in_domain_if_mux_is_empty start");

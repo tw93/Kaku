@@ -36,6 +36,70 @@ fn ordinary_window_for_service(
     windows.iter().copied().filter(|id| !is_hotkey(*id)).max()
 }
 
+const COLD_START_SERVICE_REPLACE_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug)]
+struct ColdStartDefaultTab {
+    window_id: MuxWindowId,
+    tab_id: TabId,
+    spawned_at: std::time::Instant,
+}
+
+static COLD_START_DEFAULT_TAB: LazyLock<Mutex<Option<ColdStartDefaultTab>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn record_cold_start_default_tab(window_id: MuxWindowId, tab_id: TabId) {
+    *COLD_START_DEFAULT_TAB.lock().unwrap() = Some(ColdStartDefaultTab {
+        window_id,
+        tab_id,
+        spawned_at: std::time::Instant::now(),
+    });
+}
+
+fn should_replace_cold_start_tab(
+    recorded: ColdStartDefaultTab,
+    prefer_existing_window: bool,
+    target_window_id: Option<MuxWindowId>,
+    sole_tab_id: Option<TabId>,
+    sole_tab_pane_count: usize,
+    now: std::time::Instant,
+) -> bool {
+    prefer_existing_window
+        && target_window_id == Some(recorded.window_id)
+        && sole_tab_id == Some(recorded.tab_id)
+        && sole_tab_pane_count == 1
+        && now.saturating_duration_since(recorded.spawned_at) < COLD_START_SERVICE_REPLACE_WINDOW
+}
+
+fn take_cold_start_tab_to_replace(
+    prefer_existing_window: bool,
+    target_window_id: Option<MuxWindowId>,
+    mux: &Arc<Mux>,
+    now: std::time::Instant,
+) -> Option<TabId> {
+    // Always consume on the first service open so subsequent Finder opens
+    // never replace a tab the user is working in.
+    let recorded = COLD_START_DEFAULT_TAB.lock().unwrap().take()?;
+    let win_id = target_window_id?;
+    let window = mux.get_window(win_id)?;
+    let mut tabs = window.iter();
+    let first_tab = tabs.next()?;
+    if tabs.next().is_some() {
+        return None;
+    }
+    let sole_tab_id = first_tab.tab_id();
+    let pane_count = first_tab.iter_panes().len();
+    should_replace_cold_start_tab(
+        recorded,
+        prefer_existing_window,
+        target_window_id,
+        Some(sole_tab_id),
+        pane_count,
+        now,
+    )
+    .then_some(recorded.tab_id)
+}
+
 fn action_window_id(
     focused: Option<MuxWindowId>,
     windows: &[MuxWindowId],
@@ -904,6 +968,12 @@ impl GuiFrontEnd {
             } else {
                 None
             };
+            let replace_cold_start_tab = take_cold_start_tab_to_replace(
+                prefer_existing_window,
+                window_id,
+                &mux,
+                std::time::Instant::now(),
+            );
             let pane_id = None;
             let cmd = None;
             let cwd = if is_directory {
@@ -926,7 +996,16 @@ impl GuiFrontEnd {
                 )
                 .await
             {
-                Ok((_tab, pane, _window_id)) => {
+                Ok((tab, pane, _window_id)) => {
+                    if let Some(old_tab_id) = replace_cold_start_tab {
+                        if old_tab_id != tab.tab_id() {
+                            log::debug!(
+                                "Removing initial cold-start tab {old_tab_id} replaced by service open tab {}",
+                                tab.tab_id()
+                            );
+                            mux.remove_tab(old_tab_id);
+                        }
+                    }
                     if let Some(quoted_file_name) = quoted_file_name {
                         log::trace!("Spawned {file_name} as pane_id {}", pane.pane_id());
                         let mut writer = pane.writer();
@@ -2359,6 +2438,95 @@ mod tests {
         assert!(
             !body[..confirm].contains("crate::session_restore::save_session_checkpoint()"),
             "the staged path saves only after the user confirms"
+        );
+    }
+
+    #[test]
+    fn cold_start_service_open_replaces_sole_unused_default_tab() {
+        let now = std::time::Instant::now();
+        let recorded = super::ColdStartDefaultTab {
+            window_id: 7,
+            tab_id: 11usize.into(),
+            spawned_at: now,
+        };
+        assert!(super::should_replace_cold_start_tab(
+            recorded,
+            true,
+            Some(7),
+            Some(11usize.into()),
+            1,
+            now + std::time::Duration::from_millis(250),
+        ));
+    }
+
+    #[test]
+    fn cold_start_service_open_keeps_default_tab_when_not_matching_cold_start_guard() {
+        let now = std::time::Instant::now();
+        let recorded = super::ColdStartDefaultTab {
+            window_id: 7,
+            tab_id: 11usize.into(),
+            spawned_at: now,
+        };
+        // Expired past the cold-start window
+        assert!(!super::should_replace_cold_start_tab(
+            recorded,
+            true,
+            Some(7),
+            Some(11usize.into()),
+            1,
+            now + super::COLD_START_SERVICE_REPLACE_WINDOW,
+        ));
+        // "New Kaku Window Here" (prefer_existing_window = false)
+        assert!(!super::should_replace_cold_start_tab(
+            recorded,
+            false,
+            Some(7),
+            Some(11usize.into()),
+            1,
+            now + std::time::Duration::from_millis(100),
+        ));
+        // Tab was already split (pane_count > 1)
+        assert!(!super::should_replace_cold_start_tab(
+            recorded,
+            true,
+            Some(7),
+            Some(11usize.into()),
+            2,
+            now + std::time::Duration::from_millis(100),
+        ));
+        // Different window or different sole tab
+        assert!(!super::should_replace_cold_start_tab(
+            recorded,
+            true,
+            Some(8),
+            Some(11usize.into()),
+            1,
+            now + std::time::Duration::from_millis(100),
+        ));
+        assert!(!super::should_replace_cold_start_tab(
+            recorded,
+            true,
+            Some(7),
+            Some(12usize.into()),
+            1,
+            now + std::time::Duration::from_millis(100),
+        ));
+    }
+
+    #[test]
+    fn cold_start_main_guards_default_tab_when_service_open_pending() {
+        let main_src = include_str!("main.rs");
+        let guard = main_src
+            .find("has_pending_or_recent_service_open()")
+            .expect(
+                "main.rs must skip default cold-start tab when a macOS service open is pending",
+            );
+        let spawn = main_src
+            .find("let res = spawn_tab_in_domain_if_mux_is_empty")
+            .expect("main.rs must call spawn_tab_in_domain_if_mux_is_empty");
+        assert!(
+            guard < spawn,
+            "service open guard must run before spawn_tab_in_domain_if_mux_is_empty"
         );
     }
 }

@@ -202,6 +202,10 @@ fn note_service_open_request() {
     OPEN_UNTITLED_SPAWN_SEQUENCE.fetch_add(1, Ordering::SeqCst);
 }
 
+pub fn has_pending_or_recent_service_open() -> bool {
+    should_suppress_open_untitled_spawn()
+}
+
 fn should_suppress_open_untitled_spawn() -> bool {
     if !PENDING_SERVICE_OPENS.lock().unwrap().is_empty() {
         return true;
