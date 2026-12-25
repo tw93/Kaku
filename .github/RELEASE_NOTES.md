@@ -1,29 +1,31 @@
-# V0.33.0 Encore
+# V0.34.0 Daylight
 
 <div align="center">
   <img src="https://raw.githubusercontent.com/tw93/Kaku/main/assets/logo.png" alt="Kaku Logo" width="120" height="120" />
-  <h1 style="margin: 12px 0 6px;">Kaku V0.33.0</h1>
+  <h1 style="margin: 12px 0 6px;">Kaku V0.34.0</h1>
   <p><em>A fast, out-of-the-box terminal built for AI coding.</em></p>
 </div>
 
 ### Changelog
-1. **Program Resume**: Programs that support the Program Resume Protocol come back in their own pane after Kaku restarts, and a resumed program that is interrupted or no longer installed leaves you in a shell in the same pane.
-2. **Hand a Command to You**: `kaku cli handoff` lets a coding agent open a new tab for a command that needs your password or login, wait for it, and get its exit code back.
-3. **Last Command Output**: `kaku cli get-text --last-command` returns only the output of the last command, and `--json` adds its exit code.
-4. **Notifications Jump to Their Pane**: Clicking a notification brings the pane that raised it to the front, together with its tab and window.
-5. **Faster Git Typing**: Typing `git checkout <branch>` and other git commands in zsh no longer pauses on every keystroke.
-6. **First Shell Starts Right Away**: On a fresh install the first zsh no longer waits on a download from GitHub before it runs commands.
-7. **Terminal and Shell Fixes**: Interactive CLIs that reset the scroll region no longer leave duplicate content behind, `Cmd + Shift + Y` in Fish opens Yazi without an unknown command error, a tab drag stops instead of moving another tab when the tabs change under it, and the close confirmation names Claude Code instead of its version number.
+1. **Pure White Theme**: `Pure White` joins the built-in themes in `kaku config`, a plain white background with the light palette.
+2. **Antigravity CLI in Tabs**: Tabs running `agy` show its icon and the title of the current conversation.
+3. **Closing and Quitting**: Quitting asks before it ends programs in windows you had closed, and Restore Previous Window brings back the window that is still running.
+4. **Kaku Assistant**: It asks before a command can write a file, run another program, read a credential or send your data, and two chats open at once each keep their own messages.
+5. **`k` in the Terminal**: A command runs only after you type a whole answer and press Enter, and long or Chinese text wraps instead of being cut.
+6. **Your Config Stays Yours**: Saving a setting in `kaku config` or `kaku ai` changes only that value and leaves your other lines and comments alone.
+7. **Safer Updates**: Kaku verifies the app signature before it offers a downloaded update, and tells you before quitting if the install folder is not writable.
+8. **Terminal and Shell Fixes**: The `#` spinner no longer covers what you type, New Kaku Tab Here opens only the folder you picked, `Cmd + Shift + A` opens AI settings in its own window, a git branch name can no longer run as a command in the prompt, and `Cmd + 9` goes to the last tab.
 
 ### 更新日志
-1. **程序恢复**：支持 Program Resume Protocol 的程序会在 Kaku 重启后回到原来的分屏里继续运行，恢复后被中断或已经卸载的程序会把你留在同一个分屏的 shell 里。
-2. **把命令交到你手上**：编码助手可以用 `kaku cli handoff` 为需要你输入密码或登录的命令打开一个新标签页，等它结束后拿到退出码。
-3. **读取上一条命令的输出**：`kaku cli get-text --last-command` 只返回上一条命令的输出，加上 `--json` 还会带上退出码。
-4. **点击通知回到对应分屏**：点击通知会把发出它的分屏连同所在的标签页和窗口一起带到前台。
-5. **输入 git 命令不再卡顿**：在 zsh 里输入 `git checkout <branch>` 这类 git 命令时不会再每敲一个键都停顿。
-6. **首个 shell 立即可用**：全新安装后第一个 zsh 不会再等一次来自 GitHub 的下载才开始执行命令。
-7. **终端与 shell 修复**：重置滚动区域的交互式命令行工具不会再留下重复内容，Fish 里按 `Cmd + Shift + Y` 打开 Yazi 不再提示未知命令，拖动标签页途中标签变化时会停止拖动而不是移错标签，关闭确认里 Claude Code 显示为名称而不是版本号。
+1. **Pure White 主题**：`kaku config` 的内置主题里新增 `Pure White`，纯白背景配浅色色板。
+2. **标签页支持 Antigravity CLI**：运行 `agy` 的标签页会显示它的图标和当前对话的标题。
+3. **关闭与退出**：退出时如果已关闭的窗口里还有程序在运行会先问你，Restore Previous Window 会直接找回那个还在运行的窗口。
+4. **Kaku Assistant**：命令要写文件、启动其他程序、读取凭据或往外发数据之前都会先问你，同时打开的两个对话也各自保留自己的消息。
+5. **终端里的 `k`**：输入完整的回答并按回车后命令才会执行，长文本和中文会自动换行而不是被截断。
+6. **配置只改你动过的地方**：在 `kaku config` 和 `kaku ai` 里保存设置只会改动对应的值，其他行和注释都原样保留。
+7. **更新更稳妥**：下载好的更新会先验证应用签名再提示安装，安装目录没有写入权限时会在退出前告诉你。
+8. **终端与 shell 修复**：`#` 的等待动画不再盖住正在输入的内容，New Kaku Tab Here 只会打开你选的文件夹，`Cmd + Shift + A` 会在单独的窗口里打开 AI 设置，提示符里的 git 分支名不会再被当成命令执行，`Cmd + 9` 会跳到最后一个标签页。
 
-Special thanks to @enf-alan and @darion-yaphet for their contributions to this release.
+Special thanks to @qyangcv for their contribution to this release.
 
 > https://github.com/tw93/Kaku

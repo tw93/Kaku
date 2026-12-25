@@ -128,3 +128,5 @@
 49	在 kaku config 中可选 Pure Black 纯黑主题，关闭或退出前会列出正在运行的程序
 50	Typing git commands in zsh no longer lags, and agents can read a command's exit code
 50	在 zsh 里输入 git 命令不再卡顿，编码助手可以读到命令的退出码
+51	Pick Pure White in kaku config, and saving a setting leaves your other lines alone
+51	在 kaku config 中可选 Pure White 纯白主题，保存设置只改动对应的那一项
