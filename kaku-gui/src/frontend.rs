@@ -742,7 +742,8 @@ fn run_kaku_subcommand_in_new_tab(
 
 pub fn set_default_terminal_with_feedback() {
     fn show_window_toast(message: &str) -> bool {
-        let windows = front_end().gui_windows();
+        let mut windows = front_end().gui_windows();
+        windows.retain(|w| !crate::session_restore::is_window_logically_closed(w.mux_window_id));
         if windows.is_empty() {
             return false;
         }

@@ -597,6 +597,7 @@ impl Domain for LocalDomain {
         encoding: PaneEncoding,
     ) -> anyhow::Result<Arc<dyn Pane>> {
         let pane_id = alloc_pane_id();
+        let is_default_shell = command.as_ref().map_or(true, |c| c.is_default_prog());
         let mut cmd = self
             .build_command(mux, command, command_dir, pane_id)
             .await
@@ -657,17 +658,23 @@ impl Domain for LocalDomain {
         }
 
         let pane: Arc<dyn Pane> = match child_result {
-            Ok(child) => Arc::new(LocalPane::new_with_resume_token(
-                pane_id,
-                terminal,
-                child,
-                pair.master,
-                Box::new(writer),
-                self.id,
-                encoding,
-                command_description,
-                resume_token,
-            )),
+            Ok(child) => {
+                let pane = LocalPane::new_with_resume_token(
+                    pane_id,
+                    terminal,
+                    child,
+                    pair.master,
+                    Box::new(writer),
+                    self.id,
+                    encoding,
+                    command_description,
+                    resume_token,
+                );
+                if is_default_shell {
+                    pane.mark_default_shell();
+                }
+                Arc::new(pane)
+            }
             Err(err) => {
                 // Show the error to the user in the new pane
                 if let Err(write_err) = write!(writer, "{err:#}") {

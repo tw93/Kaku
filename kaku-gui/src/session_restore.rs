@@ -2,6 +2,7 @@ use crate::termwindow::TermWindowNotif;
 use crate::{frontend, TermWindow};
 use anyhow::{anyhow, Context};
 use config::GuiPosition;
+use mux::localpane::LocalPane;
 use mux::pane::{Pane, PaneId};
 use mux::tab::{PaneEntry, PaneNode, SerdeUrl, SplitDirectionAndSize, Tab, TabId};
 use mux::window::WindowId as MuxWindowId;
@@ -9,7 +10,7 @@ use mux::Mux;
 use parking_lot::Mutex;
 use promise::spawn::spawn;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -790,38 +791,22 @@ fn last_closed_window() -> &'static Mutex<Option<(MuxWindowId, String)>> {
     LAST.get_or_init(|| Mutex::new(None))
 }
 
-/// Windows the gui-startup handlers opened in this launch, with their panes.
-fn gui_startup_windows() -> &'static Mutex<HashMap<MuxWindowId, Vec<PaneId>>> {
-    static MAP: std::sync::OnceLock<Mutex<HashMap<MuxWindowId, Vec<PaneId>>>> =
-        std::sync::OnceLock::new();
-    MAP.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn window_panes(window_id: MuxWindowId) -> Vec<Arc<dyn Pane>> {
+/// A window holding one default shell nobody typed into. A gui-startup handler
+/// that runs a program or sends a command never opens one of these.
+fn is_unused_shell_window(window_id: MuxWindowId) -> bool {
     let mux = Mux::get();
     let Some(window) = mux.get_window(window_id) else {
-        return Vec::new();
-    };
-    window
-        .iter()
-        .flat_map(|tab| tab.iter_panes_ignoring_zoom())
-        .map(|pos| pos.pane)
-        .collect()
-}
-
-/// A gui-startup window nobody used: the handler opens it again on the next
-/// launch, so saving it would add one more window every time.
-fn is_untouched_startup_window(window_id: MuxWindowId) -> bool {
-    let startup = gui_startup_windows().lock();
-    let Some(opened) = startup.get(&window_id) else {
         return false;
     };
-    let panes = window_panes(window_id);
-    panes.iter().map(|p| p.pane_id()).eq(opened.iter().copied())
-        && panes.iter().all(|pane| {
-            let dims = pane.get_dimensions();
-            dims.scrollback_rows <= dims.viewport_rows && pane.get_program_resume(false).is_none()
-        })
+    let panes: Vec<_> = window
+        .iter()
+        .flat_map(|tab| tab.iter_panes_ignoring_zoom())
+        .collect();
+    panes.len() == 1
+        && panes[0]
+            .pane
+            .downcast_ref::<LocalPane>()
+            .is_some_and(|pane| pane.is_unused_shell())
 }
 
 pub fn mark_dirty() {
@@ -1236,8 +1221,7 @@ fn save_session_snapshot_impl(checkpoint: bool) -> anyhow::Result<()> {
     let mut windows = Vec::new();
     let mut snapshot_errors = false;
     for id in window_ids {
-        if is_window_logically_closed(id) || is_hotkey_window(id) || is_untouched_startup_window(id)
-        {
+        if is_window_logically_closed(id) || is_hotkey_window(id) {
             continue;
         }
         match build_snapshot_for_window(id, Some(&content_dir), Some(checkpoint)) {
@@ -2118,25 +2102,22 @@ pub fn restore_previous_window_from_menu(current_window_id: Option<MuxWindowId>)
     .detach();
 }
 
-/// The window a startup restore may fill: an unused one that no gui-startup
-/// handler opened.
+/// The window a startup restore may fill: an unused one. One that a gui-startup
+/// handler opened counts only while it is a bare shell, since closing what the
+/// handler started would lose it. Reusing the bare shell keeps such a handler
+/// from adding one more window to the session on every launch.
 fn startup_restore_target(
     windows: Vec<MuxWindowId>,
     startup_windows: &[MuxWindowId],
     is_unused: impl Fn(MuxWindowId) -> bool,
+    is_bare_shell: impl Fn(MuxWindowId) -> bool,
 ) -> Option<MuxWindowId> {
     windows
         .into_iter()
-        .find(|id| !startup_windows.contains(id) && is_unused(*id))
+        .find(|id| is_unused(*id) && (!startup_windows.contains(id) || is_bare_shell(*id)))
 }
 
 pub async fn try_restore_on_startup(startup_windows: &[MuxWindowId]) -> anyhow::Result<bool> {
-    gui_startup_windows()
-        .lock()
-        .extend(startup_windows.iter().map(|id| {
-            let panes = window_panes(*id).iter().map(|p| p.pane_id()).collect();
-            (*id, panes)
-        }));
     match load_session()? {
         Some(session) => {
             // macOS's applicationOpenUntitledFile can dispatch a SpawnWindow
@@ -2144,10 +2125,12 @@ pub async fn try_restore_on_startup(startup_windows: &[MuxWindowId]) -> anyhow::
             // Reuse it as the target for the first restored window so the user
             // does not end up with one phantom empty window plus the restored
             // ones.
-            let preexisting_empty =
-                startup_restore_target(Mux::get().iter_windows(), startup_windows, |id| {
-                    !is_hotkey_window(id) && is_window_empty(id)
-                });
+            let preexisting_empty = startup_restore_target(
+                Mux::get().iter_windows(),
+                startup_windows,
+                |id| !is_hotkey_window(id) && is_window_empty(id),
+                is_unused_shell_window,
+            );
             let outcome = restore_session(session, preexisting_empty).await?;
             record_startup_restore_outcome(outcome);
             if outcome.program_resume_skipped {
@@ -2179,12 +2162,13 @@ mod tests {
     #[test]
     fn startup_restore_never_fills_a_window_gui_startup_opened() {
         let pick = |windows: &[MuxWindowId], startup: &[MuxWindowId]| {
-            startup_restore_target(windows.to_vec(), startup, |id| id != 9)
+            startup_restore_target(windows.to_vec(), startup, |id| id != 9, |id| id == 3)
         };
         assert_eq!(pick(&[1], &[1]), None);
         assert_eq!(pick(&[1, 2], &[1]), Some(2));
         assert_eq!(pick(&[9, 2], &[]), Some(2));
         assert_eq!(pick(&[9], &[]), None);
+        assert_eq!(pick(&[1, 3], &[1, 3]), Some(3));
     }
 
     #[test]

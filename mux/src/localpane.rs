@@ -145,6 +145,8 @@ pub struct LocalPane {
     foreground_proc: Mutex<Option<CachedForegroundProc>>,
     encoding: Arc<AtomicU8>,
     command_description: String,
+    /// The default shell with nothing sent to it since it started.
+    unused_shell: AtomicBool,
     program_resume: Arc<Mutex<crate::program_resume::ProgramResumeState>>,
     program_resume_watcher_active: Arc<AtomicBool>,
 }
@@ -435,6 +437,7 @@ impl Pane for LocalPane {
 
     fn key_down(&self, key: KeyCode, mods: KeyModifiers) -> Result<(), Error> {
         Mux::get().record_input_for_current_identity();
+        self.unused_shell.store(false, Ordering::Release);
         if self.tmux_domain.lock().is_some() {
             log::trace!("key: {:?}", key);
             if key == KeyCode::Char('q') {
@@ -469,6 +472,7 @@ impl Pane for LocalPane {
 
     fn writer(&self) -> MappedMutexGuard<'_, dyn std::io::Write> {
         Mux::get().record_input_for_current_identity();
+        self.unused_shell.store(false, Ordering::Release);
         MutexGuard::map(self.writer.lock(), |writer| {
             let w: &mut dyn std::io::Write = writer;
             w
@@ -494,6 +498,7 @@ impl Pane for LocalPane {
 
     fn send_paste(&self, text: &str) -> Result<(), Error> {
         Mux::get().record_input_for_current_identity();
+        self.unused_shell.store(false, Ordering::Release);
         if self.tmux_domain.lock().is_some() {
             Ok(())
         } else {
@@ -1233,9 +1238,20 @@ impl LocalPane {
             foreground_proc: Mutex::new(None),
             encoding,
             command_description,
+            unused_shell: AtomicBool::new(false),
             program_resume: Arc::new(Mutex::new(program_resume)),
             program_resume_watcher_active: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub(crate) fn mark_default_shell(&self) {
+        self.unused_shell.store(true, Ordering::Release);
+    }
+
+    /// Whether this pane still holds the default shell it opened with, and
+    /// neither a script nor the user has typed into it.
+    pub fn is_unused_shell(&self) -> bool {
+        self.unused_shell.load(Ordering::Acquire)
     }
 
     fn handle_program_resume_actions(&self, actions: &[Action]) {
@@ -1576,6 +1592,7 @@ mod tests {
             foreground_proc: Mutex::new(None),
             encoding: Arc::new(AtomicU8::new(PaneEncoding::Utf8.to_u8())),
             command_description: String::new(),
+            unused_shell: AtomicBool::new(false),
             program_resume: Arc::new(Mutex::new(
                 crate::program_resume::ProgramResumeState::disabled(),
             )),

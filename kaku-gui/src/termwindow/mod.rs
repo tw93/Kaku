@@ -4191,17 +4191,19 @@ impl TermWindow {
                 mux.get_active_tab_for_window(self.mux_window_id),
                 self.window.clone(),
             ) {
-                // The question must be visible, and this window may be a
-                // closed one or the hotkey panel, both hidden.
-                if crate::session_restore::is_window_logically_closed(self.mux_window_id)
-                    || front_end().is_hotkey_window(self.mux_window_id)
-                {
+                // The question must be seen, and without focus this window may
+                // be closed, minimized or hidden. Quitting must not turn a
+                // closed window into one the next launch restores.
+                let was_closed =
+                    crate::session_restore::is_window_logically_closed(self.mux_window_id)
+                        .then_some(self.mux_window_id);
+                if self.focused.is_none() {
                     window.show();
                 }
                 let running_processes = collect_running_processes_across_windows(&mux);
                 let frame = self.confirm_frame_color();
                 let (overlay, future) = start_overlay(self, &tab, move |tab_id, term| {
-                    confirm_quit_program(frame, term, window, tab_id, running_processes)
+                    confirm_quit_program(frame, term, window, tab_id, running_processes, was_closed)
                 });
                 self.assign_overlay(tab.tab_id(), overlay);
                 promise::spawn::spawn(future).detach();
@@ -4214,14 +4216,20 @@ impl TermWindow {
     }
 
     /// Windows a window switch can land on; a closed one is hidden, not gone.
-    fn switchable_windows() -> Vec<crate::scripting::guiwin::GuiWin> {
-        let mut windows = front_end().gui_windows();
-        windows.retain(|w| !crate::session_restore::is_window_logically_closed(w.mux_window_id));
+    /// Neither is the hotkey panel a target, except when it asks.
+    fn switchable_windows(&self) -> Vec<crate::scripting::guiwin::GuiWin> {
+        let fe = front_end();
+        let mut windows = fe.gui_windows();
+        windows.retain(|w| {
+            w.mux_window_id == self.mux_window_id
+                || !(crate::session_restore::is_window_logically_closed(w.mux_window_id)
+                    || fe.is_hotkey_window(w.mux_window_id))
+        });
         windows
     }
 
     fn activate_window(&mut self, window_idx: usize) -> anyhow::Result<()> {
-        let windows = Self::switchable_windows();
+        let windows = self.switchable_windows();
         if let Some(win) = windows.get(window_idx) {
             win.window.focus();
         }
@@ -4229,7 +4237,7 @@ impl TermWindow {
     }
 
     fn activate_window_relative(&mut self, delta: isize, wrap: bool) -> anyhow::Result<()> {
-        let windows = Self::switchable_windows();
+        let windows = self.switchable_windows();
         let my_idx = windows
             .iter()
             .position(|w| Some(&w.window) == self.window.as_ref())

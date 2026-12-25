@@ -117,6 +117,7 @@ pub fn confirm_quit_program(
     window: ::window::Window,
     tab_id: TabId,
     running_processes: Vec<String>,
+    was_closed: Option<mux::window::WindowId>,
 ) -> anyhow::Result<()> {
     let message = format_confirmation_message(
         "Quit Kaku?\nAll open tabs and panes will be closed.",
@@ -124,6 +125,10 @@ pub fn confirm_quit_program(
     );
     if confirm::run_confirmation(&message, frame, &mut term)? {
         promise::spawn::spawn_into_main_thread(async move {
+            if let Some(id) = was_closed {
+                crate::session_restore::mark_window_logically_closed(id);
+                crate::session_restore::mark_dirty();
+            }
             #[cfg(target_os = "macos")]
             {
                 ::window::request_terminate(::window::QuitOrigin::ConfirmQuitOverlay);
