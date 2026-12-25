@@ -303,9 +303,9 @@ jobs:
           if ! command -v shellcheck >/dev/null 2>&1; then
             brew install shellcheck
           fi
-          # Lint the bundled bash integration scripts. kaku.sh is zsh and
-          # state_common.sh is a sourced fragment, so scope to files with a bash
-          # shebang (shellcheck cannot parse zsh). --severity=error catches the
+          # Lint the bundled bash integration scripts. state_common.sh is a
+          # sourced fragment, so scope to files with a bash shebang
+          # (shellcheck cannot parse zsh). --severity=error catches the
           # recurring class such as SC2168 (`local` outside a function, #432/#441)
           # without failing on style nits.
           status=0

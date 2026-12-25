@@ -3,12 +3,12 @@ use crate::ai_tools::paths;
 use std::path::{Path, PathBuf};
 
 /// Returns an approval prompt for tools that require explicit user consent.
-#[cfg(test)]
-pub(crate) fn approval_summary(name: &str, args: &serde_json::Value) -> Option<String> {
+#[doc(hidden)]
+pub fn approval_summary(name: &str, args: &serde_json::Value) -> Option<String> {
     approval_summary_in_cwd(name, args, ".", ".")
 }
 
-pub(crate) fn approval_summary_in_cwd(
+pub fn approval_summary_in_cwd(
     name: &str,
     args: &serde_json::Value,
     cwd: &str,

@@ -34,15 +34,7 @@ mod web;
 // ─── Public re-exports ────────────────────────────────────────────────────────
 
 pub use registry::{all_tools, to_api_schema};
-pub use soul::cleanup_spill_files;
-// `pub(crate) use` of these helpers is the canonical access path for callers
-// outside this module (`overlay/ai_chat/state.rs` reaches them via
-// `crate::ai_tools::memory_file_path()`). rustc still flags the binding as
-// unused because nothing inside *this* file consults it, hence the explicit
-// allow — removing it would force consumers to learn the internal `soul`
-// submodule name, which leaks the planned-internal split.
-#[allow(unused_imports)]
-pub(crate) use soul::{memory_file_path, onboarding_flag_path};
+pub use soul::{cleanup_spill_files, memory_file_path, onboarding_flag_path};
 
 // ─── Dispatcher ───────────────────────────────────────────────────────────────
 

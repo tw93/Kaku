@@ -86,13 +86,11 @@ use wezterm_gui_subcommands::{name_equals_value, StartCommand};
 use wezterm_mux_server_impl::update_mux_domains;
 use wezterm_toast_notification::*;
 
-mod ai_auth;
-mod ai_chat_engine;
-mod ai_client;
-mod ai_conversations;
+pub(crate) use kaku_gui_lib::{
+    ai_chat_engine, ai_client, ai_conversations, ai_tools, codex_connection, soul, thread_util,
+};
+
 mod ai_state;
-mod ai_tools;
-mod codex_connection;
 mod colorease;
 mod commands;
 mod customglyph;
@@ -116,7 +114,6 @@ mod scrollbar;
 mod selection;
 mod session_restore;
 mod shapecache;
-mod soul;
 mod spawn;
 mod ssh_image_paste;
 mod stall_watchdog;
@@ -124,7 +121,6 @@ mod startup_trace;
 mod stats;
 mod tabbar;
 mod termwindow;
-mod thread_util;
 mod uniforms;
 mod update;
 mod utilsprites;

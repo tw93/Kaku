@@ -80,15 +80,14 @@ struct ConversationFile {
 
 // ── Path helpers ──────────────────────────────────────────────────────────────
 
-#[cfg(test)]
 thread_local! {
     /// Keeps tests out of the user's real conversations.
-    pub(crate) static TEST_DIR: std::cell::RefCell<Option<PathBuf>> =
+    #[doc(hidden)]
+    pub static TEST_DIR: std::cell::RefCell<Option<PathBuf>> =
         const { std::cell::RefCell::new(None) };
 }
 
 pub(crate) fn conversations_dir() -> Result<PathBuf> {
-    #[cfg(test)]
     if let Some(dir) = TEST_DIR.with(|dir| dir.borrow().clone()) {
         return Ok(dir);
     }
@@ -469,7 +468,6 @@ pub fn update_summary(id: &str, summary: &str) -> Result<()> {
 // ── cwd index (used by the `k` CLI) ──────────────────────────────────────────
 
 /// Set or update the `cwd -> conv_id` mapping.
-#[allow(dead_code)]
 pub fn write_cwd_index(cwd: &str, conv_id: &str) -> Result<()> {
     let dir = conversations_dir()?;
     let _store = lock_store(&dir);
@@ -487,7 +485,6 @@ pub fn write_cwd_index(cwd: &str, conv_id: &str) -> Result<()> {
 /// The conversation `k` last used in `cwd`, or a new one when there is none.
 /// When another chat has it open, this one gets a new conversation and the
 /// mapping stays.
-#[allow(dead_code)]
 pub fn open_for_cwd(cwd: &str) -> Result<(OpenConversation, Vec<PersistedMessage>)> {
     let dir = conversations_dir()?;
     let map: std::collections::HashMap<String, String> =

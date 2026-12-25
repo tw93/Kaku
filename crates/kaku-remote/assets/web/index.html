@@ -589,14 +589,6 @@
   };
   let notThisMac = null;
   let linkExpired = null;
-  // A binary message: a zero byte, the length of its JSON header, the
-  // header, then any bytes after it. Kaku sends none today.
-  const unpackFrame = (bytes) => {
-    const len = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(1);
-    const msg = JSON.parse(dec.decode(bytes.subarray(5, 5 + len)));
-    msg.bytes = bytes.subarray(5 + len);
-    return msg;
-  };
   // Kaku's deflated messages: one raw deflate stream per session, each
   // message flushed and ended by a newline (`share::deflate`).
   const inflater = () => {
@@ -633,7 +625,7 @@
     } catch (_) { return false; }
   })();
   const receive = (socket, data, handle) => {
-    if (!relay) { handle(typeof data === "string" ? JSON.parse(data) : unpackFrame(new Uint8Array(data))); return; }
+    if (!relay) { if (typeof data === "string") handle(JSON.parse(data)); return; }
     const conn = link;
     recvChain = recvChain.then(async () => {
       const bytes = new Uint8Array(data);
@@ -646,10 +638,7 @@
         throw new Error("sealed message did not open");
       }
       const view = new Uint8Array(plain);
-      if (view[0] === 0) {
-        if (conn.verified) handle(unpackFrame(view));
-        return;
-      }
+      if (view[0] === 0) return;
       if (view[0] === 1 && !conn.inflate) throw new Error("sealed message did not open");
       const msg = JSON.parse(view[0] === 1 ? await conn.inflate(view.subarray(1)) : dec.decode(plain));
       if (!conn.verified) {
@@ -3980,8 +3969,8 @@
     dc.binaryType = "arraybuffer";
     const path = {
       pc, dc, socket, deliver, id: null, open: false, paused: false, parts: [], since: performance.now(),
-      // Kaku's lanes that have said `rtc_ready`, and what came before.
-      ready: { text: false, frames: false }, held: [],
+      // Whether Kaku has said `rtc_ready`, and messages that arrived before it.
+      ready: false, held: [],
     };
     direct = path;
     dc.onopen = () => {
@@ -4012,10 +4001,10 @@
       let at = 0;
       for (const part of path.parts) { whole.set(part, at); at += part.length; }
       path.parts = [];
+      if (!(bytes[0] & 2)) return;
       let msg;
-      try { msg = bytes[0] & 2 ? JSON.parse(dec.decode(whole)) : unpackFrame(whole); } catch (_) { return; }
-      const lane = bytes[0] & 2 ? "text" : "frames";
-      if (!path.ready[lane]) { path.held.push([lane, msg]); return; }
+      try { msg = JSON.parse(dec.decode(whole)); } catch (_) { return; }
+      if (!path.ready) { path.held.push(msg); return; }
       // After whatever the relay delivered first.
       recvChain = recvChain.then(() => deliver(msg));
     };
@@ -4030,20 +4019,17 @@
     const path = direct;
     if (!path || path.socket !== socket || typeof msg.sdp !== "string") return;
     if (Number.isSafeInteger(msg.id)) path.id = msg.id;
-    else path.ready = { text: true, frames: true };
+    else path.ready = true;
     path.pc.setRemoteDescription({ type: "answer", sdp: msg.sdp }).catch(() => { if (direct === path) closeDirect(); });
   };
-  // Kaku's lane moved to the path: what it sent there so far comes next.
+  // Kaku moved to the path: what it sent there so far comes next.
   const laneReady = (socket, msg) => {
     const path = direct;
-    if (!path || path.socket !== socket || path.id !== msg.id || !(msg.lane in path.ready)) return;
-    path.ready[msg.lane] = true;
+    if (!path || path.socket !== socket || path.id !== msg.id || (msg.lane && msg.lane !== "text")) return;
+    path.ready = true;
     const held = path.held;
     path.held = [];
-    for (const [lane, m] of held) {
-      if (lane === msg.lane) path.deliver(m);
-      else path.held.push([lane, m]);
-    }
+    for (const m of held) path.deliver(m);
   };
   const directClosed = (socket, msg) => {
     const path = direct;

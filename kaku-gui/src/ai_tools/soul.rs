@@ -6,13 +6,12 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
 /// Path to the per-user memory file shared between the overlay and the CLI curator.
-pub(crate) fn memory_file_path() -> PathBuf {
+pub fn memory_file_path() -> PathBuf {
     crate::soul::memory_path()
 }
 
 /// Presence of this file indicates the user has already seen the onboarding greeting.
-#[allow(dead_code)]
-pub(crate) fn onboarding_flag_path() -> PathBuf {
+pub fn onboarding_flag_path() -> PathBuf {
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
         PathBuf::from(xdg).join("kaku").join("ai_chat_onboarded")
     } else {

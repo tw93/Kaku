@@ -1150,11 +1150,9 @@ fn start_session(
     let (inbox, session_in) = mpsc::channel::<String>(SESSION_INBOX);
     let mut input = input_forwarder(c, inbox, ended.clone(), INBOX_TIMEOUT);
     let (session_out, replies) = crate::queue::channel::<String>(64);
-    let (frames_out, mut frames) = mpsc::channel::<Vec<u8>>(4);
     input.tasks.push(tokio::spawn(web::run_session(
         session_in,
         session_out,
-        frames_out,
         dirty,
     )));
     let seq = Arc::new(AtomicU64::new(first_seq));
@@ -1187,25 +1185,6 @@ fn start_session(
             }
         }));
     }
-    let active = input.active.clone();
-    input.tasks.push(tokio::spawn(async move {
-        while let Some(plain) = frames.recv().await {
-            let msg = Outbound::Session {
-                c,
-                keys: keys.clone(),
-                seq: seq.clone(),
-                active: active.clone(),
-                plain,
-            };
-            if !matches!(
-                tokio::time::timeout(WRITE_TIMEOUT, to_relay.send_bulk(msg)).await,
-                Ok(Ok(()))
-            ) {
-                let _ = ended.send(c);
-                break;
-            }
-        }
-    }));
     input
 }
 

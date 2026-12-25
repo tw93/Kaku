@@ -287,7 +287,6 @@ for item in assets/shell-integration/*; do
 	[[ "$(basename "$item")" == "tests" ]] && continue
 	cp -R "$item" "$APP_BUNDLE_OUT/Contents/Resources/"
 done
-cp -R assets/shell-completion "$APP_BUNDLE_OUT/Contents/Resources/"
 # The fonts themselves are compiled into kaku-gui (wezterm-font's vendored
 # fonts), and nothing reads a copy from Resources; only their licenses ship.
 mkdir -p "$APP_BUNDLE_OUT/Contents/Resources/fonts"

@@ -39,11 +39,11 @@ const { chromium } = require('playwright');
       const n = t.got.length;
       const sent = performance.now();
       t.dc.send(JSON.stringify({ type: 'ping', i }));
-      while (t.got.length < n + 2) await new Promise((r) => setTimeout(r, 1));
-      rtts.push(Math.round(t.got[n + 1].at - sent));
+      while (t.got.length < n + 1) await new Promise((r) => setTimeout(r, 1));
+      rtts.push(Math.round(t.got[n].at - sent));
     }
     const pair = [...(await t.pc.getStats()).values()].find((s) => s.type === 'candidate-pair' && s.nominated);
-    return { opened: Math.round(opened), rtts, got: t.got.slice(0, 2).map(({ text, size }) => ({ text, size })), pair: pair && pair.state };
+    return { opened: Math.round(opened), rtts, got: t.got.slice(0, 1).map(({ text, size }) => ({ text, size })), pair: pair && pair.state };
   }, answer);
   console.log(JSON.stringify(result));
   await browser.close();

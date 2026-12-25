@@ -2802,19 +2802,15 @@ fn request_tabs(reply: mpsc::Sender<Vec<TabInfo>>) {
 
 /// One browser, whatever carries its messages: the local WebSocket or the
 /// relay tunnel. `inbox` yields the page's JSON messages and `outbox` takes
-/// ours; `frames` is a binary lane beside it that nothing sends on since the
-/// Mac-screen view was removed, so it is dropped at once. The session ends
-/// when either side goes away.
+/// ours. The session ends when either side goes away.
 pub(crate) async fn run_session(
     mut inbox: mpsc::Receiver<String>,
     outbox: crate::queue::Sender<String>,
-    frames: mpsc::Sender<Vec<u8>>,
     dirty: WebDirty,
 ) {
     let _awake = crate::awake::Awake::hold();
-    let (direct_inbox, outbox, frames) = crate::p2p::wrap(inbox, outbox, frames);
+    let (direct_inbox, outbox) = crate::p2p::wrap(inbox, outbox);
     inbox = direct_inbox;
-    drop(frames);
     if let Some(json) = encode(&WebServerMsg::Config(&crate::config_info())) {
         if outbox.send(json).await.is_err() {
             return;
@@ -3323,8 +3319,7 @@ async fn handle_local_ws(socket: ws::WebSocket, dirty: WebDirty) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (in_tx, in_rx) = mpsc::channel::<String>(64);
     let (out_tx, replies) = crate::queue::channel::<String>(64);
-    let (frames_tx, mut frames_rx) = mpsc::channel::<Vec<u8>>(4);
-    let session = tokio::spawn(run_session(in_rx, out_tx, frames_tx, dirty));
+    let session = tokio::spawn(run_session(in_rx, out_tx, dirty));
     let (output, mut outgoing) = crate::queue::channel_with_capacity(64, 1);
     let mut forwarders = Vec::new();
     for (mut source, destination) in [
@@ -3343,17 +3338,6 @@ async fn handle_local_ws(socket: ws::WebSocket, dirty: WebDirty) {
             }
         }));
     }
-    forwarders.push(tokio::spawn(async move {
-        while let Some(frame) = frames_rx.recv().await {
-            if output
-                .send_bulk(ws::Message::Binary(frame.into()))
-                .await
-                .is_err()
-            {
-                break;
-            }
-        }
-    }));
     let writer = tokio::spawn(async move {
         while let Some(msg) = outgoing.recv().await {
             if ws_tx.send(msg).await.is_err() {

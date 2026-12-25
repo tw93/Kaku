@@ -10,7 +10,7 @@ use std::convert::TryFrom;
 
 use crate::ai_auth::{self, CodexAuth};
 
-pub(crate) const FOLLOW_CODEX_MODEL: &str = "Follow Codex";
+pub const FOLLOW_CODEX_MODEL: &str = "Follow Codex";
 const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 const CHATGPT_BASE_URL: &str = "https://chatgpt.com/backend-api";
 const DEFAULT_REQUEST_RETRIES: u32 = 2;

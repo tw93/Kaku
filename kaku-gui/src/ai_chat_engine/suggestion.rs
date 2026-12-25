@@ -59,7 +59,7 @@ fn parse_json_text(raw: &str) -> Option<String> {
 /// On any error, returns `Ok(String::new())` — the caller should treat an
 /// unavailable suggestion the same as a deliberate silence so a failing
 /// model never blocks the chat. Hard errors only bubble up via log::warn.
-pub(crate) fn generate_suggestion(
+pub fn generate_suggestion(
     client: &AiClient,
     messages: &[PersistedMessage],
 ) -> anyhow::Result<String> {

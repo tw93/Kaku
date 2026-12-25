@@ -48,8 +48,8 @@ const PUBLIC_STUN: &[&str] = &[
 const STUN_WAIT: Duration = Duration::from_millis(800);
 const STUN_MAGIC: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
 
-/// A message for the page: text (JSON) or a binary one.
-type Outgoing = (bool, Vec<u8>);
+/// A JSON text message for the page.
+type Outgoing = Vec<u8>;
 
 /// The open direct path: its number, which the page's messages about it
 /// carry, and where the session's messages for it go.
@@ -82,26 +82,11 @@ fn control(text: &str) -> Option<Control> {
         .filter(|c| c.kind.starts_with("rtc_"))
 }
 
-/// Put on the session's inbox whenever its messages move to the other path:
-/// what was still on the old one may never arrive. The terminal session has
-/// nothing to redo (the page asks again itself), so it reads this as a
-/// message it does not know.
-const PATH_CHANGED: &str = r#"{"type":"path_changed"}"#;
-
-/// The last message a lane sends by the relay before it moves to path `id`,
-/// so the page takes what comes on the path only after what was already on
-/// the way through the relay.
+/// The last message sent by the relay before moving to path `id`, so the
+/// page takes what comes on the path only after what was already on the way
+/// through the relay. Keeps `"lane": "text"` for cached pages.
 fn ready_text(id: u64) -> String {
     serde_json::json!({ "type": "rtc_ready", "lane": "text", "id": id }).to_string()
-}
-
-fn ready_frame(id: u64) -> Vec<u8> {
-    let header = serde_json::json!({ "type": "rtc_ready", "lane": "frames", "id": id }).to_string();
-    let mut out = Vec::with_capacity(5 + header.len());
-    out.push(0);
-    out.extend_from_slice(&(header.len() as u32).to_be_bytes());
-    out.extend_from_slice(header.as_bytes());
-    out
 }
 
 /// Messages the page sent on the path before its `rtc_ready` came through
@@ -109,20 +94,22 @@ fn ready_frame(id: u64) -> Vec<u8> {
 /// the order and they go on.
 const MAX_HELD: usize = 1024;
 
-/// Put a direct path beside the session's own: returns the inbox, outbox and
-/// frames the session uses instead.
+/// Put a direct path beside the session's own: returns the inbox and outbox
+/// the session uses instead.
 pub(crate) fn wrap(
+    inbox: mpsc::Receiver<String>,
+    outbox: queue::Sender<String>,
+) -> (mpsc::Receiver<String>, queue::Sender<String>) {
+    let (session_in, session_out, _direct) = wrap_inner(inbox, outbox);
+    (session_in, session_out)
+}
+
+fn wrap_inner(
     mut inbox: mpsc::Receiver<String>,
     outbox: queue::Sender<String>,
-    frames: mpsc::Sender<Vec<u8>>,
-) -> (
-    mpsc::Receiver<String>,
-    queue::Sender<String>,
-    mpsc::Sender<Vec<u8>>,
-) {
+) -> (mpsc::Receiver<String>, queue::Sender<String>, Slot) {
     let (inner_in, session_in) = mpsc::channel::<String>(64);
     let (session_out, inner_out) = queue::channel::<String>(64);
-    let (session_frames, mut inner_frames) = mpsc::channel::<Vec<u8>>(4);
     let direct: Slot = Arc::new(Mutex::new(None));
 
     // The page's messages, from the relay and from the path, in one order:
@@ -162,8 +149,7 @@ pub(crate) fn wrap(
                             last_id += 1;
                             ready = false;
                             held.clear();
-                            let path =
-                                answer(last_id, &c.sdp, &outbox, &inner_in, &from_path, &direct);
+                            let path = answer(last_id, &c.sdp, &outbox, &from_path, &direct);
                             if let Some(task) = path.await {
                                 current = Some((last_id, task));
                             }
@@ -179,7 +165,6 @@ pub(crate) fn wrap(
                         "rtc_close" if current_id == Some(c.id) => {
                             stop(&mut current, &direct);
                             log::info!("kaku-remote p2p: the page closed the direct path");
-                            let _ = inner_in.try_send(PATH_CHANGED.into());
                         }
                         _ => {}
                     }
@@ -213,9 +198,9 @@ pub(crate) fn wrap(
                             }
                             on = Some(path.id);
                         }
-                        match path.tx.send((false, text.into_bytes())).await {
+                        match path.tx.send(text.into_bytes()).await {
                             Ok(()) => continue,
-                            Err(mpsc::error::SendError((_, bytes))) => {
+                            Err(mpsc::error::SendError(bytes)) => {
                                 on = None;
                                 String::from_utf8(bytes).unwrap_or_default()
                             }
@@ -242,37 +227,7 @@ pub(crate) fn wrap(
             }
         });
     }
-    tokio::spawn(async move {
-        let mut on = None;
-        while let Some(frame) = inner_frames.recv().await {
-            let path = direct.lock().clone();
-            let frame = match path {
-                Some(path) => {
-                    if on != Some(path.id) {
-                        if frames.send(ready_frame(path.id)).await.is_err() {
-                            break;
-                        }
-                        on = Some(path.id);
-                    }
-                    match path.tx.send((true, frame)).await {
-                        Ok(()) => continue,
-                        Err(mpsc::error::SendError((_, frame))) => {
-                            on = None;
-                            frame
-                        }
-                    }
-                }
-                None => {
-                    on = None;
-                    frame
-                }
-            };
-            if frames.send(frame).await.is_err() {
-                break;
-            }
-        }
-    });
-    (session_in, session_out, session_frames)
+    (session_in, session_out, direct)
 }
 
 /// End the current path, if any, and stop sending on it.
@@ -292,7 +247,6 @@ async fn answer(
     id: u64,
     sdp: &str,
     outbox: &queue::Sender<String>,
-    inbox: &mpsc::Sender<String>,
     from_path: &mpsc::Sender<(u64, String)>,
     direct: &Slot,
 ) -> Option<tokio::task::JoinHandle<()>> {
@@ -311,7 +265,6 @@ async fn answer(
     let ends = Ends {
         id,
         outbox: outbox.clone(),
-        inbox: inbox.clone(),
         from_path: from_path.clone(),
         direct: direct.clone(),
     };
@@ -641,10 +594,9 @@ fn mapped_address(msg: &[u8], id: &[u8; 12]) -> Option<SocketAddr> {
     None
 }
 
-/// Pieces of one message: a flag byte (1 last, 2 text) and up to `PIECE`
-/// bytes in all.
-fn pieces(binary: bool, bytes: &[u8]) -> Vec<Vec<u8>> {
-    let text = if binary { 0 } else { 2 };
+/// Pieces of one text message: a flag byte (1 last, 2 text, kept for wire
+/// compatibility with cached pages) and up to `PIECE` bytes in all.
+fn pieces(bytes: &[u8]) -> Vec<Vec<u8>> {
     let chunks: Vec<&[u8]> = if bytes.is_empty() {
         vec![&[][..]]
     } else {
@@ -656,7 +608,7 @@ fn pieces(binary: bool, bytes: &[u8]) -> Vec<Vec<u8>> {
         .enumerate()
         .map(|(i, chunk)| {
             let mut piece = Vec::with_capacity(chunk.len() + 1);
-            piece.push(text | u8::from(i == last));
+            piece.push(2 | u8::from(i == last));
             piece.extend_from_slice(chunk);
             piece
         })
@@ -668,7 +620,6 @@ fn pieces(binary: bool, bytes: &[u8]) -> Vec<Vec<u8>> {
 struct Ends {
     id: u64,
     outbox: queue::Sender<String>,
-    inbox: mpsc::Sender<String>,
     from_path: mpsc::Sender<(u64, String)>,
     direct: Slot,
 }
@@ -693,7 +644,6 @@ async fn run(rtc: Rtc, sockets: Sockets, ends: Ends) {
             began.elapsed().as_secs(),
             sent / 1024
         );
-        let _ = ends.inbox.send(PATH_CHANGED.into()).await;
     } else {
         log::info!("kaku-remote p2p: no direct path: {why}");
     }
@@ -740,7 +690,6 @@ async fn carry(
                             id: ends.id,
                             tx: tx.clone(),
                         });
-                        let _ = ends.inbox.send(PATH_CHANGED.into()).await;
                         log::info!(
                             "kaku-remote p2p: direct path open in {} ms",
                             began.elapsed().as_millis()
@@ -807,15 +756,15 @@ async fn carry(
                 }
             }
             msg = rx.recv(), if room => {
-                let Some((binary, bytes)) = msg else { return "the session ended".into() };
-                pending.extend(pieces(binary, &bytes));
+                let Some(bytes) = msg else { return "the session ended".into() };
+                pending.extend(pieces(&bytes));
             }
             _ = tokio::time::sleep(wait) => {
                 if let Err(e) = rtc.handle_input(Input::Timeout(Instant::now())) {
                     return e.to_string();
                 }
             }
-            _ = ends.inbox.closed() => return "the session ended".into(),
+            _ = ends.from_path.closed() => return "the session ended".into(),
         }
     }
 }
@@ -827,13 +776,13 @@ mod tests {
     #[test]
     fn a_message_is_cut_into_flagged_pieces() {
         let big = vec![7u8; PIECE * 2];
-        let parts = pieces(true, &big);
+        let parts = pieces(&big);
         assert_eq!(parts.len(), 3);
         assert!(parts.iter().all(|p| p.len() <= PIECE));
-        assert_eq!(parts.iter().map(|p| p[0]).collect::<Vec<_>>(), [0, 0, 1]);
+        assert_eq!(parts.iter().map(|p| p[0]).collect::<Vec<_>>(), [2, 2, 3]);
         assert_eq!(parts.iter().map(|p| p.len() - 1).sum::<usize>(), big.len());
-        assert_eq!(pieces(false, b"{}"), [vec![3, b'{', b'}']]);
-        assert_eq!(pieces(false, b""), [vec![3]]);
+        assert_eq!(pieces(b"{}"), [vec![3, b'{', b'}']]);
+        assert_eq!(pieces(b""), [vec![3]]);
     }
 
     /// A binding response from a stand-in server naming `public`.
@@ -1028,12 +977,11 @@ mod tests {
         socket: UdpSocket,
         channel: ChannelId,
         path: u64,
+        direct: Slot,
         page_in: mpsc::Sender<String>,
         relay_out: queue::Receiver<String>,
-        relay_frames: mpsc::Receiver<Vec<u8>>,
         session_in: mpsc::Receiver<String>,
         session_out: queue::Sender<String>,
-        session_frames: mpsc::Sender<Vec<u8>>,
     }
 
     async fn open() -> Option<Opened> {
@@ -1074,8 +1022,7 @@ mod tests {
         let &(ip, _) = local_ips().first()?;
         let (page_in, inbox) = mpsc::channel::<String>(8);
         let (outbox, mut relay_out) = queue::channel::<String>(8);
-        let (frames, relay_frames) = mpsc::channel::<Vec<u8>>(8);
-        let (mut session_in, session_out, session_frames) = wrap(inbox, outbox, frames);
+        let (session_in, session_out, direct) = wrap_inner(inbox, outbox);
 
         // The page's side, offering one channel.
         let socket = UdpSocket::bind(SocketAddr::new(ip, 0)).await.unwrap();
@@ -1105,23 +1052,26 @@ mod tests {
             ))
             .await
         );
-        // Kaku's side opens a moment later and tells the helper.
-        let told = tokio::select! {
-            told = session_in.recv() => told,
-            _ = drive(&mut page, &socket, |_, _| false) => None,
-        };
-        assert_eq!(told.as_deref(), Some(PATH_CHANGED));
+        // Kaku's side opens a moment later and publishes the path in `direct`.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while direct.lock().is_none() {
+            assert!(Instant::now() < deadline, "Kaku side did not open path");
+            let _ = tokio::time::timeout(
+                Duration::from_millis(20),
+                drive(&mut page, &socket, |_, _| false),
+            )
+            .await;
+        }
         Some(Opened {
             page,
             socket,
             channel,
             path,
+            direct,
             page_in,
             relay_out,
-            relay_frames,
             session_in,
             session_out,
-            session_frames,
         })
     }
 
@@ -1174,29 +1124,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_offered_channel_carries_frames_and_page_messages() {
+    async fn an_offered_channel_carries_text_and_page_messages() {
         let Some(mut o) = open().await else { return };
-        let mut frame = vec![0u8; 40 * 1024];
-        frame[1] = 9;
-        o.session_frames.send(frame).await.unwrap();
+        let large = format!(
+            "{{\"type\":\"frame\",\"data\":\"{}\"}}",
+            "x".repeat(40 * 1024)
+        );
+        o.session_out.send(large.clone()).await.unwrap();
         o.session_out
             .send("{\"type\":\"pong\"}".into())
             .await
             .unwrap();
         let texts = heard(&mut o, 2).await;
-        assert!(!texts[0].0);
-        assert_eq!(texts[0].1.len(), 40 * 1024);
-        assert_eq!(texts[0].1[1], 9);
+        assert_eq!(texts[0], (true, large.into_bytes()));
         assert_eq!(texts[1], (true, b"{\"type\":\"pong\"}".to_vec()));
 
-        // Each lane's last word on the relay says it moved, so the page
+        // The lane's last word on the relay says it moved, so the page
         // takes the path's messages after those still on the way.
-        let marker = o.relay_frames.try_recv().unwrap();
-        assert_eq!(marker, ready_frame(o.path));
-        assert!(
-            o.relay_frames.try_recv().is_err(),
-            "the frame went by the relay"
-        );
         assert_eq!(o.relay_out.recv().await.unwrap(), ready_text(o.path));
 
         // What the page sends on the channel waits for its own `rtc_ready`
@@ -1237,7 +1181,14 @@ mod tests {
         let Some(mut o) = open().await else { return };
         let close = serde_json::json!({ "type": "rtc_close", "id": o.path }).to_string();
         o.page_in.send(close).await.unwrap();
-        assert_eq!(o.session_in.recv().await.as_deref(), Some(PATH_CHANGED));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while o.direct.lock().is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "path was not cleared after rtc_close"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         o.session_out
             .send("{\"type\":\"pong\"}".into())
             .await
@@ -1246,8 +1197,6 @@ mod tests {
             o.relay_out.recv().await.as_deref(),
             Some("{\"type\":\"pong\"}")
         );
-        o.session_frames.send(vec![0, 1]).await.unwrap();
-        assert_eq!(o.relay_frames.recv().await, Some(vec![0, 1]));
     }
 
     #[tokio::test]
@@ -1261,7 +1210,6 @@ mod tests {
         let closed: serde_json::Value = serde_json::from_str(&closed.unwrap()).unwrap();
         assert_eq!(closed["type"], "rtc_closed");
         assert_eq!(closed["id"], o.path);
-        assert_eq!(o.session_in.recv().await.as_deref(), Some(PATH_CHANGED));
         o.session_out
             .send("{\"type\":\"pong\"}".into())
             .await
@@ -1286,8 +1234,7 @@ mod tests {
         let sdp = std::fs::read_to_string(&offer_path).unwrap();
         let (page_in, inbox) = mpsc::channel::<String>(8);
         let (outbox, mut relay_out) = queue::channel::<String>(8);
-        let (frames, _relay_frames) = mpsc::channel::<Vec<u8>>(4);
-        let (mut session_in, session_out, session_frames) = wrap(inbox, outbox, frames);
+        let (mut session_in, session_out) = wrap(inbox, outbox);
         let offer = serde_json::json!({ "type": "rtc_offer", "sdp": sdp });
         page_in.send(offer.to_string()).await.unwrap();
         let answer = tokio::time::timeout(Duration::from_secs(5), relay_out.recv())
@@ -1301,12 +1248,6 @@ mod tests {
         page_in.send(ready.to_string()).await.unwrap();
         let until = Instant::now() + Duration::from_secs(20);
         while let Ok(Some(text)) = tokio::time::timeout_at(until.into(), session_in.recv()).await {
-            if text == PATH_CHANGED {
-                continue;
-            }
-            let mut frame = vec![0u8; 300 * 1024];
-            frame[1] = 7;
-            session_frames.send(frame).await.unwrap();
             session_out
                 .send(text.replace("ping", "pong"))
                 .await

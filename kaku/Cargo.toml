@@ -27,7 +27,6 @@ base64.workspace = true
 chrono.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
-clap_complete_fig.workspace = true
 codec.workspace = true
 config.workspace = true
 crossterm.workspace = true

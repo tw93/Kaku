@@ -209,23 +209,9 @@ impl NSRange {
 }
 
 #[derive(Clone)]
-pub enum BackendImpl {
-    Cgl(Rc<cglbits::GlState>),
-    Egl(Rc<crate::egl::GlState>),
-}
-
-impl BackendImpl {
-    pub fn update(&self) {
-        if let Self::Cgl(be) = self {
-            be.update();
-        }
-    }
-}
-
-#[derive(Clone)]
 pub struct GlContextPair {
     pub context: Rc<glium::backend::Context>,
-    pub backend: BackendImpl,
+    pub backend: Rc<cglbits::GlState>,
 }
 
 fn gl_layer_is_opaque(window_opacity: f32) -> BOOL {
@@ -237,85 +223,20 @@ fn gl_layer_is_opaque(window_opacity: f32) -> BOOL {
 }
 
 impl GlContextPair {
-    /// on macOS we first try to initialize EGL by dynamically loading it.
-    /// The system doesn't provide an EGL implementation, but the ANGLE
-    /// project (and MetalANGLE) both provide implementations.
-    /// The ANGLE EGL implementation wants a CALayer descendant passed
-    /// as the EGLNativeWindowType.
-    pub fn create(view: id, window_opacity: f32) -> anyhow::Result<Self> {
+    pub fn create(view: id) -> anyhow::Result<Self> {
         let behavior = if cfg!(debug_assertions) {
             glium::debug::DebugCallbackBehavior::DebugMessageOnError
         } else {
             glium::debug::DebugCallbackBehavior::Ignore
         };
 
-        // Let's first try to initialize EGL...
-        let (context, backend) = match if config::configuration().prefer_egl {
-            // ANGLE wants a layer, so tell the view to create one.
-            // Importantly, we must set its scale to 1.0 prior to initializing
-            // EGL to prevent undesirable scaling.
-            let layer: id;
-            let layer_opaque = gl_layer_is_opaque(window_opacity);
-            unsafe {
-                let _: () = msg_send![view, setWantsLayer: YES];
-                layer = msg_send![view, layer];
-                let _: () = msg_send![layer, setContentsScale: 1.0f64];
-                let _: () = msg_send![layer, setOpaque: layer_opaque];
-            };
-
-            let conn = Connection::get().ok_or_else(|| anyhow!("connection not initialized"))?;
-
-            let state = match conn.gl_connection.borrow().as_ref() {
-                None => crate::egl::GlState::create(None, layer as *const c_void),
-                Some(glconn) => crate::egl::GlState::create_with_existing_connection(
-                    glconn,
-                    layer as *const c_void,
-                ),
-            };
-
-            if state.is_ok() {
-                conn.gl_connection
-                    .borrow_mut()
-                    .replace(Rc::clone(state.as_ref().unwrap().get_connection()));
-
-                // ANGLE will create a CAMetalLayer as a sublayer of our provided
-                // layer.  Even though CALayer defaults to !opaque, CAMetalLayer
-                // defaults to opaque, so we need to find that layer and fix
-                // the opacity so that our alpha values are respected.
-                unsafe {
-                    let sublayers: id = msg_send![layer, sublayers];
-                    let layer_count = sublayers.count();
-                    for i in 0..layer_count {
-                        let sublayer = sublayers.objectAtIndex(i);
-                        let _: () = msg_send![sublayer, setOpaque: layer_opaque];
-                    }
-                }
-            }
-
-            state
-        } else {
-            Err(anyhow!("prefers not to use EGL"))
-        } {
-            Ok(backend) => {
-                let backend = Rc::new(backend);
-                let context =
-                    unsafe { glium::backend::Context::new(Rc::clone(&backend), true, behavior) }?;
-                (context, BackendImpl::Egl(backend))
-            }
-            // ... and then fallback to the deprecated platform provided CGL
-            Err(err) => {
-                log::debug!("EGL init failed: {:#}, falling back to CGL", err);
-                // CGL doesn't need a layer-backed NSView. Keeping one around
-                // retains extra AppKit backing IOSurfaces for no benefit.
-                unsafe {
-                    let _: () = msg_send![view, setWantsLayer: NO];
-                }
-                let backend = Rc::new(cglbits::GlState::create(view)?);
-                let context =
-                    unsafe { glium::backend::Context::new(Rc::clone(&backend), true, behavior) }?;
-                (context, BackendImpl::Cgl(backend))
-            }
-        };
+        // CGL doesn't need a layer-backed NSView. Keeping one around
+        // retains extra AppKit backing IOSurfaces for no benefit.
+        unsafe {
+            let _: () = msg_send![view, setWantsLayer: NO];
+        }
+        let backend = Rc::new(cglbits::GlState::create(view)?);
+        let context = unsafe { glium::backend::Context::new(Rc::clone(&backend), true, behavior) }?;
 
         Ok(Self { context, backend })
     }
@@ -2994,11 +2915,7 @@ impl WindowInner {
                 let fullscreen_like = transition_active
                     || native_fullscreen
                     || window_view.simple_fullscreen_active.get();
-                if inner
-                    .gl_context_pair
-                    .as_ref()
-                    .is_some_and(|pair| matches!(&pair.backend, BackendImpl::Cgl(_)))
-                {
+                if inner.gl_context_pair.is_some() {
                     let defer_ms = if fullscreen_like {
                         FULLSCREEN_DISPLAY_CHANGE_OPENGL_PRESENT_DEFER_MS
                     } else {
@@ -4407,7 +4324,7 @@ impl Keyboard {
 impl Inner {
     fn enable_opengl(&mut self) -> anyhow::Result<Rc<glium::backend::Context>> {
         let view = self.view_id.as_ref().unwrap().load();
-        let glium_context = GlContextPair::create(*view, self.config.window_background_opacity)?;
+        let glium_context = GlContextPair::create(*view)?;
 
         self.gl_context_pair.replace(glium_context.clone());
 
@@ -5916,34 +5833,13 @@ mod tests {
     }
 
     #[test]
-    fn hotkey_options_egl_layer_opacity_uses_effective_window_config() {
+    fn hotkey_options_layer_opacity_uses_effective_window_config() {
         for (global_opacity, window_opacity, expected) in [(1., 0.5, NO), (0.5, 1., YES)] {
             assert_ne!(gl_layer_is_opaque(global_opacity), expected);
             assert_eq!(gl_layer_is_opaque(window_opacity), expected);
         }
         assert_eq!(gl_layer_is_opaque(0.), NO);
         assert_eq!(gl_layer_is_opaque(0.999), NO);
-    }
-
-    #[test]
-    fn hotkey_options_egl_layer_opacity_wiring() {
-        let source = include_str!("window.rs");
-        let create = production_method(source, "pub fn create(view:");
-        assert!(!create.contains("config::configuration().window_background_opacity"));
-        assert!(create.contains("config::configuration().prefer_egl"));
-        assert!(create.contains("let layer_opaque = gl_layer_is_opaque(window_opacity)"));
-        assert!(create.contains("setOpaque: layer_opaque"));
-        let enable = source
-            .split("impl Inner {\n")
-            .nth(1)
-            .unwrap()
-            .split("fn translate_key_event(")
-            .next()
-            .unwrap();
-        assert!(
-            enable.contains("GlContextPair::create(*view, self.config.window_background_opacity)")
-        );
-        assert!(!create.contains("inner.borrow"));
     }
 
     #[test]

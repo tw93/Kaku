@@ -3,14 +3,10 @@
 //! Used by both the Cmd+L overlay (kaku-gui binary) and the `k` standalone CLI.
 //! All types and functions here are free of GUI/termwiz dependencies.
 
-pub(crate) mod approval;
+pub mod approval;
 mod command_args;
 pub(crate) mod compact;
-// `suggestion` is only reached via the chat overlay (mod tree under main.rs),
-// not from any item in the lib target. The lib's dead-code lint would
-// otherwise flag the whole module as unused.
-#[allow(dead_code)]
-pub(crate) mod suggestion;
+pub mod suggestion;
 pub(crate) mod summarize;
 pub(crate) mod title;
 
@@ -70,7 +66,7 @@ pub enum StreamMsg {
 ///
 /// Dynamic fields (date, cwd, locale) are intentionally excluded; they are
 /// injected as a separate user message via `build_environment_message`.
-pub(crate) fn build_system_prompt() -> String {
+pub fn build_system_prompt() -> String {
     let fragments = [
         strip_prompt_metadata(include_str!("../../../assets/prompts/chat/voice.txt")),
         strip_prompt_metadata(include_str!("../../../assets/prompts/chat/safety.txt")),
@@ -120,7 +116,7 @@ pub(crate) fn strip_prompt_metadata(s: &str) -> &str {
 /// single change adjusts both. Fields default to "off" so callers explicitly
 /// opt in to extra context.
 #[derive(Default)]
-pub(crate) struct EnvironmentInputs<'a> {
+pub struct EnvironmentInputs<'a> {
     pub cwd: &'a str,
     /// Remote host owning `cwd` when the pane is inside an ssh session.
     /// The overlay disables local tools in that case; this line tells the
@@ -142,7 +138,7 @@ pub(crate) struct EnvironmentInputs<'a> {
 /// transport. Field selection is driven by `EnvironmentInputs` so behavior
 /// stays in lockstep across surfaces; see the previous separate implementations
 /// in `cli_chat` and `overlay/ai_chat/prompt_context.rs` (now thin wrappers).
-pub(crate) fn build_environment_message(input: &EnvironmentInputs<'_>) -> ApiMessage {
+pub fn build_environment_message(input: &EnvironmentInputs<'_>) -> ApiMessage {
     let mut s = String::new();
     let now = chrono::Local::now();
     s.push_str(&format!(
@@ -330,7 +326,7 @@ pub(crate) fn middle_truncate(s: &str, max: usize) -> String {
 #[allow(clippy::too_many_arguments)]
 /// Hard cap on agent loop iterations within one user message. Surfaced in
 /// the overlay's "Round N / MAX" status line so the two stay in lockstep.
-pub(crate) const MAX_AGENT_ROUNDS: usize = 25;
+pub const MAX_AGENT_ROUNDS: usize = 25;
 /// Soft warning threshold inside the agent loop; `MAX_AGENT_ROUNDS - 5`.
 const SOFT_ROUND_WARN: usize = MAX_AGENT_ROUNDS - 5;
 const MAX_HISTORY_BYTES: usize = 120_000;
@@ -385,7 +381,7 @@ fn compact_and_validate_responses_state(
 
 #[allow(clippy::too_many_arguments)] // grandfathered; bundling into a struct
                                      // is tracked separately.
-pub(crate) fn run_agent(
+pub fn run_agent(
     client: AiClient,
     model: String,
     mut messages: Vec<ApiMessage>,
@@ -829,7 +825,7 @@ fn record_tool_result(
 /// Generate a short title for a conversation (≤ `TITLE_MAX_CHARS` chars).
 /// Runs on a background thread. Delegates to `title::generate_title`, which
 /// uses the Piebald-style JSON prompt and prefers `fast_model` for cost.
-pub(crate) fn generate_summary(
+pub fn generate_summary(
     client: &AiClient,
     messages: &[PersistedMessage],
 ) -> anyhow::Result<String> {
@@ -841,7 +837,7 @@ pub(crate) fn generate_summary(
 /// Hard cap on persistent memory entries kept on disk + injected into the
 /// environment message. Surfaced in the overlay status line so the cap
 /// shown to the user matches the curator's actual limit.
-pub(crate) const MAX_MEMORY_ENTRIES: usize = 30;
+pub const MAX_MEMORY_ENTRIES: usize = 30;
 const MAX_MSG_CHARS: usize = 2_000;
 
 fn memory_curator_lock() -> &'static Mutex<()> {
@@ -850,7 +846,7 @@ fn memory_curator_lock() -> &'static Mutex<()> {
 }
 
 /// Analyze a completed conversation and update the local memory file.
-pub(crate) fn maybe_extract_memories(client: &AiClient, messages: &[PersistedMessage]) {
+pub fn maybe_extract_memories(client: &AiClient, messages: &[PersistedMessage]) {
     if messages.len() < 2 {
         return;
     }
@@ -980,13 +976,12 @@ fn limit_memory_entries(text: &str, max: usize) -> String {
 ///
 /// Single source of truth for both the Cmd+L overlay and the `k` CLI; changing
 /// this here adjusts both surfaces consistently.
-pub(crate) const MAX_HISTORY_PAIRS: usize = 10;
+pub const MAX_HISTORY_PAIRS: usize = 10;
 
 /// Shared AI chat engine used by both the overlay and the `k` CLI.
 ///
 /// Manages conversation state (load, save, cwd), builds API messages,
 /// and dispatches to `run_agent`.
-#[allow(dead_code)]
 pub struct Engine {
     pub active_id: ai_conversations::OpenConversation,
     pub messages: Vec<PersistedMessage>,
@@ -998,7 +993,6 @@ pub struct Engine {
     running: Option<std::sync::mpsc::Receiver<()>>,
 }
 
-#[allow(dead_code)]
 impl Engine {
     /// Create an engine on a conversation this chat has opened.
     pub fn new(

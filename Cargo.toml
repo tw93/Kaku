@@ -105,7 +105,6 @@ cgl = "0.3"
 chrono = {version="0.4", default-features=false, features=["unstable-locales", "serde"]}
 clap = {version="4.0", features=["derive"]}
 clap_complete = "4.4"
-clap_complete_fig = "4.0"
 cocoa = "=0.25.0"
 codec = { path = "crates/codec" }
 color-funcs = { path = "lua-api-crates/color-funcs" }
@@ -146,7 +145,6 @@ futures-util = "0.3"
 gethostname = "0.5"
 getrandom = "0.3.1"
 git2 = { version = "0.21", default-features = false, features = ["https", "vendored-libgit2", "vendored-openssl"] }
-gl_generator = "0.14"
 glium = { version = "0.35", default-features = false }
 governor = {version="0.5", default-features=false, features=["std"]}
 guillotiere = "0.6"
@@ -155,7 +153,6 @@ heapless = "0.8"
 hdrhistogram = "7.1"
 hex = {version="0.4", default-features=false}
 hostname = "0.4"
-http_req = "0.11"
 ignore = "0.4"
 humansize = "2.1"
 humantime = "2.1"
@@ -168,7 +165,6 @@ lazy_static = "1.4"
 leb128 = "0.2"
 lfucache = { path = "crates/lfucache" }
 libc = "0.2"
-libloading = "0.8"
 libssh-rs = "0.3.8"
 line_drawing = "0.8"
 log = "0.4"
@@ -221,7 +217,6 @@ rayon = "1.10"
 rcgen = "0.12"
 regex = "1"
 reqwest = "0.12"
-rustyline = "14"
 resize = "0.5"
 rstest = "0.21"
 rusqlite = "0.32"

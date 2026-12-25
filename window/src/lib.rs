@@ -33,7 +33,6 @@ use thiserror::Error;
 use url::Url;
 pub mod bitmaps;
 pub use wezterm_color_types as color;
-mod configuration;
 pub mod connection;
 pub mod os;
 pub mod screen;
@@ -57,8 +56,6 @@ pub fn drain_spawn_queue_burst(max_funcs: usize) -> bool {
 
 #[cfg(target_os = "macos")]
 pub use spawn::{main_thread_queue_state, rescue_main_thread_queue};
-
-mod egl;
 
 pub use bitmaps::{BitmapImage, Image};
 pub use connection::*;

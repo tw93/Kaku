@@ -84,7 +84,6 @@ enum Shell {
     Fish,
     PowerShell,
     Zsh,
-    Fig,
 }
 
 impl CompletionGenerator for Shell {
@@ -95,7 +94,6 @@ impl CompletionGenerator for Shell {
             Shell::Fish => shells::Fish.file_name(name),
             Shell::PowerShell => shells::PowerShell.file_name(name),
             Shell::Zsh => shells::Zsh.file_name(name),
-            Shell::Fig => clap_complete_fig::Fig.file_name(name),
         }
     }
 
@@ -106,7 +104,6 @@ impl CompletionGenerator for Shell {
             Shell::Fish => shells::Fish.generate(cmd, buf),
             Shell::PowerShell => shells::PowerShell.generate(cmd, buf),
             Shell::Zsh => shells::Zsh.generate(cmd, buf),
-            Shell::Fig => clap_complete_fig::Fig.generate(cmd, buf),
         }
     }
 }
