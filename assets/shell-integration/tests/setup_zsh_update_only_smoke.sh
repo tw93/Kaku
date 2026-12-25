@@ -131,6 +131,17 @@ if command -v zsh >/dev/null 2>&1; then
   ')"
   [[ "$repeated_queries" == "2" ]] || fail "identical AI queries did not emit two changes"
 
+  # `kaku init` records where the app lives in bin/k; the `k` function must ask
+  # that wrapper first or an app outside /Applications is never found.
+  mkdir -p "$tmp_home/.config/kaku/zsh/bin"
+  printf '#!/bin/sh\necho "wrapper $1"\n' >"$tmp_home/.config/kaku/zsh/bin/k"
+  chmod +x "$tmp_home/.config/kaku/zsh/bin/k"
+  k_output="$(HOME="$tmp_home" TERM=xterm-256color TERM_PROGRAM=Kaku zsh -dfc '
+    source "$HOME/.config/kaku/zsh/kaku.zsh" >/dev/null 2>&1
+    k hello
+  ')"
+  [[ "$k_output" == "wrapper hello" ]] || fail "k did not use the installed wrapper: $k_output"
+
   # Execute the generated prompt hook, not a source-text match (#551).
   mouse_reset="$(HOME="$tmp_home" TERM=xterm-256color TERM_PROGRAM=Kaku zsh -dfc '
     add-zsh-hook() { :; }

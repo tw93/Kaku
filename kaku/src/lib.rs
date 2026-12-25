@@ -789,6 +789,35 @@ const GRAY: &str = "\x1b[0;90m";
 const YELLOW: &str = "\x1b[0;33m";
 const RESET: &str = "\x1b[0m";
 
+#[derive(Debug, PartialEq, Eq)]
+enum MenuLetterAction {
+    Open(usize),
+    Select(usize),
+}
+
+/// A letter opens the menu item it starts. When several items share it (`chat`
+/// and `config`), it moves the selection through them and Enter opens one.
+fn menu_letter_action(names: &[&str], selected: usize, letter: char) -> Option<MenuLetterAction> {
+    let letter = letter.to_ascii_lowercase();
+    let matches: Vec<usize> = names
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| name.starts_with(letter))
+        .map(|(idx, _)| idx)
+        .collect();
+    match matches.as_slice() {
+        [] => None,
+        [only] => Some(MenuLetterAction::Open(*only)),
+        [first, ..] => Some(MenuLetterAction::Select(
+            matches
+                .iter()
+                .copied()
+                .find(|idx| *idx > selected)
+                .unwrap_or(*first),
+        )),
+    }
+}
+
 fn select_main_menu_command() -> anyhow::Result<Option<SubCommand>> {
     use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
     use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
@@ -811,11 +840,7 @@ fn select_main_menu_command() -> anyhow::Result<Option<SubCommand>> {
             "Configure AI models, endpoints, and coding tools",
             MenuChoice::Ai,
         ),
-        (
-            "config",
-            "Manage terminal and assistant settings",
-            MenuChoice::Config,
-        ),
+        ("config", "Manage terminal settings", MenuChoice::Config),
         (
             "init",
             "Set up shell integration and install optional CLI tools",
@@ -950,14 +975,17 @@ fn select_main_menu_command() -> anyhow::Result<Option<SubCommand>> {
                 {
                     return Ok(None);
                 }
-                // Letter shortcuts: first character of each menu item name.
                 KeyCode::Char(c) if can_use_menu_char_shortcut(key.modifiers) => {
-                    let lower = c.to_ascii_lowercase();
-                    if let Some((_, _, choice)) = MENU_ITEMS
-                        .iter()
-                        .find(|(name, _, _)| name.as_bytes().first().copied() == Some(lower as u8))
-                    {
-                        return Ok(Some(to_subcommand(*choice)));
+                    let names = MENU_ITEMS.map(|(name, _, _)| name);
+                    match menu_letter_action(&names, selected, c) {
+                        Some(MenuLetterAction::Open(idx)) => {
+                            return Ok(Some(to_subcommand(MENU_ITEMS[idx].2)));
+                        }
+                        Some(MenuLetterAction::Select(idx)) => {
+                            selected = idx;
+                            render_menu(selected, GREEN, PURPLE_BOLD, GRAY, RESET)?;
+                        }
+                        None => {}
                     }
                 }
                 KeyCode::Esc => return Ok(None),
@@ -1067,5 +1095,21 @@ mod remote_tests {
             None
         );
         assert_eq!(relay_down_note(Some(&status(false, "x", 0)), relay), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::menu_letter_action;
+    use super::MenuLetterAction::*;
+
+    #[test]
+    fn menu_letters_reach_every_item() {
+        let names = ["chat", "ai", "config", "doctor"];
+        assert_eq!(menu_letter_action(&names, 0, 'D'), Some(Open(3)));
+        assert_eq!(menu_letter_action(&names, 0, 'c'), Some(Select(2)));
+        assert_eq!(menu_letter_action(&names, 2, 'c'), Some(Select(0)));
+        assert_eq!(menu_letter_action(&names, 1, 'c'), Some(Select(2)));
+        assert_eq!(menu_letter_action(&names, 0, 'x'), None);
     }
 }

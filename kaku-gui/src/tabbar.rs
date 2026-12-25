@@ -780,11 +780,11 @@ fn foreground_process_title(pane: &dyn mux::pane::Pane) -> Option<String> {
     process_title_from_program(&proc_name)
 }
 
-/// Whether the pane's foreground program is an AI agent CLI (Claude Code,
-/// Codex): its last full-screen view is the conversation, worth keeping
-/// across a restart, unlike vim or htop.
+/// Whether the pane's foreground program is an AI agent CLI: its last
+/// full-screen view is the conversation, worth keeping across a restart, unlike
+/// vim or htop.
 pub(crate) fn foreground_is_agent_cli(pane: &dyn mux::pane::Pane) -> bool {
-    foreground_agent_cli(pane).is_some_and(|program| matches!(program, "claude" | "codex"))
+    foreground_agent_cli(pane).is_some()
 }
 
 /// The agent and topic the window's top right would show for this tab's

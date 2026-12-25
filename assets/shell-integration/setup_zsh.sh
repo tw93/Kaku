@@ -1341,7 +1341,7 @@ alias glgp='git log --stat -p'
     emulate -L zsh
     local k_cmd
     for _candidate in \
-        "\${KAKU_ZSH_DIR:+\$KAKU_ZSH_DIR/../../MacOS/k}" \
+        "\$KAKU_ZSH_DIR/bin/k" \
         "\$HOME/Applications/Kaku.app/Contents/MacOS/k" \
         "/Applications/Kaku.app/Contents/MacOS/k"; do
         if [[ -x "\$_candidate" ]]; then

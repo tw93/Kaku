@@ -827,9 +827,12 @@ impl App {
             let value_part = trimmed[eq_pos + 1..].trim();
 
             // Handle different value types
-            if value_part.starts_with("wezterm.font(") {
+            if let Some(arg) = value_part.strip_prefix("wezterm.font(") {
                 // Extract font name from wezterm.font('Name') or wezterm.font("Name")
-                return Self::extract_quoted_arg(value_part, "wezterm.font(");
+                return arg
+                    .starts_with(['\'', '"'])
+                    .then(|| Self::parse_lua_short_string(arg))
+                    .flatten();
             }
             // Unknown wezterm API call (e.g. wezterm.font_with_fallback): skip to
             // avoid corrupting the value on write-back via to_lua_value.
@@ -884,17 +887,6 @@ impl App {
 
     fn is_kaku_auto_color_scheme_expr(raw: &str) -> bool {
         raw.trim() == KAKU_AUTO_COLOR_SCHEME_EXPR
-    }
-
-    fn extract_quoted_arg(s: &str, prefix: &str) -> Option<String> {
-        let rest = s.strip_prefix(prefix)?;
-        let quote = rest.chars().next()?;
-        if quote != '\'' && quote != '"' {
-            return None;
-        }
-        let inner = &rest[1..];
-        let end = inner.find(quote)?;
-        Some(inner[..end].to_string())
     }
 
     fn strip_trailing_comment(s: &str) -> String {
@@ -1533,7 +1525,7 @@ impl App {
                     format!("'{}'", escape_lua_string(&field.value))
                 }
             }
-            "font" => format!("wezterm.font('{}')", field.value),
+            "font" => format!("wezterm.font('{}')", escape_lua_string(&field.value)),
             "font_size"
             | "line_height"
             | "window_background_opacity"
@@ -2253,6 +2245,19 @@ return config
 
         app.fields[idx].value = "Always".to_string();
         assert_eq!(app.to_lua_value(&app.fields[idx]), "true");
+    }
+
+    #[test]
+    fn font_names_with_quotes_round_trip_as_valid_lua() {
+        let mut app = test_app();
+        let idx = app.fields.iter().position(|f| f.lua_key == "font").unwrap();
+        app.fields[idx].value = "Bob's \\ Mono".to_string();
+        let written = app.to_lua_value(&app.fields[idx]);
+        assert_eq!(written, r"wezterm.font('Bob\'s \\ Mono')");
+        assert_eq!(
+            App::extract_lua_value(&format!("config.font = {written}"), "font").as_deref(),
+            Some("Bob's \\ Mono")
+        );
     }
 
     #[test]

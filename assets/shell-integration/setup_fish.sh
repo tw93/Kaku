@@ -1132,7 +1132,7 @@ end
 # k - AI chat CLI bundled with Kaku.
 function k
     set -l k_cmd ""
-    for _candidate in "$HOME/Applications/Kaku.app/Contents/MacOS/k" "/Applications/Kaku.app/Contents/MacOS/k"
+    for _candidate in "$HOME/.config/kaku/fish/bin/k" "$HOME/Applications/Kaku.app/Contents/MacOS/k" "/Applications/Kaku.app/Contents/MacOS/k"
         if test -x "$_candidate"
             set k_cmd "$_candidate"
             break

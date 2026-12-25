@@ -323,7 +323,7 @@ mod tests {
     fn inline_details_preserve_commands() {
         use config::lua::mlua::Lua;
         let script = format!(
-            "{}\n{}\nresolve_appearance_color_scheme = function() return 'Kaku Dark' end\n\
+            "{}\n{}\nconfig = {{}}\nis_light_color_scheme = function() return false end\n\
              local output = ''\nlocal sent = ''\n\
              local pane = {{ inject_output = function(_, text) output = output .. text end,\n\
              send_text = function(_, text) sent = sent .. text end }}\n\
@@ -756,7 +756,8 @@ local fake_now = 100
 local function now_secs() return fake_now end
 local function ai_debug_log() end
 local function cleanup_ai_fix_job_files() end
-local function resolve_appearance_color_scheme() return 'Kaku Dark' end
+local config = {{}}
+local function is_light_color_scheme() return false end
 local files = {{}}
 local function read_text_file(p) return files[p] end
 local function read_text_file_limited(p) return files[p] end

@@ -221,7 +221,7 @@ fn builtin_kaku_theme(config: &Config) -> Option<CachedTheme> {
         .as_deref()
         .filter(|_| scheme_name_is_authoritative)
     {
-        Some("Kaku Dark") | Some("Kaku Theme") => {
+        Some("Kaku Dark") | Some("Kaku Theme") | Some("Auto") => {
             // The color_scheme field might hold "Kaku Dark" either because:
             //   (a) the user explicitly chose Kaku Dark, OR
             //   (b) the user chose Auto, but the TUI process evaluated the Lua
@@ -293,7 +293,10 @@ fn parse_color_scheme_selection_line(line: &str) -> Option<ColorSchemeSelection>
     {
         return Some(ColorSchemeSelection::Dark);
     }
-    if rhs.contains("get_appearance") || rhs.contains("resolve_kaku_color_scheme") {
+    if rhs_starts_with_quoted_literal(rhs, "Auto")
+        || rhs.contains("get_appearance")
+        || rhs.contains("resolve_kaku_color_scheme")
+    {
         return Some(ColorSchemeSelection::Auto);
     }
     Some(ColorSchemeSelection::Other)
@@ -531,6 +534,11 @@ mod tests {
         assert_eq!(
             parse_color_scheme_selection_line("config.color_scheme = 'Kaku Light'"),
             Some(ColorSchemeSelection::Light)
+        );
+        // The template `kaku.lua` tells users to write this literal.
+        assert_eq!(
+            parse_color_scheme_selection_line("config.color_scheme = 'Auto'"),
+            Some(ColorSchemeSelection::Auto)
         );
         assert_eq!(
             parse_color_scheme_selection_line("config.color_scheme = 'Pure White'"),

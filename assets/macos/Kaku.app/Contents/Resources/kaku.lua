@@ -173,6 +173,11 @@ local function resolve_kaku_color_scheme(scheme)
   return scheme
 end
 
+local function is_light_color_scheme(scheme)
+  scheme = resolve_kaku_color_scheme(scheme)
+  return scheme == 'Kaku Light' or scheme == 'Pure White'
+end
+
 -- Optional Claude Code theme sync with Kaku color scheme.
 -- Disabled by default because it writes ~/.claude.json.
 -- Set KAKU_CLAUDE_SYNC=1 to opt in.
@@ -1693,6 +1698,9 @@ local function should_skip_ai_fix_for_failed_command(failed_command, exit_code)
       lazygit = true,
       claude = true,
       codex = true,
+      kimi = true,
+      pi = true,
+      agy = true,
     }
     if interactive_or_remote[cmd] then
       return true
@@ -1797,7 +1805,7 @@ local function inject_ai_notice(pane, headline, detail, suggested_command)
   end
 
   local cmd = sanitize_suggested_command(suggested_command or "")
-  local is_light = resolve_appearance_color_scheme() == 'Kaku Light'
+  local is_light = is_light_color_scheme(config.color_scheme)
   local label_color = is_light and "\27[38;2;32;94;166m" or "\27[38;5;105m"
   local hint_color = is_light and "\27[38;5;244m" or "\27[38;5;249m"
   local summary_line = label_color .. "╭─ Kaku Assistant\27[0m  \27[1m" .. summary .. "\27[0m"
@@ -1834,7 +1842,7 @@ local function inject_ai_status(pane, message, full_text)
   local summary = full_text and trim_surrounding_whitespace(text)
     or normalize_ai_summary(text, "Checking this error now.")
   summary = summary:gsub("\n", "\r\n")
-  local is_light = resolve_appearance_color_scheme() == 'Kaku Light'
+  local is_light = is_light_color_scheme(config.color_scheme)
   local label_color = is_light and "\27[38;2;32;94;166m" or "\27[38;5;105m"
   local summary_color = full_text and "\27[0m"
     or (is_light and "\27[38;5;244m" or "\27[38;5;249m")
@@ -2505,8 +2513,8 @@ local kaku_yazi_theme_marker_end = "# ===== End Kaku Yazi Flavor (managed) =====
 
 local function current_yazi_flavor(window)
   local overrides = window and window:get_config_overrides() or {}
-  local scheme = resolve_kaku_color_scheme(overrides.color_scheme or config.color_scheme)
-  return (scheme == 'Kaku Light' or scheme == 'Pure White') and 'kaku-light' or 'kaku-dark'
+  return is_light_color_scheme(overrides.color_scheme or config.color_scheme) and 'kaku-light'
+    or 'kaku-dark'
 end
 
 local function strip_managed_yazi_theme_block(content)
@@ -3704,8 +3712,9 @@ wezterm.on('format-tab-title', function(tab, tabs, panes, effective_config, hove
   local has_bell = tab.has_unread_bell == true
   local tab_status = tab.status or 'none'
 
-  local tab_bg = tab_bar_colors and tab_bar_colors.background
-  local is_light = tab_bg == '#FFFCF0' or tab_bg == '#fffcf0'
+  -- Kaku Light and Pure White grounds.
+  local tab_bg = tostring(tab_bar_colors and tab_bar_colors.background or ''):lower()
+  local is_light = tab_bg == '#fffcf0' or tab_bg == '#ffffff'
   local attention_dot_color = is_light and '#AD8301' or KAKU.ORANGE
   -- Only attention gets a dot; a running state would need someone to keep
   -- feeding the terminal progress events to stay honest.
@@ -5358,7 +5367,8 @@ config.keys = (function() return {
   {
     key = '9',
     mods = 'CMD',
-    action = wezterm.action.ActivateTab(8),
+    -- The last tab, as in Safari and Chrome.
+    action = wezterm.action.ActivateTab(-1),
   },
 
   -- Command Input
