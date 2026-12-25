@@ -1219,12 +1219,16 @@
     return (IS_MAC ? MAC_SHORTCUTS : OTHER_SHORTCUTS)[mod + "+" + name] || null;
   };
 
-  // Kaku's tab keys: Cmd+1-9, Cmd+Shift+[ and ], Cmd+W, Cmd+T. Browsers keep
-  // most of these for their own tabs; in full screen the page asks for them
-  // with the Keyboard Lock API, and wherever they do arrive they act here.
+  // Kaku's tab keys: Cmd+1-8, Cmd+9 for the last tab, Cmd+Shift+[ and ],
+  // Cmd+W, Cmd+T. Browsers keep most of these for their own tabs; in full
+  // screen the page asks for them with the Keyboard Lock API, and wherever
+  // they do arrive they act here.
   const tabKey = (ev) => {
     if (!IS_MAC || !ev.metaKey || ev.ctrlKey || ev.altKey) return null;
-    if (!ev.shiftKey && /^Digit[1-9]$/.test(ev.code)) return { go: Number(ev.code.slice(5)) - 1 };
+    if (!ev.shiftKey && /^Digit[1-9]$/.test(ev.code)) {
+      const n = Number(ev.code.slice(5));
+      return { go: n === 9 ? tabs.length - 1 : n - 1 };
+    }
     if (ev.shiftKey && ev.code === "BracketLeft") return { step: -1 };
     if (ev.shiftKey && ev.code === "BracketRight") return { step: 1 };
     if (!ev.shiftKey && ev.code === "KeyW") return { close: true };
@@ -2931,7 +2935,7 @@
     if (cfg.font_size && !TOUCH) root.setProperty("--bar-font", Math.max(12, cfg.font_size - 1) + "px");
     const bar = cfg.tab_bar || {};
     // Kaku's attention dot: gold on the dark theme, darker on the light one.
-    const light = /^#fffcf0$/i.test(bar.background || "");
+    const light = /^#(fffcf0|ffffff)$/i.test(bar.background || "");
     root.setProperty("--dot", light ? "#AD8301" : "#daae76");
     for (const [name, value] of [["--bar-bg", bar.background], ["--tab-active-bg", bar.active_bg], ["--tab-active-fg", bar.active_fg],
       ["--tab-fg", bar.inactive_fg], ["--tab-hover-bg", bar.hover_bg], ["--tab-hover-fg", bar.hover_fg]]) {

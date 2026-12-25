@@ -1075,6 +1075,10 @@ test('history shortcuts do not duplicate tab actions or leak find keys', async t
   await focusHistory(mac);
   await mac.keyboard.press('Meta+2');
   assert.deepEqual(await mac.evaluate(() => messages.filter(m => m.type === 'attach').map(m => m.pane_id)), [2]);
+  await mac.keyboard.press('Meta+1');
+  await mac.keyboard.press('Meta+9');
+  // Cmd+9 is the last tab, not the ninth.
+  assert.deepEqual(await mac.evaluate(() => messages.filter(m => m.type === 'attach').map(m => m.pane_id)), [2, 1, 2]);
 });
 
 test('history copy keeps native selection and does not send terminal input', async t => {
