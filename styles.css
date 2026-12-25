@@ -1254,7 +1254,7 @@ html[lang^="zh"] .gallery-caption .line { margin-bottom: 0; }
 }
 .release-doc hr {
   border: 0;
-  border-top: 1px solid var(--border-soft);
+  border-top: 1px solid transparent;
   margin: 32px 0;
 }
 .release-doc ol {
