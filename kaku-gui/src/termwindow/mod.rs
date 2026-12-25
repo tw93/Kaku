@@ -497,6 +497,10 @@ fn lookup_ai_toast(event_name: &str) -> Option<&'static str> {
         ("kaku-toast-ai-no-suggestion", "No executable suggestion"),
         ("kaku-toast-ai-send-failed", "Failed to apply suggestion"),
         ("kaku-toast-ai-info", "Kaku Assistant update"),
+        (
+            "kaku-toast-ai-dangerous",
+            "Dangerous command loaded. Review it before running",
+        ),
     ];
     AI_TOAST_MAP
         .iter()

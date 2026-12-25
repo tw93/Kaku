@@ -1826,9 +1826,10 @@ local function finalize_shell_line(pane)
   if not pane then
     return
   end
-  -- Ensure prompt returns to an input-ready state without manual Enter.
+  -- Ensure prompt returns to an input-ready state without manual Enter. Clear
+  -- the line first: Enter must never run a command the user is halfway through.
   pcall(function()
-    pane:send_text("\n")
+    pane:send_text("\x15\n")
   end)
 end
 
@@ -1872,10 +1873,37 @@ local function clear_ai_progress_toast(window, pane)
   end)
 end
 
+-- Whether the cursor left the place it settled at once the prompt was drawn,
+-- which means someone is typing there. The first two polls only record it.
+local function ai_input_moved(pane, pane_state)
+  local ok, cursor = pcall(function() return pane:get_cursor_position() end)
+  if not ok or not cursor then
+    return false
+  end
+  local settled = pane_state.cursor
+  pane_state.cursor_polls = (pane_state.cursor_polls or 0) + 1
+  if not settled or pane_state.cursor_polls <= 2 then
+    pane_state.cursor = { x = cursor.x, y = cursor.y }
+    return false
+  end
+  return cursor.x ~= settled.x or cursor.y ~= settled.y
+end
+
 local function poll_ai_fix_job(window, pane, pane_id, job, failed_command, exit_code)
   local pane_state = ai_fix_state_by_pane[pane_id]
   if not pane_state or pane_state.pending_job_id ~= job.id then
     cleanup_ai_fix_job_files(job)
+    return
+  end
+
+  -- zsh reports typing itself; fish has no hook for it.
+  local _, shell = pcall(function() return basename(pane:get_foreground_process_name()) end)
+  if shell ~= "zsh" and shell ~= "-zsh" and ai_input_moved(pane, pane_state) then
+    pane_state.inflight = false
+    pane_state.pending_job_id = nil
+    clear_ai_fix_suggestion_state(pane_state)
+    cleanup_ai_fix_job_files(job)
+    clear_ai_progress_toast(window, pane)
     return
   end
 
@@ -2047,44 +2075,41 @@ local function build_ai_generate_messages(query, cwd, git_branch, terminal_outpu
 end
 
 -- Animates or clears the inline spinner used during `#` AI command generation.
--- The spinner lives on a dedicated line below the `# query` buffer, with the
--- cursor parked one row further down between frames. This avoids ESC[s/[u,
--- which `zle reset-prompt` clobbered (causing the buffer text to disappear).
--- Pass clear=true to erase the spinner row before injecting the command;
+-- It is drawn right after the `# query` buffer and always puts the cursor back,
+-- since the shell assumes the cursor stays where it left it: a frame that moved
+-- it by two cells ate two characters of whatever was typed next (#655).
+-- DECSC/DECRC within one write are safe; ESC[s/[u across writes were clobbered
+-- by `zle reset-prompt`. Autowrap is off so a frame never spills to a new row.
+-- Pass clear=true to erase the spinner before injecting the command;
 -- pass false/nil to draw or advance the animation.
 local function ctrl_ai_generate_spinner(pane, pane_state, clear)
-  if not pane_state then
+  if not pane_state or not pane then
     return
   end
   if clear then
     if pane_state.spinner_line_active then
       pcall(function()
-        pane:inject_output("\27[2D\27[K\27[?25h")
+        local cursor, drawn = pane:get_cursor_position(), pane_state.cursor
+        local erase = ""
+        if not drawn or cursor.y == drawn.y then
+          erase = string.format("\0277\27[%dG\27[K\0278", math.max(cursor.x, drawn and drawn.x or 0) + 1)
+        end
+        pane:inject_output(erase .. "\27[?25h")
       end)
       pane_state.spinner_line_active = false
     end
     return
   end
-  if not pane then
-    return
-  end
   local frames = { "✦", "✶", "✺", "✵", "✸", "✹", "✺" }
-  local n = #frames
-  local color_on = "\27[38;5;244m"
-  local color_off = "\27[0m"
-  if not pane_state.spinner_line_active then
-    local frame = frames[(pane_state.spinner_frame % n) + 1]
-    pcall(function()
-      pane:inject_output("\27[?25l " .. color_on .. frame .. color_off)
-    end)
-    pane_state.spinner_line_active = true
-  else
-    pane_state.spinner_frame = (pane_state.spinner_frame + 1) % n
-    local frame = frames[pane_state.spinner_frame + 1]
-    pcall(function()
-      pane:inject_output("\27[2D " .. color_on .. frame .. color_off)
-    end)
+  if pane_state.spinner_line_active then
+    pane_state.spinner_frame = (pane_state.spinner_frame + 1) % #frames
   end
+  pane_state.spinner_line_active = true
+  pcall(function()
+    pane:inject_output(
+      "\27[?25l\0277\27[?7l \27[38;5;244m" .. frames[pane_state.spinner_frame + 1] .. "\27[?7h\0278"
+    )
+  end)
 end
 
 local function safe_send_clear(pane, extra)
@@ -2102,6 +2127,14 @@ local function poll_ai_generate_job(window, pane, pane_id, job)
   if not pane_state or pane_state.pending_job_id ~= job.id then
     ai_debug_log("poll_ai_generate mismatch pane_id=" .. pane_id .. " expected=" .. job.id .. " got=" .. tostring(pane_state and pane_state.pending_job_id))
     cleanup_ai_fix_job_files(job)
+    return
+  end
+
+  if ai_input_moved(pane, pane_state) then
+    pane_state.inflight = false
+    pane_state.pending_job_id = nil
+    cleanup_ai_fix_job_files(job)
+    ctrl_ai_generate_spinner(pane, pane_state, true)
     return
   end
 
@@ -2238,7 +2271,11 @@ local function poll_ai_generate_job(window, pane, pane_id, job)
     return
   end
   if is_dangerous_command(command) then
-    inject_ai_status(pane, "Dangerous command loaded. Please review before running.")
+    -- A toast, not terminal output: the shell is still drawing the command, and
+    -- text written under it moves the cursor the shell is counting on.
+    pcall(function()
+      window:perform_action(wezterm.action.EmitEvent("kaku-toast-ai-dangerous"), pane)
+    end)
   end
 end
 
@@ -4120,6 +4157,7 @@ wezterm.on('user-var-changed', function(window, pane, name, value)
       fix_state.inflight = false
       fix_state.pending_job_id = nil
       clear_ai_fix_suggestion_state(fix_state)
+      clear_ai_progress_toast(window, pane)
       ai_debug_log("user-var-changed user typing cancelled ai fix pane_id=" .. pane_id)
       cancelled_any = true
     end
@@ -4217,6 +4255,7 @@ wezterm.on('user-var-changed', function(window, pane, name, value)
 
   pane_state.inflight = true
   pane_state.pending_job_id = nil
+  pane_state.cursor, pane_state.cursor_polls = nil, 0
   pcall(function()
     window:perform_action(wezterm.action.EmitEvent("kaku-toast-ai-analyzing"), pane)
   end)
@@ -4302,6 +4341,7 @@ wezterm.on('user-var-changed', function(window, pane, name, value)
   pane_state.inflight_since = now_secs()
   pane_state.pending_job_id = nil
   pane_state.spinner_frame = 0
+  pane_state.cursor, pane_state.cursor_polls = nil, 0
   pane_state.spinner_line_active = false
 
   local cwd = pane_cwd(pane)

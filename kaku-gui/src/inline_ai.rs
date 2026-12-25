@@ -340,7 +340,8 @@ mod tests {
             .call(message)
             .unwrap();
         assert!(output.contains(&message.replace('\n', "\r\n")));
-        assert_eq!(sent, "\n");
+        // Clears the line first, so Enter never runs a half-typed command.
+        assert_eq!(sent, "\u{15}\n");
         let (output, _): (String, String) = Lua::new()
             .load(&script)
             .call("Safe\u{1b}]52;c;payload\u{7}\u{9b}31m\rtext")
@@ -349,6 +350,46 @@ mod tests {
         assert!(!output.contains('\u{7}'));
         assert!(!output.contains('\u{9b}'));
         assert!(!output.contains("\rtext"));
+    }
+
+    /// #655: a frame that moved the cursor ate two characters of the command
+    /// typed while `#` was generating, so `rm -rf` read as `rmrf`.
+    #[test]
+    fn generate_spinner_keeps_the_cursor_and_stops_when_typing() {
+        let script = format!(
+            "{}\n{}\n\
+             local output, x = '', 8\n\
+             local pane = {{ inject_output = function(_, text) output = output .. text end,\n\
+             get_cursor_position = function() return {{ x = x, y = 3 }} end }}\n\
+             local state = {{ spinner_frame = 0, cursor_polls = 0 }}\n\
+             local moved = {{}}\n\
+             ctrl_ai_generate_spinner(pane, state)\n\
+             for i = 1, 4 do\n\
+               if i == 4 then x = 10 end\n\
+               moved[i] = ai_input_moved(pane, state)\n\
+               if not moved[i] then ctrl_ai_generate_spinner(pane, state) end\n\
+             end\n\
+             local frames = output\n\
+             output = ''\n\
+             ctrl_ai_generate_spinner(pane, state, true)\n\
+             return frames, output, moved[3], moved[4]",
+            bundled_lua_section(
+                "local function ai_input_moved",
+                "local function poll_ai_fix_job"
+            ),
+            bundled_lua_section(
+                "local function ctrl_ai_generate_spinner",
+                "local function safe_send_clear"
+            ),
+        );
+        let (frames, clear, still, typed): (String, String, bool, bool) =
+            config::lua::mlua::Lua::new().load(&script).eval().unwrap();
+        assert_eq!(frames.matches("\u{1b}7").count(), 4);
+        assert_eq!(frames.matches("\u{1b}8").count(), 4);
+        assert!(!frames.contains("\u{1b}[2D"));
+        assert_eq!((still, typed), (false, true));
+        // Erased from the cursor, past the two characters typed meanwhile.
+        assert_eq!(clear, "\u{1b}7\u{1b}[11G\u{1b}[K\u{1b}8\u{1b}[?25h");
     }
 
     fn assert_bundled_context_utf8(generate: bool, max_bytes: usize) {
@@ -827,7 +868,7 @@ return {{
         let injected: String = actionable.get("injected").unwrap();
         assert!(injected.contains("Kaku Assistant"));
         assert!(injected.contains("npm install"));
-        assert_eq!(actionable.get::<_, String>("sent").unwrap(), "\n");
+        assert_eq!(actionable.get::<_, String>("sent").unwrap(), "\u{15}\n");
         assert!(actionable.get::<_, bool>("has_suggestion").unwrap());
     }
 }

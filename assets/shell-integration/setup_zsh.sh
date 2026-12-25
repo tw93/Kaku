@@ -1712,6 +1712,11 @@ _kaku_cancel_ai_on_typing() {
         _kaku_set_ai_user_var "kaku_user_typing" "1" || true
         _kaku_ai_cancel_sent=1
     fi
+    # Editing a submitted "# query" line drops the request (#655).
+    if (( \${_kaku_ai_waiting:-0} )) && [[ "\$CURSOR:\$BUFFER" != "\$_kaku_ai_waiting_line" ]]; then
+        _kaku_ai_waiting=0
+        _kaku_set_ai_user_var "kaku_user_typing" "1" || true
+    fi
 }
 
 _kaku_reset_ai_cancel_flag() {
@@ -1770,6 +1775,7 @@ _kaku_ai_query_accept_line() {
             if _kaku_set_ai_user_var "kaku_ai_query" "" && _kaku_set_ai_user_var "kaku_ai_query" "[mode:\${mode}] \${body}"; then
                 _kaku_ai_waiting=1
                 _kaku_ai_waiting_ts=\$EPOCHSECONDS
+                _kaku_ai_waiting_line="\$CURSOR:\$BUFFER"
                 # Keep # query visible; Lua sends \x15 to clear it when result arrives.
                 # Do NOT call 'zle reset-prompt' here: it redraws the prompt with
                 # BUFFER still set, causing the query line to appear twice.
