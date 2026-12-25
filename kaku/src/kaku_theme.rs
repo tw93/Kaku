@@ -456,13 +456,189 @@ pub fn current_theme_palette() -> ThemePalette {
     current_theme().palette
 }
 
+/// Every line first-run setup used to append to the user's kaku.lua, in the two
+/// forms it had (`63633b87^` and `63633b87`), without blank lines.
+const GENERATED_THEME_LINES: &str = r"
+-- ===== Kaku Theme =====
+config.colors = {
+  foreground = '#d4d4d4',
+  background = '#1e1e1e',
+  cursor_bg = '#569cd6',
+  cursor_fg = '#1e1e1e',
+  cursor_border = '#569cd6',
+  selection_bg = '#264f78',
+  selection_fg = '#d4d4d4',
+  ansi = {'#000000', '#cd3131', '#0dbc79', '#e5e510', '#2472c8', '#bc3fbc', '#11a8cd', '#e5e5e5'},
+  brights = {'#666666', '#f14c4c', '#23d18b', '#f5f543', '#3b8eea', '#d670d6', '#29b8db', '#e5e5e5'},
+  tab_bar = {
+    background = '#1e1e1e',
+    active_tab = {
+      bg_color = '#1e1e1e',
+      fg_color = '#569cd6',
+      intensity = 'Bold',
+    },
+    inactive_tab = {
+      bg_color = '#2d2d2d',
+      fg_color = '#858585',
+    },
+    inactive_tab_hover = {
+      bg_color = '#2d2d2d',
+      fg_color = '#d4d4d4',
+    },
+    new_tab = {
+      bg_color = '#1e1e1e',
+      fg_color = '#858585',
+    },
+    new_tab_hover = {
+      bg_color = '#2d2d2d',
+      fg_color = '#d4d4d4',
+    },
+  },
+}
+config.window_frame = {
+  active_titlebar_bg = '#1e1e1e',
+  inactive_titlebar_bg = '#1e1e1e',
+  button_bg = '#1e1e1e',
+  button_fg = '#cccccc',
+}
+-- ===== Kaku Theme Defaults (managed) =====
+config.colors = config.colors or {}
+config.colors.foreground = config.colors.foreground or '#d4d4d4'
+config.colors.background = config.colors.background or '#1e1e1e'
+config.colors.cursor_bg = config.colors.cursor_bg or '#569cd6'
+config.colors.cursor_fg = config.colors.cursor_fg or '#1e1e1e'
+config.colors.cursor_border = config.colors.cursor_border or '#569cd6'
+config.colors.selection_bg = config.colors.selection_bg or '#264f78'
+config.colors.selection_fg = config.colors.selection_fg or '#d4d4d4'
+if not config.colors.ansi then
+  config.colors.ansi = {'#000000', '#cd3131', '#0dbc79', '#e5e510', '#2472c8', '#bc3fbc', '#11a8cd', '#e5e5e5'}
+end
+if not config.colors.brights then
+  config.colors.brights = {'#666666', '#f14c4c', '#23d18b', '#f5f543', '#3b8eea', '#d670d6', '#29b8db', '#e5e5e5'}
+end
+config.colors.tab_bar = config.colors.tab_bar or {}
+config.colors.tab_bar.background = config.colors.tab_bar.background or '#1e1e1e'
+config.colors.tab_bar.active_tab = config.colors.tab_bar.active_tab or {}
+config.colors.tab_bar.active_tab.bg_color = config.colors.tab_bar.active_tab.bg_color or '#1e1e1e'
+config.colors.tab_bar.active_tab.fg_color = config.colors.tab_bar.active_tab.fg_color or '#569cd6'
+config.colors.tab_bar.active_tab.intensity = config.colors.tab_bar.active_tab.intensity or 'Bold'
+config.colors.tab_bar.inactive_tab = config.colors.tab_bar.inactive_tab or {}
+config.colors.tab_bar.inactive_tab.bg_color = config.colors.tab_bar.inactive_tab.bg_color or '#2d2d2d'
+config.colors.tab_bar.inactive_tab.fg_color = config.colors.tab_bar.inactive_tab.fg_color or '#858585'
+config.colors.tab_bar.inactive_tab_hover = config.colors.tab_bar.inactive_tab_hover or {}
+config.colors.tab_bar.inactive_tab_hover.bg_color = config.colors.tab_bar.inactive_tab_hover.bg_color or '#2d2d2d'
+config.colors.tab_bar.inactive_tab_hover.fg_color = config.colors.tab_bar.inactive_tab_hover.fg_color or '#d4d4d4'
+config.colors.tab_bar.new_tab = config.colors.tab_bar.new_tab or {}
+config.colors.tab_bar.new_tab.bg_color = config.colors.tab_bar.new_tab.bg_color or '#1e1e1e'
+config.colors.tab_bar.new_tab.fg_color = config.colors.tab_bar.new_tab.fg_color or '#858585'
+config.colors.tab_bar.new_tab_hover = config.colors.tab_bar.new_tab_hover or {}
+config.colors.tab_bar.new_tab_hover.bg_color = config.colors.tab_bar.new_tab_hover.bg_color or '#2d2d2d'
+config.colors.tab_bar.new_tab_hover.fg_color = config.colors.tab_bar.new_tab_hover.fg_color or '#d4d4d4'
+config.window_frame = config.window_frame or {}
+config.window_frame.active_titlebar_bg = config.window_frame.active_titlebar_bg or '#1e1e1e'
+config.window_frame.inactive_titlebar_bg = config.window_frame.inactive_titlebar_bg or '#1e1e1e'
+config.window_frame.button_bg = config.window_frame.button_bg or '#1e1e1e'
+config.window_frame.button_fg = config.window_frame.button_fg or '#cccccc'
+";
+
+/// Removes the theme block early versions appended before `return config`,
+/// keeping every statement in it that Kaku did not write. Returns the content
+/// and whether anything was removed.
+pub fn strip_managed_theme_blocks(content: &str) -> (String, bool) {
+    let generated = |line: &str| {
+        GENERATED_THEME_LINES
+            .lines()
+            .any(|known| !known.is_empty() && known.trim() == line.trim())
+    };
+    let is_marker = |line: &str| line.trim().starts_with("-- ===== Kaku Theme") && generated(line);
+    let lines: Vec<&str> = content.lines().collect();
+    let Some(start) = lines.iter().position(|line| is_marker(line)) else {
+        return (content.to_string(), false);
+    };
+    let Some(end) = lines[start..]
+        .iter()
+        .position(|line| line.trim() == "return config")
+        .map(|offset| start + offset)
+    else {
+        return (content.to_string(), false);
+    };
+
+    // Whole statements, so an edited table or `if` is never cut in half.
+    let mut statements: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
+    let mut at = start;
+    while at < end {
+        let first = at;
+        let mut depth = 0i32;
+        loop {
+            let line = lines[at].trim();
+            if line.starts_with("if not config.colors.") {
+                depth += 1;
+            } else if line == "end" && depth > 0 {
+                depth -= 1;
+            }
+            depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
+            at += 1;
+            if depth <= 0 || at >= end {
+                break;
+            }
+        }
+        let ours = lines[first..at].iter().all(|line| generated(line));
+        statements.push((first..at, ours));
+    }
+
+    // A kept line may build on a table the block creates, so that whole table
+    // stays with it.
+    let mut remove: Vec<bool> = statements.iter().map(|(_, ours)| *ours).collect();
+    for table in ["config.colors", "config.window_frame"] {
+        let uses = |line: &str| line.contains(table) && !line.trim().starts_with("--");
+        let needed = lines[end..].iter().any(|line| uses(line))
+            || statements
+                .iter()
+                .any(|(range, ours)| !ours && lines[range.clone()].iter().any(|line| uses(line)));
+        if needed {
+            for (index, (range, _)) in statements.iter().enumerate() {
+                if uses(lines[range.start]) {
+                    remove[index] = false;
+                }
+            }
+        }
+    }
+    let keeps_theme = statements
+        .iter()
+        .zip(&remove)
+        .any(|((range, ours), remove)| *ours && !remove && !is_marker(lines[range.start]));
+
+    let mut out: Vec<&str> = lines[..start].to_vec();
+    let mut changed = false;
+    for ((range, _), remove) in statements.iter().zip(remove) {
+        let marker = is_marker(lines[range.start]);
+        if remove && !(marker && keeps_theme) {
+            changed = true;
+            continue;
+        }
+        for line in &lines[range.clone()] {
+            let double_blank = changed
+                && line.trim().is_empty()
+                && out.last().is_none_or(|last| last.trim().is_empty());
+            if !double_blank {
+                out.push(line);
+            }
+        }
+    }
+    if !changed {
+        return (content.to_string(), false);
+    }
+    out.extend_from_slice(&lines[end..]);
+    (out.join("\n") + "\n", true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         appearance_sensitive_theme, builtin_kaku_theme, cached_theme, color_distance,
         color_scheme_selection_from_content, dark_palette, has_enough_separation,
         is_current_theme_cache_hit, light_palette, luminance, parse_color_scheme_selection_line,
-        pick_visible, rgb, ColorSchemeSelection,
+        pick_visible, rgb, strip_managed_theme_blocks, ColorSchemeSelection, GENERATED_THEME_LINES,
     };
 
     /// A user palette wins over `color_scheme` in the terminal, so Settings must
@@ -675,5 +851,49 @@ config.color_scheme = some_runtime_value
 
         assert!(has_enough_separation(bg, adjusted));
         assert!(luminance(adjusted) > luminance(fallback));
+    }
+
+    /// The block exactly as first-run setup wrote it, for each marker.
+    fn generated_blocks() -> (String, String) {
+        let at = GENERATED_THEME_LINES
+            .find("-- ===== Kaku Theme Defaults")
+            .unwrap();
+        let (legacy, managed) = GENERATED_THEME_LINES.split_at(at);
+        (legacy.trim().to_string(), managed.trim().to_string())
+    }
+
+    #[test]
+    fn theme_block_removal_keeps_user_lines_inside_it() {
+        let (legacy, managed) = generated_blocks();
+        for block in [legacy, managed] {
+            let content = format!(
+                "local config = {{}}\n\n{block}\n\nconfig.font_size = 15\nconfig.keys = {{\n  {{ key = 'k' }},\n}}\n\nreturn config\n"
+            );
+            assert_eq!(
+                strip_managed_theme_blocks(&content),
+                (
+                    "local config = {}\n\nconfig.font_size = 15\nconfig.keys = {\n  { key = 'k' },\n}\n\nreturn config\n"
+                        .to_string(),
+                    true
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn theme_block_keeps_the_table_a_user_line_builds_on() {
+        let (legacy, managed) = generated_blocks();
+        for block in [legacy, managed] {
+            let content = format!("{block}\nconfig.colors.background = '#000000'\nreturn config\n");
+            let (updated, changed) = strip_managed_theme_blocks(&content);
+            assert!(changed);
+            assert!(updated.starts_with("-- ===== Kaku Theme"), "{}", updated);
+            assert!(updated.contains("config.colors = "), "{}", updated);
+            assert!(updated.contains("config.colors.background = '#000000'"));
+            assert!(!updated.contains("window_frame"), "{}", updated);
+        }
+        let edited = "-- ===== Kaku Theme =====\nconfig.colors = {\n  background = '#abcdef',\n}\nreturn config\n";
+        let (updated, _) = strip_managed_theme_blocks(edited);
+        assert!(updated.contains("config.colors = {\n  background = '#abcdef',\n}\nreturn config"));
     }
 }

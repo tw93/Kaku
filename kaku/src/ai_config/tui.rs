@@ -1,7 +1,10 @@
 //! Interactive TUI for `kaku ai`.
 
 use crate::assistant_config;
-use crate::utils::{is_jsonc_path, open_path_in_editor, parse_json_or_jsonc, write_atomic};
+use crate::utils::{
+    open_path_in_editor, parse_json_or_jsonc, strip_jsonc_comments, to_json_in_original_order,
+    write_atomic,
+};
 use anyhow::Context;
 use crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers,
@@ -1968,12 +1971,16 @@ struct App {
     should_quit: bool,
 }
 
+/// Fields whose stored value is shown through `mask_key`.
+fn is_secret_field(field_key: &str) -> bool {
+    field_key.contains("API Key") || field_key == "Search Key"
+}
+
 fn status_value_for_display(field_key: &str, new_val: &str) -> String {
-    if field_key.contains("API Key") {
-        return if new_val.trim().is_empty() {
-            "-".into()
-        } else {
-            mask_key(new_val.trim())
+    if is_secret_field(field_key) {
+        return match new_val.trim() {
+            "" | "-" => "-".into(),
+            key => mask_key(key),
         };
     }
     new_val.to_string()
@@ -2490,6 +2497,9 @@ impl App {
             String::new()
         } else if tool.tool == Tool::KakuAssistant && field.key == "API Key" {
             get_kaku_assistant_api_key().unwrap_or_else(String::new)
+        } else if is_secret_field(&field.key) {
+            // The row only holds the mask, which must never be saved as a key.
+            String::new()
         } else {
             field.value.clone()
         };
@@ -2589,8 +2599,11 @@ impl App {
         };
         let new_val = buffer.trim().to_string();
 
-        // Empty input on API Key fields means cancel, not clear
-        if new_val.is_empty() && field_key.contains("API Key") {
+        // Empty input on a secret field means keep, not clear; "-" clears.
+        if new_val.is_empty() && is_secret_field(&field_key) {
+            if old_val != "-" {
+                self.set_status(format!("Kept {field_key}. Enter - to clear it."));
+            }
             return;
         }
 
@@ -2767,12 +2780,20 @@ fn save_field(tool: Tool, field_key: &str, new_val: &str) -> anyhow::Result<()> 
         return save_kimi_field(field_key, new_val);
     }
 
-    let path = tool.config_path();
+    save_json_field_at(tool, &tool.config_path(), field_key, new_val)
+}
+
+fn save_json_field_at(
+    tool: Tool,
+    path: &Path,
+    field_key: &str,
+    new_val: &str,
+) -> anyhow::Result<()> {
     if !path.exists() {
         anyhow::bail!("config file not found: {}", path.display());
     }
 
-    let raw = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let raw = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     let mut parsed: serde_json::Value =
         parse_json_or_jsonc(&raw).with_context(|| format!("parse {}", path.display()))?;
 
@@ -2972,14 +2993,17 @@ fn save_field(tool: Tool, field_key: &str, new_val: &str) -> anyhow::Result<()> 
         }
     }
 
-    let output = serde_json::to_string_pretty(&parsed).context("serialize config")?;
-    if is_jsonc_path(&path) {
-        log::info!(
-            "Note: {} comments will be removed when Kaku rewrites this file.",
+    if strip_jsonc_comments(&raw) != raw {
+        anyhow::bail!(
+            "{} has comments that saving here would remove, edit the file instead",
             path.display()
         );
     }
-    write_atomic(&path, output.as_bytes()).with_context(|| format!("write {}", path.display()))?;
+    let mut output = to_json_in_original_order(&parsed, &raw).context("serialize config")?;
+    if raw.ends_with('\n') {
+        output.push('\n');
+    }
+    write_atomic(path, output.as_bytes()).with_context(|| format!("write {}", path.display()))?;
     Ok(())
 }
 
@@ -2994,47 +3018,44 @@ fn save_kimi_field_at(path: &Path, field_key: &str, new_val: &str) -> anyhow::Re
         _ => return Ok(()),
     };
 
-    let raw = if path.exists() {
+    save_toml_field_at(path, toml_key, new_val)
+}
+
+/// Set a top-level string in a TOML file the user owns, or remove it for "" and
+/// "-". Edits by span, so spacing, comments and every other byte stay; a file
+/// that does not parse is refused.
+fn save_toml_field_at(path: &Path, toml_key: &str, new_val: &str) -> anyhow::Result<()> {
+    let mut raw = if path.exists() {
         std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?
     } else {
         String::new()
     };
+    let doc = toml_edit::ImDocument::parse(raw.clone())
+        .with_context(|| format!("parse {}", path.display()))?;
+    let existing = doc
+        .get_key_value(toml_key)
+        .and_then(|(key, item)| Some((key.span()?, item.span()?)));
+    let clear = new_val == "-" || new_val.is_empty();
 
-    let mut lines: Vec<String> = raw.lines().map(|line| line.to_string()).collect();
-    let target = format!("{toml_key} = ");
-    let new_line = format!("{toml_key} = \"{new_val}\"");
-
-    let mut found = false;
-    let mut in_top_level = true;
-    for line in &mut lines {
-        let trimmed = line.trim_start();
-        // Entering a table section: [section] or [[array-of-tables]]
-        if trimmed.starts_with('[') {
-            in_top_level = false;
+    match existing {
+        Some((key, value)) if clear => {
+            let start = raw[..key.start].rfind('\n').map_or(0, |at| at + 1);
+            let end = raw[value.end..]
+                .find('\n')
+                .map_or(raw.len(), |at| value.end + at + 1);
+            raw.replace_range(start..end, "");
         }
-        if in_top_level && trimmed.starts_with(&target) {
-            if new_val == "-" || new_val.is_empty() {
-                *line = String::new();
-            } else {
-                *line = new_line.clone();
-            }
-            found = true;
-            break;
+        Some((_, value)) => {
+            raw.replace_range(value, &toml_edit::Value::from(new_val).to_string());
+        }
+        None if clear => return Ok(()),
+        None => {
+            let mut doc = doc.into_mut();
+            doc[toml_key] = toml_edit::value(new_val);
+            raw = doc.to_string();
         }
     }
-
-    if !found && !new_val.is_empty() && new_val != "-" {
-        let insert_pos = lines
-            .iter()
-            .position(|line| line.trim_start().starts_with('['))
-            .unwrap_or(lines.len());
-        lines.insert(insert_pos, new_line);
-    }
-
-    let output: Vec<&str> = lines.iter().map(|line| line.as_str()).collect();
-    let result = output.join("\n");
-    write_atomic(path, result.as_bytes()).with_context(|| format!("write {}", path.display()))?;
-    Ok(())
+    write_atomic(path, raw.as_bytes()).with_context(|| format!("write {}", path.display()))
 }
 
 pub fn run(
@@ -5063,5 +5084,190 @@ provider = "managed:kimi-code"
                 .and_then(|v| v.as_i64()),
             Some(5)
         );
+    }
+
+    #[test]
+    fn kimi_save_replaces_any_spacing_and_keeps_comments() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "default_model=\"old\" # mine\n[a]\nb = 1\n").expect("seed");
+        save_kimi_field_at(&path, "Model", "new").expect("save model");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            "default_model=\"new\" # mine\n[a]\nb = 1\n"
+        );
+    }
+
+    fn app_with_field(tool: Tool, key: &str, value: &str) -> App {
+        App {
+            tools: vec![ToolState {
+                tool,
+                installed: true,
+                fields: vec![FieldEntry {
+                    key: key.into(),
+                    value: value.into(),
+                    options: vec![],
+                    editable: true,
+                }],
+                summary: None,
+            }],
+            tool_index: 0,
+            field_index: usize::from(tool == Tool::KakuAssistant),
+            assistant_collapsed: false,
+            usage_update_rx: None,
+            usage_update_tx: None,
+            usage_update_generation: Arc::new(AtomicUsize::new(0)),
+            focus: Focus::ToolList,
+            mode: AppMode::Browsing,
+            status_msg: None,
+            status_expire: None,
+            last_error: None,
+            error_expire: None,
+            should_quit: false,
+        }
+    }
+
+    #[test]
+    fn editing_a_masked_key_starts_empty_and_an_empty_submit_keeps_it() {
+        let mask = mask_key("sk-ant-0123456789abcdef");
+        for (tool, key) in [
+            (Tool::KakuAssistant, "Search Key"),
+            (Tool::ClaudeCode, "API Key"),
+            (Tool::OpenClaw, "relay ▸ API Key"),
+        ] {
+            let mut app = app_with_field(tool, key, &mask);
+            app.start_edit();
+            assert_eq!(app.editing_view().map(|view| view.1), Some(""), "{key}");
+            app.confirm_edit();
+            assert_eq!(app.tools[0].fields[0].value, mask, "{key}");
+            assert!(app.last_error.is_none(), "{}", key);
+        }
+    }
+
+    #[test]
+    fn status_line_masks_every_secret_field() {
+        for key in ["API Key", "Search Key", "relay ▸ API Key"] {
+            let shown = status_value_for_display(key, "BSA0123456789abcdefghij");
+            assert_eq!(shown, mask_key("BSA0123456789abcdefghij"), "{key}");
+            assert_eq!(status_value_for_display(key, "-"), "-", "{key}");
+        }
+        assert_eq!(status_value_for_display("Model", "gpt-5"), "gpt-5");
+    }
+
+    #[test]
+    fn a_dash_clears_the_assistant_keys() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("assistant.toml");
+        let raw =
+            "api_key = \"sk-a\"\nweb_search_provider = \"brave\"\nweb_search_api_key = \"BSA\"\n";
+        std::fs::write(&path, raw).expect("seed");
+        save_kaku_assistant_field_to_path(&path, "Search Key", "-").expect("clear search key");
+        save_kaku_assistant_field_to_path(&path, "API Key", "-").expect("clear api key");
+        let cfg = parse_kaku_assistant_config(&std::fs::read_to_string(&path).expect("read"));
+        assert_eq!(cfg.web_search_api_key(), "");
+        assert_eq!(cfg.api_key(), "");
+        assert_eq!(cfg.web_search_provider(), "brave");
+    }
+
+    #[test]
+    fn assistant_save_never_replaces_a_file_it_cannot_read() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("assistant.toml");
+        let bytes = b"api_key = \"sk-a\" # caf\xe9\n";
+        std::fs::write(&path, bytes).expect("seed");
+        assert!(save_kaku_assistant_field_to_path(&path, "Enabled", "Off").is_err());
+        assert_eq!(std::fs::read(&path).expect("read"), bytes);
+    }
+
+    #[test]
+    fn claude_token_is_refreshed_only_after_an_authentication_error() {
+        let ok = serde_json::json!({"five_hour": {"utilization": 1.0}});
+        let auth = serde_json::json!({"type": "error", "error": {"type": "authentication_error"}});
+        let limited = serde_json::json!({"type": "error", "error": {"type": "rate_limit_error"}});
+        for (first, expect_refresh) in [
+            (None, false),
+            (Some(limited), false),
+            (Some(ok.clone()), false),
+            (Some(auth), true),
+        ] {
+            let refreshed = std::cell::Cell::new(false);
+            let got = claude_usage_with_refresh(
+                "old",
+                |token| match token {
+                    "old" => first.clone(),
+                    _ => Some(ok.clone()),
+                },
+                || {
+                    refreshed.set(true);
+                    Some("new".to_string())
+                },
+            );
+            assert_eq!(refreshed.get(), expect_refresh, "{first:?}");
+            assert_eq!(
+                got,
+                if expect_refresh {
+                    Some(ok.clone())
+                } else {
+                    first
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn json_save_keeps_key_order() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        let raw = r#"{
+  "permissions": {
+    "deny": [
+      {
+        "z": 1,
+        "a": 2
+      }
+    ],
+    "allow": []
+  },
+  "model": "old",
+  "env": {
+    "Z": "1",
+    "ANTHROPIC_BASE_URL": "https://a",
+    "B": "2"
+  }
+}
+"#;
+        std::fs::write(&path, raw).expect("seed");
+        save_json_field_at(Tool::ClaudeCode, &path, "Model", "new").expect("save model");
+        save_json_field_at(Tool::ClaudeCode, &path, "API Key", "sk-new").expect("save key");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            raw.replace("\"old\"", "\"new\"").replace(
+                "\"B\": \"2\"",
+                "\"B\": \"2\",\n    \"ANTHROPIC_AUTH_TOKEN\": \"sk-new\""
+            )
+        );
+    }
+
+    #[test]
+    fn json_save_refuses_to_drop_comments() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("openclaw.json");
+        let raw = "{\n  // my note\n  \"env\": {}, \"url\": \"https://x\"\n}\n";
+        std::fs::write(&path, raw).expect("seed");
+        let err = save_json_field_at(Tool::ClaudeCode, &path, "Model", "new")
+            .expect_err("comments would be lost");
+        assert!(err.to_string().contains("comments"), "{}", err);
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), raw);
+    }
+
+    #[test]
+    fn claude_keychain_command_quotes_the_login_and_refuses_an_overlong_line() {
+        assert_eq!(
+            claude_keychain_store_command("al ice", r#"{"a":"b\\c"}"#).as_deref(),
+            Some(
+                "add-generic-password -U -a \"al ice\" -s \"Claude Code-credentials\" -w \"{\\\"a\\\":\\\"b\\\\\\\\c\\\"}\"\n"
+            )
+        );
+        assert_eq!(claude_keychain_store_command("a", &"x".repeat(4000)), None);
     }
 }

@@ -283,7 +283,7 @@ fn with_remote_enabled(content: &str, enabled: bool) -> Option<String> {
         }
     }
     let value = format!("{{ enabled = {enabled} }}");
-    Some(App::set_lua_config_line(content, "remote", &value))
+    Some(App::set_lua_config_line(content, "remote", &value, true))
 }
 
 pub(crate) fn ensure_editable_config_exists(config_path: Option<&Path>) -> anyhow::Result<PathBuf> {
@@ -367,6 +367,9 @@ impl ConfigField {
 struct App {
     config_path: PathBuf,
     fields: Vec<ConfigField>,
+    /// Field values as last read from the file, in `fields` order. Only fields
+    /// that differ are written.
+    loaded_values: Vec<String>,
     selected: usize,
     mode: Mode,
     edit_buffer: String,
@@ -621,6 +624,7 @@ impl App {
 
         Self {
             config_path,
+            loaded_values: vec![String::new(); fields.len()],
             fields,
             selected: 0,
             mode: Mode::Normal,
@@ -692,6 +696,7 @@ impl App {
 
         // Load window_decorations into the Traffic Lights / Shadow pseudo-fields.
         self.load_window_decorations(&content);
+        self.loaded_values = self.fields.iter().map(|f| f.value.clone()).collect();
     }
 
     /// Returns true if a non-commented `config.<key>` assignment exists in content.
@@ -890,28 +895,27 @@ impl App {
     }
 
     fn strip_trailing_comment(s: &str) -> String {
-        // Remove Lua line comment (--) but be careful with strings
-        let mut in_string = false;
-        let mut quote_char = ' ';
-        let mut result_end = s.len();
-        let chars: Vec<char> = s.chars().collect();
-        let mut i = 0;
-        while i < chars.len() {
-            let c = chars[i];
-            if in_string {
-                if c == quote_char && (i == 0 || chars[i - 1] != '\\') {
-                    in_string = false;
+        let (code, _) = Self::split_trailing_comment(s);
+        code.trim().to_string()
+    }
+
+    /// Splits a line at its Lua comment (`--`), skipping string literals.
+    fn split_trailing_comment(s: &str) -> (&str, &str) {
+        let mut quote = None;
+        let mut chars = s.char_indices();
+        while let Some((at, c)) = chars.next() {
+            match quote {
+                Some(_) if c == '\\' => {
+                    chars.next();
                 }
-            } else if c == '\'' || c == '"' {
-                in_string = true;
-                quote_char = c;
-            } else if c == '-' && i + 1 < chars.len() && chars[i + 1] == '-' {
-                result_end = i;
-                break;
+                Some(open) if c == open => quote = None,
+                Some(_) => {}
+                None if c == '\'' || c == '"' => quote = Some(c),
+                None if s[at..].starts_with("--") => return s.split_at(at),
+                None => {}
             }
-            i += 1;
         }
-        s[..result_end].trim().to_string()
+        (s, "")
     }
 
     fn extract_table_quoted_value(raw: &str, key: &str) -> Option<String> {
@@ -1204,10 +1208,8 @@ impl App {
         let mut new_value = self.edit_buffer.clone();
         let field = &self.fields[self.selected];
 
-        if Self::expects_numeric_input(field.lua_key)
-            && !new_value.is_empty()
-            && !Self::is_number_literal(&new_value)
-        {
+        // An empty number would be written as `config.font_size = `.
+        if Self::expects_numeric_input(field.lua_key) && !Self::is_number_literal(&new_value) {
             new_value = self.edit_original.clone();
         }
 
@@ -1218,6 +1220,16 @@ impl App {
             && Self::hotkey_to_lua(&new_value).is_none()
         {
             new_value = self.edit_original.clone();
+        }
+
+        // Enter on the shown value is not a change. It must not write the
+        // default over a line the editor could not read.
+        if new_value == self.edit_original
+            || (self.edit_original.is_empty() && new_value == field.default)
+        {
+            self.mode = Mode::Normal;
+            self.edit_buffer.clear();
+            return;
         }
 
         self.fields[self.selected].value = new_value;
@@ -1287,9 +1299,21 @@ impl App {
         ensure_editable_config_exists(Some(&self.config_path))?;
 
         let config_path = self.config_path();
-        let mut content = std::fs::read_to_string(&config_path).unwrap_or_default();
+        let original = match std::fs::read_to_string(&config_path) {
+            Ok(content) => content,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(err) => return Err(err).with_context(|| format!("read {}", config_path.display())),
+        };
+        let mut content = original.clone();
+        let changed: Vec<&ConfigField> = self
+            .fields
+            .iter()
+            .zip(&self.loaded_values)
+            .filter(|(field, loaded)| field.value != **loaded)
+            .map(|(field, _)| field)
+            .collect();
 
-        for field in &self.fields {
+        for field in &changed {
             if field.lua_key.starts_with("__wdeco_") {
                 continue;
             }
@@ -1298,7 +1322,7 @@ impl App {
             if field.skip_write {
                 continue;
             }
-            // Always write the field, even when the value matches the default.
+            // Write a changed field even when the value matches the default.
             // kaku.lua is a single-file config (not an overlay on bundled
             // defaults): removing a "default-valued" line deletes it from the
             // only source of truth, which silently breaks line_height,
@@ -1322,7 +1346,8 @@ impl App {
             .find(|f| f.lua_key == "__wdeco_traffic_lights__");
         let sh_field = self.fields.iter().find(|f| f.lua_key == "__wdeco_shadow__");
         if let (Some(tl), Some(sh)) = (tl_field, sh_field) {
-            if !tl.skip_write || !sh.skip_write {
+            let toggled = changed.iter().any(|f| f.lua_key.starts_with("__wdeco_"));
+            if toggled && (!tl.skip_write || !sh.skip_write) {
                 let tl_on = self.display_value(tl) == "On";
                 let sh_on = self.display_value(sh) == "On";
                 let resize = if tl_on {
@@ -1339,58 +1364,31 @@ impl App {
             }
         }
 
-        // Atomic write: write to a temp file then rename so the file watcher
-        // always sees a fully-written config (never a truncated intermediate).
-        //
-        // Resolve symlinks so we write through to the real file rather than
-        // replacing the symlink itself (which would break dotfile workflows).
-        let real_path = std::fs::canonicalize(&config_path).unwrap_or(config_path);
-        // Preserve the original file's permissions on the replacement.
-        let original_perms = std::fs::metadata(&real_path).ok().map(|m| m.permissions());
-        let temp_path = real_path.with_extension("lua.tmp");
-        {
-            use std::io::Write;
-            let mut file = std::fs::File::create(&temp_path)?;
-            file.write_all(content.as_bytes())?;
-            file.sync_all()?;
-            // Set permissions after writing to avoid failure if original was read-only.
-            if let Some(perms) = original_perms {
-                let _ = file.set_permissions(perms);
-            }
+        if content != original {
+            crate::utils::write_atomic(&config_path, content.as_bytes())?;
         }
-        std::fs::rename(&temp_path, &real_path)?;
-
         Ok(())
     }
 
+    /// How many brackets `s` leaves open, so a value over several lines is
+    /// replaced as a whole.
     fn count_brace_depth(s: &str) -> i32 {
+        let (code, _) = Self::split_trailing_comment(s);
         let mut depth = 0i32;
-        let mut in_string = false;
-        let mut quote_char = ' ';
-        let chars: Vec<char> = s.chars().collect();
-
-        let mut i = 0;
-        while i < chars.len() {
-            let c = chars[i];
-
-            // Handle Lua comments
-            if !in_string && c == '-' && i + 1 < chars.len() && chars[i + 1] == '-' {
-                break;
-            }
-
-            if in_string {
-                if c == quote_char && (i == 0 || chars[i - 1] != '\\') {
-                    in_string = false;
+        let mut quote = None;
+        let mut chars = code.chars();
+        while let Some(c) = chars.next() {
+            match (quote, c) {
+                (Some(_), '\\') => {
+                    chars.next();
                 }
-            } else if c == '\'' || c == '"' {
-                in_string = true;
-                quote_char = c;
-            } else if c == '{' {
-                depth += 1;
-            } else if c == '}' {
-                depth -= 1;
+                (Some(open), c) if c == open => quote = None,
+                (Some(_), _) => {}
+                (None, '\'' | '"') => quote = Some(c),
+                (None, '{' | '(') => depth += 1,
+                (None, '}' | ')') => depth -= 1,
+                _ => {}
             }
-            i += 1;
         }
         depth
     }
@@ -1398,62 +1396,60 @@ impl App {
     fn update_lua_config(&self, content: &str, field: &ConfigField) -> String {
         let lua_value = self.to_lua_value(field);
         let content = if field.lua_key == "color_scheme" {
-            Self::strip_managed_theme_blocks(content)
+            crate::kaku_theme::strip_managed_theme_blocks(content).0
         } else {
             content.to_string()
         };
         self.set_lua_config(&content, field.lua_key, &lua_value)
     }
 
-    fn strip_managed_theme_blocks(content: &str) -> String {
-        let (content, _) =
-            Self::strip_theme_block(content, "-- ===== Kaku Theme Defaults (managed) =====");
-        let (content, _) = Self::strip_theme_block(&content, "-- ===== Kaku Theme =====");
-        content
-    }
-
-    fn strip_theme_block(content: &str, marker: &str) -> (String, bool) {
-        let lines: Vec<&str> = content.lines().collect();
-        let Some(start) = lines.iter().position(|line| line.contains(marker)) else {
-            return (content.to_string(), false);
-        };
-
-        // Older Kaku versions appended managed colors/window_frame just before
-        // `return config`. Only remove blocks with that clear terminator.
-        let Some(return_idx) = lines
-            .iter()
-            .enumerate()
-            .skip(start + 1)
-            .find(|(_, line)| line.trim() == "return config")
-            .map(|(idx, _)| idx)
-        else {
-            return (content.to_string(), false);
-        };
-
-        let mut out = Vec::new();
-        out.extend_from_slice(&lines[..start]);
-        if !out.iter().any(|line| line.trim() == "return config") {
-            out.push("return config");
-        }
-        out.extend_from_slice(&lines[return_idx + 1..]);
-
-        let mut merged = out.join("\n");
-        if !merged.is_empty() {
-            merged.push('\n');
-        }
-        (merged, true)
-    }
-
     /// Insert or replace a `config.<lua_key> = <lua_value>` line in the config.
+    /// Indented assignments sit in a conditional block and are the user's
+    /// overrides, so they stay. With no other assignment, the first one, whose
+    /// value the editor shows, is edited in place.
     fn set_lua_config(&self, content: &str, lua_key: &str, lua_value: &str) -> String {
-        Self::set_lua_config_line(content, lua_key, lua_value)
+        Self::set_lua_config_line(content, lua_key, lua_value, false)
     }
 
-    fn set_lua_config_line(content: &str, lua_key: &str, lua_value: &str) -> String {
+    /// `font_line` with only the family name replaced, keeping the options
+    /// after it, or None when it is not a plain `wezterm.font('Name'` call.
+    fn replace_font_name(font_line: &str, lua_value: &str) -> Option<String> {
+        const CALL: &str = "wezterm.font(";
+        let name_at = font_line.find(CALL)? + CALL.len();
+        if !font_line[..name_at - CALL.len()].trim_end().ends_with('=') {
+            return None;
+        }
+        let quote = font_line[name_at..].chars().next()?;
+        if quote != '\'' && quote != '"' {
+            return None;
+        }
+        let mut chars = font_line[name_at..].char_indices().skip(1);
+        while let Some((at, c)) = chars.next() {
+            if c == '\\' {
+                chars.next();
+            } else if c == quote {
+                let name = lua_value.strip_prefix(CALL)?.strip_suffix(')')?;
+                let rest = &font_line[name_at + at + 1..];
+                return Some(format!("{}{name}{rest}", &font_line[..name_at]));
+            }
+        }
+        None
+    }
+
+    fn set_lua_config_line(
+        content: &str,
+        lua_key: &str,
+        lua_value: &str,
+        every_assignment: bool,
+    ) -> String {
         let config_line = format!("config.{} = {}", lua_key, lua_value);
         let pattern = format!("config.{}", lua_key);
 
         let lines: Vec<&str> = content.lines().collect();
+        let is_indented = |line: &str| line.starts_with([' ', '\t']);
+        let only_indented = !lines
+            .iter()
+            .any(|line| !is_indented(line) && Self::has_config_line(line, lua_key));
         let mut result: Vec<String> = Vec::new();
         let mut found = false;
         let mut i = 0;
@@ -1470,12 +1466,21 @@ impl App {
             }
 
             // Check if this line starts our target config
-            if trimmed.starts_with(&pattern) {
+            let indent = &line[..line.len() - line.trim_start().len()];
+            if trimmed.starts_with(&pattern)
+                && (every_assignment || !is_indented(line) || (only_indented && !found))
+            {
                 let after_pattern = &trimmed[pattern.len()..];
                 if after_pattern.starts_with(|c: char| c.is_whitespace() || c == '=') {
                     // Found the config line to replace
                     found = true;
-                    result.push(config_line.clone());
+                    if lua_key == "font" {
+                        if let Some(updated) = Self::replace_font_name(line, lua_value) {
+                            result.push(updated);
+                            i += 1;
+                            continue;
+                        }
+                    }
 
                     // Skip continuation lines if multi-line table
                     if let Some(eq_pos) = trimmed.find('=') {
@@ -1487,6 +1492,9 @@ impl App {
                             brace_depth += Self::count_brace_depth(lines[i]);
                         }
                     }
+                    let (_, comment) = Self::split_trailing_comment(lines[i]);
+                    let gap = if comment.is_empty() { "" } else { " " };
+                    result.push(format!("{indent}{config_line}{gap}{comment}"));
                     i += 1;
                     continue;
                 }
@@ -2761,7 +2769,7 @@ return config
 
         let content = std::fs::read_to_string(&config_path).expect("read config");
         assert!(
-            content.contains("config.window_decorations = 'INTEGRATED_BUTTONS'"),
+            content.contains("config.window_decorations = \"INTEGRATED_BUTTONS\""),
             "expected INTEGRATED_BUTTONS to be preserved, got:\n{}",
             content
         );
@@ -2951,6 +2959,135 @@ return config
             content.contains("window_decorations"),
             "default state must preserve the explicit line, got:\n{}",
             content
+        );
+    }
+
+    fn field_index(app: &App, lua_key: &str) -> usize {
+        app.fields
+            .iter()
+            .position(|f| f.lua_key == lua_key)
+            .unwrap()
+    }
+
+    /// Loads `content`, applies `edit`, saves, and returns the file.
+    fn save_after(content: &str, edit: impl FnOnce(&mut App)) -> String {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("kaku.lua");
+        std::fs::write(&path, content).expect("write config");
+        let mut app = test_app_at(path.clone());
+        app.load_config();
+        edit(&mut app);
+        app.save_config().expect("save_config");
+        std::fs::read_to_string(&path).expect("read back")
+    }
+
+    const HAND_WRITTEN: &str = "\
+local config = {}
+config.font = wezterm.font('Fira Code', { weight = 'Bold' }) -- bold
+config.font_size = 14 -- for the big screen
+config.window_decorations = \"INTEGRATED_BUTTONS|RESIZE\"
+config.copy_on_select = true
+if laptop then
+  config.font_size = 16
+end
+return config
+";
+
+    #[test]
+    fn saving_one_setting_leaves_every_other_line_alone() {
+        let saved = save_after(HAND_WRITTEN, |app| {
+            app.selected = field_index(app, "copy_on_select");
+            app.start_edit();
+        });
+        assert_eq!(
+            saved,
+            HAND_WRITTEN.replace("copy_on_select = true", "copy_on_select = false")
+        );
+    }
+
+    #[test]
+    fn a_changed_value_keeps_its_comment_and_conditional_overrides() {
+        let saved = save_after(HAND_WRITTEN, |app| {
+            let idx = field_index(app, "font_size");
+            app.fields[idx].value = "15".into();
+        });
+        assert_eq!(
+            saved,
+            HAND_WRITTEN.replace("font_size = 14", "font_size = 15")
+        );
+    }
+
+    #[test]
+    fn a_value_set_only_in_branches_changes_where_it_was_read() {
+        let content = "if laptop then\n  config.font_size = 16 -- small\nelse\n  config.font_size = 14\nend\nreturn config\n";
+        let saved = save_after(content, |app| {
+            let idx = field_index(app, "font_size");
+            app.fields[idx].value = "15".into();
+        });
+        assert_eq!(saved, content.replace("= 16", "= 15"));
+    }
+
+    #[test]
+    fn changing_the_font_keeps_its_options() {
+        let edit = |app: &mut App| {
+            let idx = field_index(app, "font");
+            app.fields[idx].value = "Menlo".into();
+        };
+        assert_eq!(
+            save_after(HAND_WRITTEN, edit),
+            HAND_WRITTEN.replace("Fira Code", "Menlo")
+        );
+        assert_eq!(
+            save_after(
+                "config.font = wezterm.font(\"A\",\n  { weight = 'Bold' })\nreturn config\n",
+                edit
+            ),
+            "config.font = wezterm.font('Menlo',\n  { weight = 'Bold' })\nreturn config\n"
+        );
+    }
+
+    #[test]
+    fn confirming_the_font_editor_unchanged_keeps_a_fallback_list() {
+        let content = "config.font = wezterm.font_with_fallback({ 'A', 'B' })\nreturn config\n";
+        let saved = save_after(content, |app| {
+            app.selected = field_index(app, "font");
+            app.start_edit();
+            app.confirm_edit();
+        });
+        assert_eq!(saved, content);
+    }
+
+    #[test]
+    fn clearing_a_number_keeps_the_config_valid() {
+        let content = "config.font_size = 15\nreturn config\n";
+        let saved = save_after(content, |app| {
+            app.selected = field_index(app, "font_size");
+            app.start_edit();
+            app.edit_buffer.clear();
+            app.confirm_edit();
+        });
+        assert_eq!(saved, content);
+    }
+
+    #[test]
+    fn a_config_that_cannot_be_read_is_not_overwritten() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("kaku.lua");
+        let bytes = b"config.font_size = 14 -- caf\xe9\nreturn config\n";
+        std::fs::write(&path, bytes).expect("write config");
+        let mut app = test_app_at(path.clone());
+        app.load_config();
+        app.selected = field_index(&app, "copy_on_select");
+        app.start_edit();
+        assert!(app.save_config().is_err());
+        assert_eq!(std::fs::read(&path).expect("read back"), bytes);
+    }
+
+    #[test]
+    fn trailing_comments_after_wide_characters_are_split_on_char_boundaries() {
+        assert_eq!(
+            App::strip_trailing_comment("{ key = '中文', mods = '\\\\' } -- 注释"),
+            "{ key = '中文', mods = '\\\\' }"
         );
     }
 }

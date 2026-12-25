@@ -385,9 +385,21 @@ static MAC_ADDRESS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\b").unwrap());
 static SERIAL_NUMBER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?im)(serial[ _-]?(?:number)?[^:=\n]*[:=]\s*)\S+").unwrap());
+// The name may be a Lua `["NAME"]` index or a JSON key, whose quotes are
+// backslash-escaped when a log line embeds the JSON.
+const ASSIGN: &str = r#"\\?["']?\s*\]?\s*[:=]\s*"#;
 static SECRET_ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)((?:api[_-]?key|token|secret|password|passwd)[A-Za-z0-9_]*\s*[:=]\s*)(['"]?)[^'"\s,}]+(['"]?)"#)
-        .unwrap()
+    let name = r"(?:(?i:(?:(?:api|access|private)[_-]?key|token|secret|password|passwd)[A-Za-z0-9_]*)|[A-Z0-9]_KEY)";
+    let value = r#"(?:(\\")(?:[^"\\\n]|\\[^"\n])+(?:\\")?|(")(?:[^"\\\n]|\\.)+"?|(')(?:[^'\\\n]|\\.)+'?|[^'"\s,}]+)"#;
+    Regex::new(&format!("({name}{ASSIGN}){value}")).unwrap()
+});
+// A lower-case `*_key` is often an ordinary setting, so only a long quoted
+// value without spaces counts.
+static LONG_KEY_VALUE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r#"([A-Za-z0-9][_-]key{ASSIGN}\\?["'])[^"'\s\\]{{16,}}"#
+    ))
+    .unwrap()
 });
 static URL_USERINFO: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"\b([A-Za-z][A-Za-z0-9+.-]*://)[^/?#\s'"]+@"#).unwrap());
@@ -478,7 +490,10 @@ impl Redactor {
         out = MAC_ADDRESS.replace_all(&out, "<mac>").into_owned();
         out = SERIAL_NUMBER.replace_all(&out, "${1}<serial>").into_owned();
         out = SECRET_ASSIGNMENT
-            .replace_all(&out, "${1}${2}<redacted>${3}")
+            .replace_all(&out, "${1}${2}${3}${4}<redacted>${2}${3}${4}")
+            .into_owned();
+        out = LONG_KEY_VALUE
+            .replace_all(&out, "${1}<redacted>")
             .into_owned();
         out = URL_USERINFO
             .replace_all(&out, "${1}<redacted>@")
@@ -692,5 +707,53 @@ key_down: sending "\r", Char('\r') NONE
             run_with_timeout("/bin/echo", &["ok"], COMMAND_TIMEOUT).unwrap(),
             b"ok\n"
         );
+    }
+
+    #[test]
+    fn redacts_secrets_in_tables_json_and_quoted_values_with_spaces() {
+        for (input, expected) in [
+            (
+                r#"["ANTHROPIC_AUTH_TOKEN"] = "plainvalue1","#,
+                r#"["ANTHROPIC_AUTH_TOKEN"] = "<redacted>","#,
+            ),
+            (
+                r#"{"api_key": "plainvalue1", "model": "m"}"#,
+                r#"{"api_key": "<redacted>", "model": "m"}"#,
+            ),
+            (
+                r#"body {\"api_key\":\"plainvalue1\",\"model\":\"m\"}"#,
+                r#"body {\"api_key\":\"<redacted>\",\"model\":\"m\"}"#,
+            ),
+            (
+                r#"OPENAI_KEY = "plainvalue1""#,
+                r#"OPENAI_KEY = "<redacted>""#,
+            ),
+            ("OPENAI_KEY=plainvalue1", "OPENAI_KEY=<redacted>"),
+            (
+                "local openai_key = 'plainvalue1plainvalue1'",
+                "local openai_key = '<redacted>'",
+            ),
+            (
+                r#"password = "correct horse \" battery" -- note"#,
+                r#"password = "<redacted>" -- note"#,
+            ),
+            ("secret = 'two words'", "secret = '<redacted>'"),
+        ] {
+            assert_eq!(redactor().redact(input), expected);
+        }
+    }
+
+    #[test]
+    fn leaves_key_bindings_alone() {
+        for input in [
+            "config.keys = { { key = 'Enter', mods = 'CMD', action = act.Nop } }",
+            "config.debug_key_events = true",
+            "config.leader = { key = 'a', mods = 'CTRL' }",
+            "macos_global_hotkey = { key = 'K', mods = 'CTRL|ALT|SUPER' }",
+            "raw_key: Some(H), key_is_down: true",
+            "api_key = \"\"",
+        ] {
+            assert_eq!(redactor().redact(input), input);
+        }
     }
 }

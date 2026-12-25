@@ -28,6 +28,7 @@ mod imp {
     use crate::shell::{
         detect_shell_kind, find_shell_executable, persisted_managed_shell, ManagedShell,
     };
+    use crate::utils::write_atomic;
 
     const KAKU_SOURCE_PATTERN: &str = "kaku/zsh/kaku.zsh";
     const KAKU_PATH_MARKER: &str = "# Kaku PATH Integration";
@@ -246,17 +247,17 @@ mod imp {
 
         let mut report = ResetReport::default();
 
-        remove_zsh_integration(&mut report)?;
+        remove_zsh_integration(&zshrc_path(), &mut report)?;
         remove_kaku_shell_dir(&mut report)?;
         remove_fish_integration(&mut report)?;
-        remove_tmux_integration(&mut report)?;
+        remove_tmux_integration(&tmuxrc_path(), &mut report)?;
         remove_file_if_exists(
             home_kaku_dir().join("tmux").join("kaku.tmux.conf"),
             "removed managed tmux integration script",
             &mut report,
         )?;
         cleanup_git_delta_defaults(&mut report)?;
-        cleanup_theme_block(&mut report)?;
+        cleanup_theme_block(&config_home().join("kaku.lua"), &mut report)?;
         remove_file_if_exists(
             config_home().join("state.json"),
             "removed persisted Kaku state",
@@ -453,15 +454,14 @@ mod imp {
         contains_tmux_source_command(trimmed_line)
     }
 
-    fn remove_zsh_integration(report: &mut ResetReport) -> anyhow::Result<()> {
-        let zshrc = zshrc_path();
+    fn remove_zsh_integration(zshrc: &Path, report: &mut ResetReport) -> anyhow::Result<()> {
         if !zshrc.exists() {
             report.skipped(format!("{} not found", zshrc.display()));
             return Ok(());
         }
 
         let original =
-            std::fs::read_to_string(&zshrc).with_context(|| format!("read {}", zshrc.display()))?;
+            std::fs::read_to_string(zshrc).with_context(|| format!("read {}", zshrc.display()))?;
         let filtered: Vec<&str> = original
             .lines()
             .filter(|line| !line.contains(KAKU_SOURCE_PATTERN) && !line.contains(KAKU_PATH_MARKER))
@@ -482,7 +482,8 @@ mod imp {
             return Ok(());
         }
 
-        std::fs::write(&zshrc, updated).with_context(|| format!("write {}", zshrc.display()))?;
+        write_atomic(zshrc, updated.as_bytes())
+            .with_context(|| format!("write {}", zshrc.display()))?;
         if removed_managed_lines && removed_legacy_block {
             report.changed(format!(
                 "removed Kaku-managed .zshrc lines and legacy inline block from {}",
@@ -542,14 +543,13 @@ mod imp {
         Ok(())
     }
 
-    fn remove_tmux_integration(report: &mut ResetReport) -> anyhow::Result<()> {
-        let tmuxrc = tmuxrc_path();
+    fn remove_tmux_integration(tmuxrc: &Path, report: &mut ResetReport) -> anyhow::Result<()> {
         if !tmuxrc.exists() {
             report.skipped(format!("{} not found", tmuxrc.display()));
             return Ok(());
         }
 
-        let original = std::fs::read_to_string(&tmuxrc)
+        let original = std::fs::read_to_string(tmuxrc)
             .with_context(|| format!("read {}", tmuxrc.display()))?;
         let filtered: Vec<&str> = original
             .lines()
@@ -568,7 +568,8 @@ mod imp {
         if !updated.is_empty() {
             updated.push('\n');
         }
-        std::fs::write(&tmuxrc, updated).with_context(|| format!("write {}", tmuxrc.display()))?;
+        write_atomic(tmuxrc, updated.as_bytes())
+            .with_context(|| format!("write {}", tmuxrc.display()))?;
         report.changed(format!(
             "removed Kaku-managed tmux source line from {}",
             tmuxrc.display()
@@ -644,65 +645,25 @@ mod imp {
             .unwrap_or(false)
     }
 
-    fn cleanup_theme_block(report: &mut ResetReport) -> anyhow::Result<()> {
-        let config_path = config_home().join("kaku.lua");
+    fn cleanup_theme_block(config_path: &Path, report: &mut ResetReport) -> anyhow::Result<()> {
         if !config_path.exists() {
             report.skipped(format!("{} not found", config_path.display()));
             return Ok(());
         }
 
-        let original = std::fs::read_to_string(&config_path)
+        let original = std::fs::read_to_string(config_path)
             .with_context(|| format!("read {}", config_path.display()))?;
 
-        let (after_managed, changed_managed) =
-            strip_theme_block(&original, "-- ===== Kaku Theme Defaults (managed) =====");
-        let (after_legacy, changed_legacy) =
-            strip_theme_block(&after_managed, "-- ===== Kaku Theme =====");
-
-        if !changed_managed && !changed_legacy {
+        let (updated, changed) = crate::kaku_theme::strip_managed_theme_blocks(&original);
+        if !changed {
             report.skipped("no managed Kaku theme block found in ~/.config/kaku/kaku.lua");
             return Ok(());
         }
 
-        std::fs::write(&config_path, after_legacy)
+        write_atomic(config_path, updated.as_bytes())
             .with_context(|| format!("write {}", config_path.display()))?;
         report.changed("removed managed Kaku theme block from ~/.config/kaku/kaku.lua");
         Ok(())
-    }
-
-    fn strip_theme_block(content: &str, marker: &str) -> (String, bool) {
-        let lines: Vec<&str> = content.lines().collect();
-        let Some(start) = lines.iter().position(|line| line.contains(marker)) else {
-            return (content.to_string(), false);
-        };
-
-        // Safety-first: only strip blocks that have a clear `return config`
-        // terminator after the marker. Otherwise we leave user content untouched.
-        let return_after = lines
-            .iter()
-            .enumerate()
-            .skip(start + 1)
-            .find(|(_, line)| line.trim() == "return config")
-            .map(|(idx, _)| idx);
-        let Some(return_idx) = return_after else {
-            return (content.to_string(), false);
-        };
-
-        let mut out = Vec::new();
-        out.extend_from_slice(&lines[..start]);
-
-        let return_before = out.iter().any(|line| line.trim() == "return config");
-        if !return_before {
-            out.push("return config");
-        }
-        out.extend_from_slice(&lines[return_idx + 1..]);
-
-        let mut merged = out.join("\n");
-        if !merged.is_empty() {
-            merged.push('\n');
-        }
-
-        (merged, true)
     }
 
     /// Strips the old inline Kaku shell integration block that was written directly
@@ -838,8 +799,9 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use super::{
-            home_kaku_dir_for, is_active_kaku_tmux_source_line, strip_legacy_inline_block,
-            KAKU_TMUX_SOURCE_PATTERN,
+            cleanup_theme_block, home_kaku_dir_for, is_active_kaku_tmux_source_line,
+            remove_tmux_integration, remove_zsh_integration, strip_legacy_inline_block,
+            ResetReport, KAKU_TMUX_SOURCE_PATTERN,
         };
         use std::path::Path;
 
@@ -905,6 +867,49 @@ export FOO=bar
             let (updated, changed) = strip_legacy_inline_block(input);
             assert!(!changed);
             assert_eq!(updated, input);
+        }
+
+        /// A reader that opened the file first must still see all of it: the
+        /// file is replaced, not truncated and rewritten, and a link stays one.
+        fn check_replaced_atomically(
+            before: &str,
+            after: &str,
+            run: impl FnOnce(&Path, &mut ResetReport) -> anyhow::Result<()>,
+        ) {
+            use std::io::Read;
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("target");
+            let link = dir.path().join("link");
+            std::fs::write(&target, before).unwrap();
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let mut open = std::fs::File::open(&target).unwrap();
+
+            run(&link, &mut ResetReport::default()).unwrap();
+
+            let mut seen = String::new();
+            open.read_to_string(&mut seen).unwrap();
+            assert_eq!(seen, before);
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), after);
+            assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        }
+
+        #[test]
+        fn dotfiles_are_replaced_atomically_through_symlinks() {
+            check_replaced_atomically(
+                "export A=1\nsource ~/.config/kaku/zsh/kaku.zsh\n",
+                "export A=1\n",
+                remove_zsh_integration,
+            );
+            check_replaced_atomically(
+                "set -g mouse on\nsource-file ~/.config/kaku/tmux/kaku.tmux.conf\n",
+                "set -g mouse on\n",
+                remove_tmux_integration,
+            );
+            check_replaced_atomically(
+                "local config = {}\n\n-- ===== Kaku Theme =====\nconfig.window_frame = {\n  active_titlebar_bg = '#1e1e1e',\n}\nconfig.font_size = 15\n\nreturn config\n",
+                "local config = {}\n\nconfig.font_size = 15\n\nreturn config\n",
+                cleanup_theme_block,
+            );
         }
     }
 }

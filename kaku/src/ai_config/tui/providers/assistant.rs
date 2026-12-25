@@ -449,25 +449,15 @@ pub(in crate::ai_config::tui) fn save_kaku_assistant_field_to_path(
             );
             String::new()
         }
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidData
-            ) =>
-        {
-            log::warn!("failed to read assistant config {}: {}", path.display(), e);
-            push_ui_error(format!(
-                "cannot read {}. Check file permission or encoding.",
-                path.display()
-            ));
-            String::new()
-        }
-        Err(e) => {
-            log::debug!("failed to read assistant config {}: {}", path.display(), e);
-            String::new()
-        }
+        // Saving over a file that cannot be read would drop the user's keys.
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
     let cfg = parse_kaku_assistant_config(&raw);
+    // "-" clears a key, as it does for the other tools.
+    let new_key = match new_val.trim() {
+        "-" => "",
+        key => key,
+    };
 
     // Build updated config based on which field changed.
     // Every arm must round-trip ALL fields to avoid losing values not in the changed arm,
@@ -529,15 +519,12 @@ pub(in crate::ai_config::tui) fn save_kaku_assistant_field_to_path(
                 .with_web_search(cfg.web_search_provider(), cfg.web_search_api_key())
                 .with_chat_model_passthrough(&cfg)
         }
-        "API Key" => KakuAssistantConfig::new(
-            cfg.is_enabled(),
-            new_val.trim(),
-            cfg.model(),
-            cfg.base_url(),
-        )
-        .with_custom_headers(cfg.custom_headers().to_vec())
-        .with_web_search(cfg.web_search_provider(), cfg.web_search_api_key())
-        .with_chat_model_passthrough(&cfg),
+        "API Key" => {
+            KakuAssistantConfig::new(cfg.is_enabled(), new_key, cfg.model(), cfg.base_url())
+                .with_custom_headers(cfg.custom_headers().to_vec())
+                .with_web_search(cfg.web_search_provider(), cfg.web_search_api_key())
+                .with_chat_model_passthrough(&cfg)
+        }
         "Web Search" => {
             const VALID: &[&str] = &["none", "brave", "pipellm", "tavily"];
             let provider = if VALID.contains(&new_val.trim()) {
@@ -559,7 +546,7 @@ pub(in crate::ai_config::tui) fn save_kaku_assistant_field_to_path(
         "Search Key" => {
             KakuAssistantConfig::new(cfg.is_enabled(), cfg.api_key(), cfg.model(), cfg.base_url())
                 .with_custom_headers(cfg.custom_headers().to_vec())
-                .with_web_search(cfg.web_search_provider(), new_val.trim())
+                .with_web_search(cfg.web_search_provider(), new_key)
                 .with_chat_model_passthrough(&cfg)
         }
         "Auth Type" if new_val.trim() == "codex" => {

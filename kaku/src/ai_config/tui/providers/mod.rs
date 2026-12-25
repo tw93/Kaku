@@ -1613,41 +1613,58 @@ pub(super) fn read_claude_keychain_account() -> Option<String> {
     parse_claude_keychain_account(&raw)
 }
 
-pub(super) fn write_claude_oauth_credentials(credentials: &serde_json::Value) -> Option<()> {
-    let account = read_claude_keychain_account()?;
-    let secret = serde_json::to_string(credentials)
-        .map_err(|err| log::debug!("failed to serialize claude keychain json: {}", err))
-        .ok()?;
+/// `security -i` reads commands into a 4096-byte buffer and runs an overflow as
+/// a second command, which would store a cut-off login.
+const SECURITY_STDIN_LIMIT: usize = 4000;
 
-    let output = std::process::Command::new("/usr/bin/security")
-        .args([
-            "add-generic-password",
-            "-U",
-            "-a",
-            &account,
-            "-s",
-            "Claude Code-credentials",
-            "-w",
-            &secret,
-        ])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        log::warn!(
-            "failed to update claude keychain credentials: status {}: {}",
-            output.status,
-            stderr.trim()
-        );
-        return None;
+/// The `security -i` line that stores `secret`, or None when it does not fit.
+pub(super) fn claude_keychain_store_command(account: &str, secret: &str) -> Option<String> {
+    let quote = |value: &str| format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""));
+    let line = format!(
+        "add-generic-password -U -a {} -s \"Claude Code-credentials\" -w {}\n",
+        quote(account),
+        quote(secret)
+    );
+    (line.len() <= SECURITY_STDIN_LIMIT).then_some(line)
+}
+
+pub(super) fn write_claude_oauth_credentials(
+    account: &str,
+    credentials: &serde_json::Value,
+) -> anyhow::Result<()> {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let secret = serde_json::to_string(credentials)?;
+    let mut command = std::process::Command::new("/usr/bin/security");
+    let line = claude_keychain_store_command(account, &secret);
+    if line.is_some() {
+        command.arg("-i");
+    } else {
+        // Too long for stdin, and the `-w` prompt reads the terminal, not a
+        // pipe. The argument is briefly visible to local processes, but losing
+        // the rotated token would sign the user out.
+        command.args(["add-generic-password", "-U", "-a", account]);
+        command.args(["-s", "Claude Code-credentials", "-w", &secret]);
     }
-
-    Some(())
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    if let (Some(mut stdin), Some(line)) = (child.stdin.take(), line) {
+        stdin.write_all(line.as_bytes())?;
+    }
+    let status = child.wait()?;
+    anyhow::ensure!(status.success(), "security exited with {status}");
+    Ok(())
 }
 
 pub(super) fn refresh_claude_oauth_access_token() -> Option<String> {
     let current_credentials = read_claude_oauth_credentials()?;
     let refresh_token = read_claude_oauth_refresh_token()?;
+    // Known before the token is spent: without it the new one cannot be stored.
+    let account = read_claude_keychain_account()?;
     let client_id = format!("client_id={CLAUDE_OAUTH_CLIENT_ID}");
     let curl_config = curl_config_data_urlencode("refresh_token", &refresh_token);
     let refreshed = run_curl_with_config(
@@ -1707,7 +1724,10 @@ pub(super) fn refresh_claude_oauth_access_token() -> Option<String> {
         oauth.insert("scopes".into(), serde_json::Value::Array(scopes));
     }
 
-    let _ = write_claude_oauth_credentials(&updated_credentials);
+    if let Err(err) = write_claude_oauth_credentials(&account, &updated_credentials) {
+        log::warn!("failed to update claude keychain credentials: {err:#}");
+        super::push_ui_error("Claude Code login could not be saved. Run claude auth login.");
+    }
     Some(access_token)
 }
 
@@ -1735,6 +1755,20 @@ pub(super) fn fetch_claude_usage_with_access_token(
     )
 }
 
+pub(super) fn claude_usage_with_refresh(
+    access_token: &str,
+    fetch: impl Fn(&str) -> Option<serde_json::Value>,
+    refresh: impl FnOnce() -> Option<String>,
+) -> Option<serde_json::Value> {
+    // No reply (offline, timeout, bad JSON) says nothing about the token, and a
+    // refresh whose answer is lost rotates it and signs the user out.
+    let live = fetch(access_token)?;
+    if parse_claude_usage_error(&live).is_none() {
+        return Some(live);
+    }
+    fetch(&refresh()?)
+}
+
 pub(super) fn fetch_claude_usage_json() -> Option<serde_json::Value> {
     let cache_path = claude_usage_cache_path();
     if cache_path.exists() && usage_cache_is_fresh(&cache_path) {
@@ -1746,12 +1780,11 @@ pub(super) fn fetch_claude_usage_json() -> Option<serde_json::Value> {
     }
 
     let access_token = read_claude_oauth_access_token()?;
-    let live = fetch_claude_usage_with_access_token(&access_token)
-        .filter(|value| parse_claude_usage_error(value).is_none())
-        .or_else(|| {
-            let refreshed = refresh_claude_oauth_access_token()?;
-            fetch_claude_usage_with_access_token(&refreshed)
-        });
+    let live = claude_usage_with_refresh(
+        &access_token,
+        fetch_claude_usage_with_access_token,
+        refresh_claude_oauth_access_token,
+    );
 
     if let Some(value) = live {
         if parse_claude_usage_error(&value).is_none() {
@@ -1923,7 +1956,9 @@ pub(super) fn refresh_kimi_access_token() -> Option<String> {
         );
     }
 
-    let _ = write_kimi_oauth_credentials(&updated_credentials);
+    if write_kimi_oauth_credentials(&updated_credentials).is_none() {
+        super::push_ui_error("Kimi login could not be saved. Sign in to Kimi again.");
+    }
     Some(access_token)
 }
 
@@ -1968,19 +2003,14 @@ pub(super) fn fetch_kimi_usage_json() -> Option<serde_json::Value> {
         refreshed = true;
     }
 
-    let live = if let Some(value) = fetch_kimi_usage_with_access_token(&access_token)
-        .and_then(|value| value.get("usage").is_some().then_some(value))
-    {
-        Some(value)
-    } else if refreshed {
-        None
-    } else {
-        let retried = {
-            let refreshed = refresh_kimi_access_token()?;
-            fetch_kimi_usage_with_access_token(&refreshed)
-        };
-        retried.and_then(|value| value.get("usage").is_some().then_some(value))
-    };
+    let mut live = fetch_kimi_usage_with_access_token(&access_token);
+    // Only a reply without usage can mean a bad token. No reply says nothing
+    // about it, and a refresh whose answer is lost signs the user out.
+    if !refreshed && live.as_ref().is_some_and(|v| v.get("usage").is_none()) {
+        live = refresh_kimi_access_token()
+            .and_then(|token| fetch_kimi_usage_with_access_token(&token));
+    }
+    let live = live.filter(|value| value.get("usage").is_some());
 
     if let Some(value) = live {
         write_json_cache(&cache_path, &value);

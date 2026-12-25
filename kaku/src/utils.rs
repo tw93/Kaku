@@ -3,21 +3,126 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-pub fn is_jsonc_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonc"))
-}
-
 /// Parses JSON or JSONC text.
 ///
 /// This supports comments and trailing commas, then returns standard JSON data.
 pub fn parse_json_or_jsonc(input: &str) -> serde_json::Result<serde_json::Value> {
+    parse_jsonc_as(input)
+}
+
+fn parse_jsonc_as<T: serde::de::DeserializeOwned>(input: &str) -> serde_json::Result<T> {
     serde_json::from_str(input).or_else(|_| {
         let stripped = strip_jsonc_comments(input);
         let normalized = strip_jsonc_trailing_commas(&stripped);
         serde_json::from_str(&normalized)
     })
+}
+
+/// Pretty-prints `value` with object keys in the order `original` has them and
+/// new keys last. `serde_json::Value` sorts keys, and its `preserve_order`
+/// feature would change every crate in the workspace.
+pub fn to_json_in_original_order(
+    value: &serde_json::Value,
+    original: &str,
+) -> serde_json::Result<String> {
+    let order: KeyOrder = parse_jsonc_as(original)?;
+    serde_json::to_string_pretty(&Ordered {
+        value,
+        order: Some(&order),
+    })
+}
+
+/// The key order of a JSON document, without its scalar values.
+enum KeyOrder {
+    Object(Vec<(String, KeyOrder)>),
+    Array(Vec<KeyOrder>),
+    Scalar,
+}
+
+impl<'de> serde::Deserialize<'de> for KeyOrder {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = KeyOrder;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("JSON")
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<KeyOrder, E> {
+                Ok(KeyOrder::Scalar)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<KeyOrder, E> {
+                Ok(KeyOrder::Scalar)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<KeyOrder, E> {
+                Ok(KeyOrder::Scalar)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<KeyOrder, E> {
+                Ok(KeyOrder::Scalar)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<KeyOrder, E> {
+                Ok(KeyOrder::Scalar)
+            }
+            fn visit_unit<E>(self) -> Result<KeyOrder, E> {
+                Ok(KeyOrder::Scalar)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<KeyOrder, A::Error> {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element()? {
+                    items.push(item);
+                }
+                Ok(KeyOrder::Array(items))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<KeyOrder, A::Error> {
+                let mut entries = Vec::new();
+                while let Some(entry) = map.next_entry()? {
+                    entries.push(entry);
+                }
+                Ok(KeyOrder::Object(entries))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+struct Ordered<'a> {
+    value: &'a serde_json::Value,
+    order: Option<&'a KeyOrder>,
+}
+
+impl serde::Serialize for Ordered<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match (self.value, self.order) {
+            (serde_json::Value::Object(object), Some(KeyOrder::Object(order))) => {
+                let mut left: std::collections::BTreeMap<_, _> = object.iter().collect();
+                let mut entries = Vec::with_capacity(object.len());
+                // `remove` also skips the repeats of a duplicated key.
+                for (key, order) in order {
+                    if let Some(value) = left.remove(key) {
+                        let order = Some(order);
+                        entries.push((key, Ordered { value, order }));
+                    }
+                }
+                entries.extend(
+                    left.into_iter()
+                        .map(|(key, value)| (key, Ordered { value, order: None })),
+                );
+                serializer.collect_map(entries)
+            }
+            (serde_json::Value::Array(items), Some(KeyOrder::Array(order))) => serializer
+                .collect_seq(items.iter().enumerate().map(|(i, value)| Ordered {
+                    value,
+                    order: order.get(i),
+                })),
+            (value, _) => value.serialize(serializer),
+        }
+    }
 }
 
 pub fn write_atomic(path: &Path, contents: &[u8]) -> anyhow::Result<()> {

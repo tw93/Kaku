@@ -1,10 +1,9 @@
 //! Concrete Codex configuration parsing, readiness, fields, and persistence.
 
 use super::super::{
-    decode_jwt_payload_with_debug, format_auth_status, read_json_file_with_debug, FieldEntry, Tool,
+    decode_jwt_payload_with_debug, format_auth_status, read_json_file_with_debug,
+    save_toml_field_at, FieldEntry, Tool,
 };
-use crate::utils::write_atomic;
-use anyhow::Context;
 use std::path::{Path, PathBuf};
 
 pub(in crate::ai_config::tui) fn codex_home_dir() -> PathBuf {
@@ -319,49 +318,7 @@ fn save_codex_field_at(path: &Path, field_key: &str, new_val: &str) -> anyhow::R
         _ => return Ok(()),
     };
 
-    let raw = if path.exists() {
-        std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?
-    } else {
-        String::new()
-    };
-
-    let mut lines: Vec<String> = raw.lines().map(|l| l.to_string()).collect();
-    let target = format!("{} = ", toml_key);
-    let new_line = format!("{} = \"{}\"", toml_key, new_val);
-
-    let mut found = false;
-    let mut in_top_level = true;
-    for line in &mut lines {
-        let trimmed = line.trim_start();
-        // Entering a table section: [section] or [[array-of-tables]]
-        if trimmed.starts_with('[') {
-            in_top_level = false;
-        }
-        if in_top_level && trimmed.starts_with(&target) {
-            if new_val == "-" || new_val.is_empty() {
-                *line = String::new();
-            } else {
-                *line = new_line.clone();
-            }
-            found = true;
-            break;
-        }
-    }
-
-    if !found && !new_val.is_empty() && new_val != "-" {
-        // Insert before the first [section] or at the end
-        let insert_pos = lines
-            .iter()
-            .position(|l| l.trim_start().starts_with('['))
-            .unwrap_or(lines.len());
-        lines.insert(insert_pos, new_line);
-    }
-
-    // Remove empty lines that resulted from deletion
-    let output: Vec<&str> = lines.iter().map(|l| l.as_str()).collect();
-    let result = output.join("\n");
-    write_atomic(path, result.as_bytes()).with_context(|| format!("write {}", path.display()))?;
-    Ok(())
+    save_toml_field_at(path, toml_key, new_val)
 }
 
 #[cfg(test)]
@@ -483,5 +440,43 @@ experimental_bearer_token = "unsafe"
         )
         .expect("write invalid Codex config");
         assert!(!codex_connection_is_configured_at(dir.path(), |_| None));
+    }
+
+    #[test]
+    fn codex_save_replaces_any_spacing_and_keeps_comments() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        for (before, after) in [
+            ("model=\"old\"\n", "model=\"new\"\n"),
+            (
+                "# mine\nmodel    = 'old'   # pinned\neffort = 1\n\n[a]\nb = 1 # c\n",
+                "# mine\nmodel    = \"new\"   # pinned\neffort = 1\n\n[a]\nb = 1 # c\n",
+            ),
+            (
+                "notify = [\n  [\"x\"],\n]\n[a]\nmodel = \"inner\"\n",
+                "notify = [\n  [\"x\"],\n]\nmodel = \"new\"\n[a]\nmodel = \"inner\"\n",
+            ),
+        ] {
+            std::fs::write(&path, before).expect("seed config");
+            save_codex_field_at(&path, "Model", "new").expect("save model");
+            assert_eq!(std::fs::read_to_string(&path).expect("read"), after);
+        }
+
+        std::fs::write(&path, "# header\nmodel=\"old\" # pinned\nz = 1\n").expect("seed config");
+        save_codex_field_at(&path, "Model", "-").expect("clear model");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            "# header\nz = 1\n"
+        );
+    }
+
+    #[test]
+    fn codex_save_refuses_a_file_that_does_not_parse() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let broken = "model = \"a\"\nmodel = \"b\"\n";
+        std::fs::write(&path, broken).expect("seed config");
+        assert!(save_codex_field_at(&path, "Model", "new").is_err());
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), broken);
     }
 }
