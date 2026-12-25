@@ -597,7 +597,7 @@ impl Domain for LocalDomain {
         encoding: PaneEncoding,
     ) -> anyhow::Result<Arc<dyn Pane>> {
         let pane_id = alloc_pane_id();
-        let is_default_shell = command.as_ref().map_or(true, |c| c.is_default_prog());
+        let is_default_shell = command.as_ref().is_none_or(|c| c.is_default_prog());
         let mut cmd = self
             .build_command(mux, command, command_dir, pane_id)
             .await
