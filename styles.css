@@ -467,6 +467,7 @@ button, input { font: inherit; }
   line-height: 1.4;
   letter-spacing: 0;
 }
+.hero-sub:lang(en) { text-wrap-style: balance; }
 .hero-actions {
   display: flex;
   flex-wrap: wrap;
