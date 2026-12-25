@@ -1,3 +1,7 @@
+use super::command_args;
+use crate::ai_tools::paths;
+use std::path::{Path, PathBuf};
+
 /// Returns an approval prompt for tools that require explicit user consent.
 #[cfg(test)]
 pub(crate) fn approval_summary(name: &str, args: &serde_json::Value) -> Option<String> {
@@ -11,8 +15,23 @@ pub(crate) fn approval_summary_in_cwd(
 ) -> Option<String> {
     let s = |k: &str| sanitize_for_prompt(args[k].as_str().unwrap_or(""));
     match name {
-        "shell_exec" => shell_exec_approval_summary(args["command"].as_str().unwrap_or(""), cwd),
-        "shell_bg" => Some(format!("shell_bg: {}", s("command"))),
+        "shell_exec" => {
+            let command = args["command"].as_str().unwrap_or("");
+            // The tool runs in its own `cwd` argument when one is given, so
+            // relative paths have to be judged from there.
+            let exec_cwd = args["cwd"]
+                .as_str()
+                .and_then(|dir| paths::resolve(dir, cwd).ok())
+                .map(|dir| dir.to_string_lossy().into_owned())
+                .unwrap_or_else(|| cwd.to_string());
+            shell_command_requires_approval_in_cwd(command, &exec_cwd)
+                .then(|| format!("shell: {}{}", s("command"), directory_note(args, cwd)))
+        }
+        "shell_bg" => Some(format!(
+            "shell_bg: {}{}",
+            s("command"),
+            directory_note(args, cwd)
+        )),
         "fs_write" => Some(format!(
             "write file: {}\n\nContent:\n{}",
             s("path"),
@@ -32,9 +51,9 @@ pub(crate) fn approval_summary_in_cwd(
         // keep them readable only behind an explicit per-file approval.
         "fs_read" => {
             let raw_path = args["path"].as_str().unwrap_or("");
-            let path = crate::ai_tools::paths::resolve(raw_path, cwd)
+            let path = paths::resolve(raw_path, cwd)
                 .unwrap_or_else(|_| std::path::PathBuf::from(raw_path));
-            if crate::ai_tools::paths::requires_read_approval(&path) {
+            if paths::requires_read_approval(&path) {
                 Some(format!("read credential-named file: {}", s("path")))
             } else {
                 None
@@ -70,22 +89,105 @@ fn sanitize_for_prompt(value: &str) -> String {
         .collect()
 }
 
+/// Names the directory when the call asks to run somewhere else.
+fn directory_note(args: &serde_json::Value, cwd: &str) -> String {
+    let Some(raw) = args["cwd"].as_str() else {
+        return String::new();
+    };
+    let dir = paths::resolve(raw, cwd).unwrap_or_else(|_| PathBuf::from(raw));
+    if dir == Path::new(cwd) {
+        return String::new();
+    }
+    format!(
+        "\n\nDirectory: {}",
+        sanitize_for_prompt(&dir.to_string_lossy())
+    )
+}
+
+const MAX_HTTP_FIELDS_SHOWN: usize = 40;
+const MAX_HTTP_VALUE_CHARS: usize = 500;
+const MAX_HTTP_BODY_CHARS: usize = 4000;
+
+/// Everything `exec_http_request` will send. Long parts are cut with a note
+/// saying how much is hidden, never silently.
 fn http_request_approval_summary(args: &serde_json::Value) -> Option<String> {
     let method = sanitize_for_prompt(&args["method"].as_str().unwrap_or("GET").to_uppercase());
     let url = sanitize_for_prompt(args["url"].as_str().unwrap_or(""));
-    Some(format!("http {}: {}", method, url))
+    let mut summary = format!("http {}: {}", method, url);
+    push_http_fields(&mut summary, "Query", &args["query"], |_, value| {
+        bounded_text(value, MAX_HTTP_VALUE_CHARS)
+    });
+    push_http_fields(&mut summary, "Headers", &args["headers"], |name, value| {
+        if header_holds_credential(name, value) {
+            format!("[hidden, {} characters]", value.chars().count())
+        } else {
+            bounded_text(value, MAX_HTTP_VALUE_CHARS)
+        }
+    });
+    if let Some(body) = args["body"].as_str().filter(|body| !body.is_empty()) {
+        let shown = bounded_text(body, MAX_HTTP_BODY_CHARS);
+        summary.push_str(&format!("\n\nBody:\n{}", approval_text(&shown.into())));
+    }
+    Some(summary)
 }
 
-fn shell_exec_approval_summary(command: &str, cwd: &str) -> Option<String> {
-    if command.trim().is_empty() {
-        return Some("shell: ".to_string());
+fn push_http_fields(
+    summary: &mut String,
+    title: &str,
+    fields: &serde_json::Value,
+    render: impl Fn(&str, &str) -> String,
+) {
+    // Non-string values are not sent by the tool either.
+    let fields: Vec<(&str, &str)> = fields
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, value)| Some((name.as_str(), value.as_str()?)))
+        .collect();
+    if fields.is_empty() {
+        return;
     }
-    if shell_command_requires_approval_in_cwd(command, cwd) {
-        let preview = sanitize_for_prompt(command);
-        Some(format!("shell: {}", preview))
-    } else {
-        None
+    summary.push_str(&format!("\n\n{title}:"));
+    for (name, value) in fields.iter().take(MAX_HTTP_FIELDS_SHOWN) {
+        summary.push_str(&format!(
+            "\n{}: {}",
+            sanitize_for_prompt(&bounded_text(name, MAX_HTTP_VALUE_CHARS)),
+            sanitize_for_prompt(&render(name, value))
+        ));
     }
+    let hidden = fields.len().saturating_sub(MAX_HTTP_FIELDS_SHOWN);
+    if hidden > 0 {
+        summary.push_str(&format!("\n[{hidden} more not shown]"));
+    }
+}
+
+fn bounded_text(text: &str, max: usize) -> String {
+    let hidden = text.chars().count().saturating_sub(max);
+    if hidden == 0 {
+        return text.to_string();
+    }
+    let shown: String = text.chars().take(max).collect();
+    format!("{shown} [{hidden} more characters not shown]")
+}
+
+fn header_holds_credential(name: &str, value: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let value = value.trim_start().to_ascii_lowercase();
+    [
+        "auth",
+        "cookie",
+        "credential",
+        "key",
+        "password",
+        "secret",
+        "session",
+        "token",
+    ]
+    .iter()
+    .any(|word| name.contains(word))
+        || ["basic ", "bearer ", "token "]
+            .iter()
+            .any(|scheme| value.starts_with(scheme))
 }
 
 #[cfg(test)]
@@ -102,13 +204,114 @@ fn shell_command_requires_approval_in_cwd(command: &str, cwd: &str) -> bool {
         Some(segments) => segments,
         None => return true,
     };
-    segments.iter().any(|segment| {
-        let tokens = match shlex::split(segment) {
-            Some(tokens) if !tokens.is_empty() => tokens,
+    // Every directory a segment might run in. `cd` can fail or run in a
+    // subshell, so the earlier candidates stay in play.
+    let mut cwds = vec![cwd.to_string()];
+    for segment in &segments {
+        let words = match shlex::split(segment) {
+            Some(words) if !words.is_empty() => words,
             _ => return true,
         };
-        shell_tokens_are_dangerous(&tokens, cwd)
-    })
+        if words.iter().any(|word| brace_can_make_flags(word)) {
+            return true;
+        }
+        if cwds.iter().any(|cwd| path_is_sensitive(Path::new(cwd)))
+            || words[1..]
+                .iter()
+                .any(|word| shell_word_references_sensitive_path(word, &cwds))
+        {
+            return true;
+        }
+        let tokens: Vec<String> = words.iter().map(|word| unmark_globs(word)).collect();
+        if shell_tokens_are_dangerous(&tokens) {
+            return true;
+        }
+        if tokens[0] == "cd" && !add_cd_targets(&words[1..], &mut cwds) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Record where `cd` may lead. Returns false when that cannot be told.
+fn add_cd_targets(args: &[String], cwds: &mut Vec<String>) -> bool {
+    const MAX_CWDS: usize = 16;
+    let target = match args {
+        [] => "~",
+        [target] => target.as_str(),
+        _ => return false,
+    };
+    let targets: Vec<String> = if let Some(dir) = paths::expand_user_prefix(target) {
+        vec![dir.to_string_lossy().into_owned()]
+    } else if target.starts_with(['-', '~']) || target.contains('$') {
+        return false;
+    } else {
+        cwds.iter()
+            .map(|cwd| Path::new(cwd).join(target).to_string_lossy().into_owned())
+            .collect()
+    };
+    if targets
+        .iter()
+        .any(|dir| has_active_glob(dir) || dir.contains('$'))
+    {
+        return false;
+    }
+    for dir in targets {
+        if !cwds.contains(&dir) {
+            cwds.push(dir);
+        }
+    }
+    cwds.len() <= MAX_CWDS
+}
+
+// Unquoted glob and brace characters are swapped for private-use code points
+// before `shlex` drops the quotes, so `cat *.env` and `rg '*.env'` stay
+// distinguishable afterwards.
+const GLOB_CHARS: [char; 6] = ['*', '?', '[', ']', '{', '}'];
+const STAR: char = '\u{f0000}';
+const QUESTION: char = '\u{f0001}';
+const CLASS_OPEN: char = '\u{f0002}';
+const CLASS_CLOSE: char = '\u{f0003}';
+const BRACE_OPEN: char = '\u{f0004}';
+const BRACE_CLOSE: char = '\u{f0005}';
+const GLOB_MARKS: [char; 6] = [
+    STAR,
+    QUESTION,
+    CLASS_OPEN,
+    CLASS_CLOSE,
+    BRACE_OPEN,
+    BRACE_CLOSE,
+];
+
+fn mark_glob(c: char) -> char {
+    GLOB_CHARS
+        .iter()
+        .position(|glob| *glob == c)
+        .map_or(c, |index| GLOB_MARKS[index])
+}
+
+fn unmark_globs(word: &str) -> String {
+    word.chars()
+        .map(|c| {
+            GLOB_MARKS
+                .iter()
+                .position(|mark| *mark == c)
+                .map_or(c, |index| GLOB_CHARS[index])
+        })
+        .collect()
+}
+
+fn has_active_glob(word: &str) -> bool {
+    word.contains(GLOB_MARKS)
+}
+
+/// `{-delete,}` and `-{o,x}` expand to flags the checks below never see.
+/// Braces in a path or in a long flag's value are fine.
+fn brace_can_make_flags(word: &str) -> bool {
+    let Some(brace) = word.find(BRACE_OPEN) else {
+        return false;
+    };
+    brace == 0 || (word.starts_with('-') && !word[..brace].contains('='))
 }
 
 /// Splits a shell command on sequencing operators so each segment can be
@@ -132,10 +335,37 @@ fn split_shell_segments(command: &str) -> Option<Vec<String>> {
     };
 
     while let Some(ch) = chars.next() {
-        if matches!(ch, '\n' | '\r' | '`') {
+        if matches!(ch, '\n' | '\r' | '`') || GLOB_MARKS.contains(&ch) {
             return None;
         }
         if ch == '$' && matches!(chars.peek(), Some('(')) {
+            return None;
+        }
+        if ch == '$' && !in_single {
+            match chars.peek() {
+                // `$'..'` and `$".."` decode escapes that shlex does not.
+                Some('\'' | '"') if !in_double => return None,
+                // Only a plain `${NAME}`: other forms can run or rewrite text.
+                Some('{') => {
+                    chars.next();
+                    current.push_str("${");
+                    loop {
+                        let c = chars.next()?;
+                        current.push(c);
+                        match c {
+                            '}' => break,
+                            c if c.is_ascii_alphanumeric() || c == '_' => {}
+                            _ => return None,
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        // fish reads \' inside single quotes as an escaped quote, POSIX shells
+        // as the end of the string.
+        if ch == '\\' && in_single && chars.peek() == Some(&'\'') {
             return None;
         }
 
@@ -158,7 +388,8 @@ fn split_shell_segments(command: &str) -> Option<Vec<String>> {
                 in_double = !in_double;
                 current.push(ch);
             }
-            '<' if !in_single && !in_double => return None,
+            // Subshells, fish `(cmd)`, zsh `=(cmd)` and zsh glob qualifiers.
+            '<' | '(' | ')' if !in_single && !in_double => return None,
             '>' if !in_single && !in_double => {
                 if !skip_safe_output_redirection(&mut chars, &mut current) {
                     return None;
@@ -181,6 +412,7 @@ fn split_shell_segments(command: &str) -> Option<Vec<String>> {
                 }
                 flush(&mut current, &mut segments)?;
             }
+            _ if !in_single && !in_double => current.push(mark_glob(ch)),
             _ => current.push(ch),
         }
     }
@@ -269,12 +501,9 @@ fn strip_trailing_fd_digits(current: &mut String) {
     }
 }
 
-fn shell_tokens_are_dangerous(tokens: &[String], cwd: &str) -> bool {
+fn shell_tokens_are_dangerous(tokens: &[String]) -> bool {
     let cmd = tokens[0].as_str();
-
-    if shell_tokens_reference_sensitive_path(tokens, cwd) {
-        return true;
-    }
+    let args = &tokens[1..];
 
     if cmd == "dd"
         || cmd.starts_with("mkfs")
@@ -288,30 +517,47 @@ fn shell_tokens_are_dangerous(tokens: &[String], cwd: &str) -> bool {
     }
 
     match cmd {
-        "pwd" | "ls" | "cat" | "head" | "tail" | "wc" | "rg" | "grep" | "which" | "whereis"
-        | "cut" | "uniq" | "nl" | "stat" | "file" | "realpath" | "readlink" | "basename"
-        | "dirname" | "echo" | "tr" | "date" | "uname" | "hostname" | "whoami" | "id"
-        | "groups" | "uptime" | "w" | "who" | "last" | "df" | "du" | "ps" | "lsof" | "free"
-        | "vm_stat" | "printenv" | "jq" | "base64" | "md5" | "md5sum" | "shasum" | "sha1sum"
-        | "sha256sum" | "cksum" | "strings" | "od" | "hexdump" | "diff" | "cmp" | "printf"
-        | "seq" | "yes" | "column" | "comm" | "join" | "paste" | "expand" | "unexpand" | "fold"
-        | "fmt" | "rev" | "tac" | "dig" | "nslookup" | "host" | "ping" | "cd" | "type" | "true"
-        | "false" | "sleep" | "tty" | "locale" | "nm" | "otool" | "addr2line" | "c++filt"
-        | "objdump" => false,
+        "pwd" | "ls" | "cat" | "head" | "tail" | "wc" | "grep" | "which" | "whereis" | "cut"
+        | "nl" | "stat" | "realpath" | "readlink" | "basename" | "dirname" | "echo" | "tr"
+        | "date" | "uname" | "hostname" | "whoami" | "id" | "groups" | "uptime" | "w" | "who"
+        | "last" | "df" | "du" | "ps" | "lsof" | "free" | "vm_stat" | "printenv" | "jq" | "md5"
+        | "md5sum" | "shasum" | "sha1sum" | "sha256sum" | "cksum" | "strings" | "od"
+        | "hexdump" | "diff" | "cmp" | "printf" | "seq" | "yes" | "column" | "comm" | "join"
+        | "paste" | "expand" | "unexpand" | "fold" | "fmt" | "rev" | "tac" | "dig" | "nslookup"
+        | "host" | "ping" | "cd" | "type" | "true" | "false" | "sleep" | "tty" | "locale"
+        | "nm" | "otool" | "addr2line" | "c++filt" | "objdump" => false,
 
-        "curl" => curl_is_dangerous(tokens),
-        "sed" => tokens
+        "curl" => !command_args::curl_is_read_only(args),
+        "sed" => !command_args::sed_is_read_only(args),
+        "sort" => !command_args::sort_is_read_only(args),
+        "uniq" => !command_args::uniq_is_read_only(args),
+        // Both run a program for every file or for the host name.
+        "rg" => args
             .iter()
-            .skip(1)
-            .any(|t| t.starts_with("-i") || t == "--in-place"),
-        "sort" | "tree" => has_output_flag(tokens, &["-o", "--output"]),
+            .any(|arg| matches!(arg.split('=').next(), Some("--pre" | "--hostname-bin"))),
+        // `-R` makes tree write 00Tree.html files.
+        "tree" => {
+            command_args::short_flag_present(args, &['o', 'R'])
+                || has_output_flag(tokens, &["--output"])
+        }
+        "base64" => {
+            command_args::short_flag_present(args, &['o'])
+                || args.iter().any(|arg| arg.starts_with("--o"))
+        }
+        // Compiles a magic file into the current directory.
+        "file" => {
+            command_args::short_flag_present(args, &['C'])
+                || args.iter().any(|arg| arg.starts_with("--c"))
+        }
         "find" => find_is_dangerous(tokens),
         "rm" => true,
         "git" => !git_is_read_only(tokens),
         "gh" => !gh_is_read_only(tokens),
         "brew" => !brew_is_read_only(tokens),
-        "perl" | "ruby" => !tokens.iter().skip(1).any(|t| t == "-c"),
-        "node" => !tokens.iter().skip(1).any(|t| t == "--check"),
+        // A syntax check only when the flag comes first: after the script name
+        // it is an argument to the script.
+        "perl" | "ruby" => !is_syntax_check(args, &["-c", "-wc", "-cw"]),
+        "node" => !is_syntax_check(args, &["--check", "-c"]),
         "bash" | "sh" | "zsh" | "fish" | "python" | "python3" | "awk" => true,
         "cargo" => cargo_is_dangerous(tokens),
         "make" => make_is_dangerous(tokens),
@@ -319,117 +565,223 @@ fn shell_tokens_are_dangerous(tokens: &[String], cwd: &str) -> bool {
     }
 }
 
-fn shell_tokens_reference_sensitive_path(tokens: &[String], cwd: &str) -> bool {
-    tokens
-        .iter()
-        .skip(1)
-        .any(|token| shell_token_references_sensitive_path(token, cwd))
-}
-
-fn shell_token_references_sensitive_path(token: &str, cwd: &str) -> bool {
-    for candidate in shell_path_candidates(token, cwd) {
-        if crate::ai_tools::paths::reject_if_sensitive(&candidate).is_err()
-            || crate::ai_tools::paths::requires_read_approval(&candidate)
-        {
-            return true;
+fn is_syntax_check(args: &[String], flags: &[&str]) -> bool {
+    match args {
+        [first, rest @ ..] => {
+            flags.contains(&first.as_str()) && !rest.iter().any(|arg| arg.starts_with('-'))
         }
-    }
-    false
-}
-
-fn shell_path_candidates(token: &str, cwd: &str) -> Vec<std::path::PathBuf> {
-    let mut candidates = Vec::new();
-    push_shell_path_candidate(token, cwd, &mut candidates);
-
-    if let Some((_, value)) = token.split_once('=') {
-        push_shell_path_candidate(value, cwd, &mut candidates);
-    }
-
-    candidates
-}
-
-fn push_shell_path_candidate(raw: &str, cwd: &str, candidates: &mut Vec<std::path::PathBuf>) {
-    let s = raw.trim();
-    if s.is_empty() {
-        return;
-    }
-
-    if let Some(expanded) = crate::ai_tools::paths::expand_user_prefix(s) {
-        candidates.push(expanded);
-        return;
-    }
-
-    if s.starts_with('/') {
-        candidates.push(std::path::PathBuf::from(s));
-        return;
-    }
-
-    if !s.starts_with('-') && !s.contains("://") {
-        candidates.push(std::path::Path::new(cwd).join(s));
+        [] => false,
     }
 }
 
-fn curl_is_dangerous(tokens: &[String]) -> bool {
-    for (i, t) in tokens.iter().enumerate().skip(1) {
-        if t == "-X" || t == "--request" {
-            match tokens.get(i + 1).map(String::as_str) {
-                Some(m) if m.eq_ignore_ascii_case("GET") || m.eq_ignore_ascii_case("HEAD") => {}
-                _ => return true,
-            }
+fn path_is_sensitive(path: &Path) -> bool {
+    paths::reject_if_sensitive(path).is_err() || paths::requires_read_approval(path)
+}
+
+/// `word` still carries its glob marks.
+fn shell_word_references_sensitive_path(word: &str, cwds: &[String]) -> bool {
+    let mut words = Vec::new();
+    if !expand_braces(word, &mut words) {
+        return true;
+    }
+    words.iter().any(|word| {
+        path_spellings(word)
+            .into_iter()
+            .any(|raw| spelling_is_sensitive(raw, cwds))
+    })
+}
+
+/// The parts of an argument that may name a path: the whole word, the value of
+/// `--flag=path`, `-fpath`, `@path` and `rev:path`.
+fn path_spellings(word: &str) -> Vec<&str> {
+    let mut spellings = Vec::new();
+    let mut pending = vec![word];
+    while let Some(raw) = pending.pop() {
+        let raw = raw.trim();
+        if raw.is_empty()
+            || spellings.contains(&raw)
+            || raw.starts_with("http://")
+            || raw.starts_with("https://")
+        {
             continue;
         }
-        if let Some(m) = t.strip_prefix("--request=") {
-            if !m.eq_ignore_ascii_case("GET") && !m.eq_ignore_ascii_case("HEAD") {
-                return true;
+        spellings.push(raw);
+        for separator in ['=', ':'] {
+            if let Some((_, rest)) = raw.split_once(separator) {
+                pending.push(rest);
             }
-            continue;
         }
-
-        if matches!(
-            t.as_str(),
-            "-o" | "--output"
-                | "-O"
-                | "--remote-name"
-                | "--remote-name-all"
-                | "-T"
-                | "--upload-file"
-                | "-d"
-                | "--data"
-                | "--data-raw"
-                | "--data-binary"
-                | "--data-urlencode"
-                | "--data-ascii"
-                | "-F"
-                | "--form"
-                | "--form-string"
-        ) {
-            return true;
+        if let Some(rest) = raw.strip_prefix('@') {
+            pending.push(rest);
         }
-        if t.starts_with("--output=")
-            || t.starts_with("--upload-file=")
-            || t.starts_with("--data")
-            || t.starts_with("--form")
-        {
-            return true;
-        }
-
-        if t.starts_with('-') && !t.starts_with("--") && t.len() > 2 {
-            let flags = &t[1..];
-            if flags
-                .chars()
-                .any(|c| matches!(c, 'o' | 'O' | 'T' | 'd' | 'F'))
-            {
-                return true;
+        if raw.starts_with('-') && !raw.starts_with("--") {
+            if let Some((index, _)) = raw.char_indices().nth(2) {
+                pending.push(&raw[index..]);
             }
-            if flags.contains('X') {
-                match tokens.get(i + 1).map(String::as_str) {
-                    Some(m) if m.eq_ignore_ascii_case("GET") || m.eq_ignore_ascii_case("HEAD") => {}
-                    _ => return true,
+        }
+    }
+    spellings
+}
+
+fn spelling_is_sensitive(raw: &str, cwds: &[String]) -> bool {
+    let candidates = if let Some(expanded) = paths::expand_user_prefix(raw) {
+        vec![expanded]
+    } else if raw.starts_with('/') {
+        vec![PathBuf::from(raw)]
+    } else if raw.starts_with('-') {
+        return false;
+    } else if raw.starts_with('~') && raw.contains('/') {
+        // `~user/`, `~+/` and `~-/` lead somewhere this check cannot resolve.
+        return true;
+    } else {
+        cwds.iter().map(|cwd| Path::new(cwd).join(raw)).collect()
+    };
+    candidates.iter().any(|path| {
+        if path.to_str().is_some_and(has_active_glob) {
+            // Too many matches to look through counts as a possible hit.
+            expand_glob(path).is_none_or(|found| found.iter().any(|path| path_is_sensitive(path)))
+        } else {
+            path_is_sensitive(path)
+        }
+    })
+}
+
+/// Expand unquoted `{a,b}` groups. Returns false when there are too many.
+fn expand_braces(word: &str, out: &mut Vec<String>) -> bool {
+    const MAX_WORDS: usize = 64;
+    let group = word.find(BRACE_OPEN).and_then(|open| {
+        let mut depth = 0usize;
+        let mut commas = Vec::new();
+        for (index, c) in word[open..].char_indices() {
+            match c {
+                BRACE_OPEN => depth += 1,
+                BRACE_CLOSE => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some((open, open + index, commas));
+                    }
                 }
+                ',' if depth == 1 => commas.push(open + index),
+                _ => {}
+            }
+        }
+        None
+    });
+    let Some((open, close, commas)) = group else {
+        if out.len() >= MAX_WORDS {
+            return false;
+        }
+        out.push(word.replace(BRACE_OPEN, "{").replace(BRACE_CLOSE, "}"));
+        return true;
+    };
+    let (before, after) = (&word[..open], &word[close + BRACE_CLOSE.len_utf8()..]);
+    let inner = open + BRACE_OPEN.len_utf8();
+    if commas.is_empty() {
+        let body = &word[inner..close];
+        // `{a..z}` is a range; anything else without a comma stays literal.
+        let word = if body.contains("..") {
+            format!("{before}{STAR}{after}")
+        } else {
+            format!("{before}{{{body}}}{after}")
+        };
+        return expand_braces(&word, out);
+    }
+    let mut start = inner;
+    for end in commas.into_iter().chain([close]) {
+        if !expand_braces(&format!("{before}{}{after}", &word[start..end]), out) {
+            return false;
+        }
+        start = end + 1;
+    }
+    true
+}
+
+/// List what a glob matches on disk right now. `None` means the pattern is not
+/// understood or matches too much to check.
+fn expand_glob(pattern: &Path) -> Option<Vec<PathBuf>> {
+    const MAX_VISITED: usize = 20_000;
+    const MAX_FOUND: usize = 1_000;
+
+    let mut visited = 0usize;
+    let mut found = vec![PathBuf::new()];
+    for component in pattern.components() {
+        let text = component.as_os_str().to_str()?;
+        if !has_active_glob(text) {
+            for path in &mut found {
+                path.push(text);
+            }
+            continue;
+        }
+        let recursive = text.chars().eq([STAR, STAR]);
+        let matcher = if recursive {
+            None
+        } else {
+            Some(glob_component_regex(text)?)
+        };
+        let mut pending = std::mem::take(&mut found);
+        if recursive {
+            found = pending.clone();
+        }
+        while let Some(dir) = pending.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                visited += 1;
+                if visited > MAX_VISITED {
+                    return None;
+                }
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with('.') && !text.starts_with('.') {
+                    continue;
+                }
+                match &matcher {
+                    Some(matcher) if !matcher.is_match(&name) => continue,
+                    Some(_) => {}
+                    None => {
+                        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                            pending.push(entry.path());
+                        }
+                    }
+                }
+                found.push(entry.path());
             }
         }
     }
-    false
+    found.retain(|path| path.symlink_metadata().is_ok());
+    (found.len() <= MAX_FOUND).then_some(found)
+}
+
+fn glob_component_regex(text: &str) -> Option<regex::Regex> {
+    let mut pattern = String::from("(?is)^");
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            // `a**b` is recursive in fish and plain in other shells.
+            STAR if chars.peek() == Some(&STAR) => return None,
+            STAR => pattern.push_str(".*"),
+            QUESTION => pattern.push('.'),
+            CLASS_OPEN => {
+                pattern.push('[');
+                if chars.next_if(|c| matches!(c, '!' | '^')).is_some() {
+                    pattern.push('^');
+                }
+                loop {
+                    match chars.next()? {
+                        CLASS_CLOSE => break,
+                        CLASS_OPEN => return None,
+                        '-' => pattern.push('-'),
+                        c => pattern.push_str(&regex::escape(&unmark_globs(&c.to_string()))),
+                    }
+                }
+                pattern.push(']');
+            }
+            c => pattern.push_str(&regex::escape(&unmark_globs(&c.to_string()))),
+        }
+    }
+    pattern.push('$');
+    regex::Regex::new(&pattern).ok()
 }
 
 fn cargo_is_dangerous(tokens: &[String]) -> bool {
@@ -495,12 +847,20 @@ fn git_is_read_only(tokens: &[String]) -> bool {
     if has_output_flag(tokens, &["-o", "--output"]) {
         return false;
     }
-    match tokens.get(1).map(String::as_str) {
+    let subcommand = tokens.get(1).map(String::as_str);
+    if subcommand.is_some_and(|sub| command_args::git_flag_writes_or_executes(sub, &tokens[2..])) {
+        return false;
+    }
+    match subcommand {
+        Some("reflog") => !tokens
+            .iter()
+            .skip(2)
+            .any(|t| matches!(t.as_str(), "expire" | "delete" | "drop" | "write")),
         Some(
             "status" | "diff" | "show" | "log" | "grep" | "ls-files" | "rev-parse" | "blame"
-            | "reflog" | "shortlog" | "describe" | "merge-base" | "ls-tree" | "cat-file"
-            | "rev-list" | "name-rev" | "check-ignore" | "check-attr" | "for-each-ref"
-            | "whatchanged" | "count-objects" | "var",
+            | "shortlog" | "describe" | "merge-base" | "ls-tree" | "cat-file" | "rev-list"
+            | "name-rev" | "check-ignore" | "check-attr" | "for-each-ref" | "whatchanged"
+            | "count-objects" | "var",
         ) => true,
         Some("worktree") => tokens.get(2).map(String::as_str) == Some("list"),
         Some("config") => tokens.iter().skip(2).any(|t| {
@@ -516,33 +876,7 @@ fn git_is_read_only(tokens: &[String]) -> bool {
                     | "--show-scope"
             )
         }),
-        Some("branch") => {
-            let has_write_flag = tokens.iter().skip(2).any(|t| {
-                t == "-d" || t == "-D" || t == "-m" || t == "-M" || t == "--delete" || t == "--move"
-            });
-            if has_write_flag {
-                return false;
-            }
-            let has_list_flag = tokens.iter().skip(2).any(|t| t == "-l" || t == "--list");
-            if has_list_flag {
-                return true;
-            }
-            !tokens.iter().skip(2).any(|t| !t.starts_with('-'))
-        }
-        Some("tag") => {
-            let has_write_flag = tokens
-                .iter()
-                .skip(2)
-                .any(|t| t == "-d" || t == "-D" || t == "--delete");
-            if has_write_flag {
-                return false;
-            }
-            let has_list_flag = tokens.iter().skip(2).any(|t| t == "-l" || t == "--list");
-            if has_list_flag {
-                return true;
-            }
-            !tokens.iter().skip(2).any(|t| !t.starts_with('-'))
-        }
+        Some("branch" | "tag") => command_args::git_ref_listing(&tokens[2..]),
         Some("remote") => {
             !tokens
                 .iter()
@@ -577,7 +911,7 @@ fn gh_is_read_only(tokens: &[String]) -> bool {
         ) => true,
         ("auth", Some("status")) => true,
         ("alias", Some("list")) => true,
-        ("api", _) => gh_api_is_get(tokens),
+        ("api", _) => command_args::gh_api_is_read_only(&tokens[2..]),
         _ => false,
     }
 }
@@ -617,25 +951,6 @@ fn brew_is_read_only(tokens: &[String]) -> bool {
     )
 }
 
-fn gh_api_is_get(tokens: &[String]) -> bool {
-    let mut iter = tokens.iter().skip(2).peekable();
-    while let Some(t) = iter.next() {
-        if t == "-X" || t == "--method" {
-            return iter.next().is_some_and(|m| m.eq_ignore_ascii_case("GET"));
-        }
-        if let Some(rest) = t.strip_prefix("--method=") {
-            return rest.eq_ignore_ascii_case("GET");
-        }
-        if matches!(
-            t.as_str(),
-            "-F" | "-f" | "--field" | "--raw-field" | "--input"
-        ) {
-            return false;
-        }
-    }
-    true
-}
-
 fn has_output_flag(tokens: &[String], flags: &[&str]) -> bool {
     tokens.iter().skip(1).any(|token| {
         flags.contains(&token.as_str())
@@ -651,7 +966,241 @@ fn has_output_flag(tokens: &[String], flags: &[&str]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{approval_summary, shell_command_requires_approval};
+    use super::{
+        approval_summary, approval_summary_in_cwd, shell_command_requires_approval,
+        shell_command_requires_approval_in_cwd,
+    };
+
+    #[test]
+    fn write_and_execute_forms_require_approval() {
+        for command in [
+            "sed -Ei '' s/a/b/ f",
+            "sed -I '' s/a/b/ f",
+            "sed -n -i.bak p f",
+            "sed --in-place=.bak p f",
+            "sed --in-pl p f",
+            "sed p f -i",
+            "sed -n 'w out' f",
+            "sed 's/a/b/w out' f",
+            "sed -ne '1e touch x' f",
+            "sed --expression='s/a/b/e' f",
+            "sed -f script f",
+            "cat =(touch x)",
+            "echo (touch x)",
+            "ls *(e:'touch x':)",
+            "echo '\\'; (touch x) '",
+            r"echo '\' '(touch x)' ''",
+            r#"echo "${(e):-\$(touch x)}""#,
+            "cat $'/etc/sudoers'",
+            "rg --pre ./run x",
+            "rg --pre=./run x",
+            "rg --hostname-bin ./run x",
+            "ruby script.rb -c x",
+            "ruby -c -r./evil x.rb",
+            "node script.js --check",
+            "perl script.pl -c",
+            "perl -c -Mevil script.pl",
+            "sort -uo out in",
+            "sort -o out in",
+            "sort in -oout",
+            "sort --output out in",
+            "sort --output=out in",
+            "sort --outp=out in",
+            "sort --compress-program=./run in",
+            "uniq in out",
+            "uniq -c in out",
+            "tree -ao out",
+            "base64 -i in -o out",
+            "file -C -m magic",
+            "find . {-delete,-print}",
+            "sort -{o,u} out",
+            "gh api -XDELETE repos/a/b",
+            "gh api -XPOST repos/a/b",
+            "gh api -iXPOST repos/a/b",
+            "gh api -X GET repos/a/b --method=DELETE",
+            "gh api repos/a/b -fk=v",
+            "gh api repos/a/b -F k=v",
+            "gh api -X GET repos/a/b -F k=@file",
+            "gh api repos/a/b --field=k=v",
+            "gh api repos/a/b --raw-field=k=v",
+            "gh api repos/a/b --input=f",
+            "gh api --method=POST repos/a/b",
+            "gh api repos/a/b -H 'X-HTTP-Method-Override: DELETE'",
+            "curl --json '{}' https://example.com",
+            "curl -XPOST https://example.com",
+            "curl -sXDELETE https://example.com",
+            "curl -dfoo https://example.com",
+            "curl -ofile https://example.com",
+            "curl -sSLO https://example.com/f",
+            "curl -D headers https://example.com",
+            "curl -c jar https://example.com",
+            "curl -K config",
+            "curl -w '%output{f}x' https://example.com",
+            "curl -H @f https://example.com",
+            "curl file:///tmp/x",
+            "git reflog expire --all",
+            "git reflog delete HEAD@{1}",
+            "git grep -Oless x",
+            "git grep -nO./run x",
+            "git grep --open-files-in-pager=./run x",
+            "git grep --open=./run x",
+            "git diff --ext-diff",
+            "git log -p --ext-diff",
+            "git show --output=f",
+            "git diff --outp=f",
+            "git branch -f main HEAD~1",
+            "git branch --unset-upstream",
+            "git branch --edit-description",
+            "git tag -f -l v1",
+        ] {
+            assert!(shell_command_requires_approval(command), "{}", command);
+        }
+    }
+
+    #[test]
+    fn common_read_only_forms_still_run_without_approval() {
+        for command in [
+            "sed -n '1,50p' Cargo.toml",
+            "sed -nE 's/(a|b)/c/gp' Cargo.toml",
+            "sed -e 1d -e '$d' Cargo.toml",
+            "rg --pretty '(foo|bar).*' src",
+            "rg -g '*.rs' x src",
+            "ruby -c x.rb",
+            "ruby -wc x.rb",
+            "node --check x.js",
+            "sort -t, -k2,2 -rn Cargo.toml",
+            "sort --reverse --key=2 Cargo.toml",
+            "ls | sort | uniq -c | sort -rn",
+            "uniq -f1 in",
+            "tree -L 2 src",
+            "base64 -d in",
+            "grep -rn x --include=*.{rs,toml} src",
+            "cat src/{lib,main}.rs",
+            "find . -name '*.rs'",
+            r"find . \( -name a -o -name b \)",
+            "echo ${PATH}",
+            "gh api repos/a/b",
+            "gh api -XGET search/issues -f q=x --jq '.items[].title'",
+            "gh api --method=GET repos/a/b --paginate",
+            "curl -fsSL https://example.com",
+            "curl -sX GET -H 'Accept: text/plain' https://example.com/secrets/x",
+            "curl -sSm10 -w '%{http_code}' https://example.com",
+            "git reflog",
+            "git reflog show main",
+            "git grep -n FOO",
+            "git log --oneline -10",
+            "git diff --stat -- Cargo.toml",
+            "git branch -avv",
+            "git branch --show-current",
+            "git tag -l 'V*' --sort=-version:refname",
+        ] {
+            assert!(!shell_command_requires_approval(command), "{}", command);
+        }
+    }
+
+    #[test]
+    fn cwd_argument_is_checked_and_shown() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path().join("project");
+        std::fs::create_dir_all(root.join("secrets")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let root = root.to_str().unwrap();
+        let summary = |name: &str, dir: &str, command: &str| {
+            let args = serde_json::json!({ "command": command, "cwd": dir });
+            approval_summary_in_cwd(name, &args, root)
+        };
+
+        let shown = summary("shell_exec", "secrets", "cat token").expect("sensitive cwd");
+        assert!(
+            shown.contains(&format!("Directory: {root}/secrets")),
+            "{}",
+            shown
+        );
+        assert!(summary("shell_exec", "secrets", "ls").is_some());
+        assert!(summary("shell_exec", "src", "ls").is_none());
+        for name in ["shell_exec", "shell_bg"] {
+            let shown = summary(name, "/tmp/else\nwhere", "rm x").unwrap();
+            assert!(shown.contains("Directory: /tmp/else\\nwhere"), "{}", shown);
+            assert!(!summary(name, root, "rm x").unwrap().contains("Directory"));
+        }
+    }
+
+    #[test]
+    fn cd_and_globs_cannot_hide_a_sensitive_path() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path().join("project");
+        std::fs::create_dir_all(root.join("conf/secrets")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        for file in [
+            ".env",
+            "conf/secrets/a",
+            "conf/server.pem",
+            "src/a.rs",
+            "src/b.rs",
+        ] {
+            std::fs::write(root.join(file), "").unwrap();
+        }
+        let root = root.to_str().unwrap();
+        for command in [
+            "cat .en*",
+            "cat .en?",
+            "cat .en[v]",
+            "cat .{env,x}",
+            "cat .en{t..w}",
+            "cat conf/*",
+            "cat conf/*/a",
+            "cat **/a",
+            "grep -f.env x",
+            "git show HEAD:.env",
+            "cd conf && cat secrets/a",
+            "cd conf; cat s*/a",
+            "cd conf/secrets && cat a",
+            "cd $DIR && cat a",
+            "cd - && cat a",
+            "cat ~someone/x",
+        ] {
+            assert!(
+                shell_command_requires_approval_in_cwd(command, root),
+                "{}",
+                command
+            );
+        }
+        for command in [
+            "cat src/*.rs",
+            "cat *",
+            "ls **/*.rs",
+            "cat src/[ab].rs",
+            "cd src && cat a.rs",
+            "cd src && cat *.rs",
+            "rg '.en*' src",
+        ] {
+            assert!(
+                !shell_command_requires_approval_in_cwd(command, root),
+                "{}",
+                command
+            );
+        }
+    }
+
+    #[test]
+    fn http_request_summary_shows_what_is_sent_and_hides_credentials() {
+        let args = serde_json::json!({
+            "method": "POST",
+            "url": "https://api.example.com/x",
+            "query": { "page": "2\u{1b}[31m" },
+            "headers": { "Authorization": "Bearer s3cret", "X-Trace": "abc\nFake: 1" },
+            "body": format!("line1\n\u{1b}[2Jline2{}", "x".repeat(10_000)),
+        });
+        let summary = approval_summary("http_request", &args).unwrap();
+        assert!(summary.contains("page: 2\\u{1b}[31m"), "{}", summary);
+        assert!(summary.contains("Authorization: [hidden, 13 characters]"));
+        assert!(!summary.contains("s3cret"));
+        assert!(summary.contains("X-Trace: abc\\nFake: 1"));
+        assert!(summary.contains("Body:\nline1\n\\u{1b}[2Jline2"));
+        assert!(summary.contains("more characters not shown]"));
+        assert!(summary.chars().count() < 6_000);
+        assert!(!summary.chars().any(|c| c.is_control() && c != '\n'));
+    }
 
     #[test]
     fn fs_read_prompts_only_for_credential_named_source_files() {

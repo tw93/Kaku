@@ -61,24 +61,66 @@ fn save_copilot_auth(auth: &CopilotAuthFile) -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
 fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    replace_file(path, bytes, 0o600)
+}
 
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+/// Follow `path` through symlinks to the file a write should land on, which
+/// may not exist yet.
+fn resolve_write_target(path: &Path) -> Result<PathBuf> {
+    let mut target = path.to_path_buf();
+    for _ in 0..40 {
+        match std::fs::read_link(&target) {
+            Ok(link) => {
+                target = match target.parent() {
+                    Some(parent) => parent.join(link),
+                    None => link,
+                }
+            }
+            Err(_) => return Ok(target),
+        }
     }
+    anyhow::bail!("too many symlinks at {}", path.display())
+}
 
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(bytes)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(())
+/// Replace a file through a finished sibling temporary file, so a failed or
+/// interrupted write leaves the old content intact. Symlinks are kept: their
+/// final target is what gets replaced.
+pub(crate) fn replace_file(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    let target = resolve_write_target(path)?;
+    let parent = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+
+    let name = target
+        .file_name()
+        .with_context(|| format!("{} has no file name", target.display()))?;
+    let tmp = parent.join(format!(
+        ".{}_{:08x}.tmp",
+        name.to_string_lossy(),
+        fastrand::u32(..)
+    ));
+    let written = (|| -> std::io::Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, &target)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written.with_context(|| format!("replace {}", target.display()))
 }
 
 fn now_unix_secs() -> u64 {
@@ -383,6 +425,47 @@ pub fn refresh_codex_auth(client: &reqwest::blocking::Client) -> Result<CodexAut
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_secret_write_leaves_the_old_file_intact() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        write_secret_file(&path, b"old").unwrap();
+        // The file stays writable, so an in-place write would truncate it.
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let result = write_secret_file(&path, b"new");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+    }
+
+    #[test]
+    fn secret_write_replaces_the_symlink_target_with_a_private_file() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("dotfiles")).unwrap();
+        let real = dir.path().join("dotfiles/auth.json");
+        let link = dir.path().join("auth.json");
+        std::os::unix::fs::symlink("dotfiles/auth.json", &link).unwrap();
+
+        // Dangling link first, then an existing file with loose permissions.
+        write_secret_file(&link, b"one").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let before = std::fs::metadata(&real).unwrap().ino();
+        write_secret_file(&link, b"two").unwrap();
+
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        let after = std::fs::metadata(&real).unwrap();
+        assert_eq!(std::fs::read(&real).unwrap(), b"two");
+        assert_eq!(after.permissions().mode() & 0o777, 0o600);
+        assert_ne!(before, after.ino(), "must be replaced, not rewritten");
+        assert_eq!(
+            std::fs::read_dir(real.parent().unwrap()).unwrap().count(),
+            1,
+            "no temporary file may be left behind"
+        );
+    }
 
     #[test]
     fn parse_iso8601_zulu() {

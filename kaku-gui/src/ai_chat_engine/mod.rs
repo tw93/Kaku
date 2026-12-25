@@ -4,6 +4,7 @@
 //! All types and functions here are free of GUI/termwiz dependencies.
 
 pub(crate) mod approval;
+mod command_args;
 pub(crate) mod compact;
 // `suggestion` is only reached via the chat overlay (mod tree under main.rs),
 // not from any item in the lib target. The lib's dead-code lint would
@@ -507,12 +508,29 @@ pub(crate) fn run_agent(
             return;
         }
 
-        let response_items = step.response_items;
+        let mut response_items = step.response_items;
+        let mut tool_calls = step.tool_calls;
+        // Some providers send no arguments at all for a call without
+        // parameters. Normalize before the call is replayed to them.
+        for item in &mut response_items {
+            if item["type"] == "function_call"
+                && item["arguments"]
+                    .as_str()
+                    .is_some_and(|a| a.trim().is_empty())
+            {
+                item["arguments"] = "{}".into();
+            }
+        }
+        for tc in &mut tool_calls {
+            if tc.arguments.trim().is_empty() {
+                tc.arguments = "{}".to_string();
+            }
+        }
         if responses_mode {
             responses_state.absorb(&response_items, round);
         }
 
-        if step.tool_calls.is_empty() {
+        if tool_calls.is_empty() {
             if let Some(items) = responses_state.take_for_persistence() {
                 let _ = tx.send(StreamMsg::ResponsesState(items));
             }
@@ -521,8 +539,6 @@ pub(crate) fn run_agent(
         }
 
         let allowed_tools = advertised_tool_names(&tools);
-
-        let tool_calls = step.tool_calls;
 
         if response_items.is_empty() {
             let tc_json: Vec<serde_json::Value> = tool_calls
@@ -627,18 +643,13 @@ pub(crate) fn run_agent(
                 const APPROVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
                 let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel::<bool>(0);
                 let _ = tx.send(StreamMsg::ApprovalRequired { summary, reply_tx });
-                let approved = match reply_rx.recv_timeout(APPROVAL_TIMEOUT) {
-                    Ok(v) => v,
-                    Err(_) => {
-                        let _ = tx.send(StreamMsg::ToolFailed {
-                            error: "Approval timed out; operation cancelled.".into(),
-                        });
-                        false
-                    }
-                };
-                if !approved {
+                let reply = reply_rx.recv_timeout(APPROVAL_TIMEOUT);
+                // Close the channel before reporting, so a late answer fails
+                // to send instead of looking accepted.
+                drop(reply_rx);
+                if let Some((shown, recorded)) = approval_refusal(reply) {
                     let _ = tx.send(StreamMsg::ToolFailed {
-                        error: "Operation rejected by user.".into(),
+                        error: shown.into(),
                     });
                     record_tool_result(
                         &mut messages,
@@ -647,7 +658,7 @@ pub(crate) fn run_agent(
                         round,
                         tc.id.clone(),
                         tc.name.clone(),
-                        "Error: user rejected the operation.".to_string(),
+                        recorded.to_string(),
                     );
                     continue;
                 }
@@ -699,6 +710,33 @@ pub(crate) fn run_agent(
             .to_string(),
     ));
     let _ = tx.send(StreamMsg::Done);
+}
+
+/// `None` when the user approved, otherwise the text shown to the user and
+/// the tool result recorded for the model. Nobody answering is not the same as
+/// the user saying no.
+fn approval_refusal(
+    reply: Result<bool, std::sync::mpsc::RecvTimeoutError>,
+) -> Option<(&'static str, &'static str)> {
+    use std::sync::mpsc::RecvTimeoutError;
+    match reply {
+        Ok(true) => None,
+        Ok(false) => Some((
+            "Operation rejected by user.",
+            "Error: user rejected the operation.",
+        )),
+        Err(RecvTimeoutError::Timeout) => Some((
+            "No answer within 10 minutes; the operation was not run.",
+            "Error: the approval request expired after 10 minutes without an answer. \
+             The operation was not run and the user did not reject it. \
+             Do not request it again until the user replies.",
+        )),
+        Err(RecvTimeoutError::Disconnected) => Some((
+            "Approval prompt closed; the operation was not run.",
+            "Error: the approval prompt was closed without an answer. \
+             The operation was not run.",
+        )),
+    }
 }
 
 /// Names the model may call this round. Anything outside this set is answered
@@ -894,24 +932,29 @@ pub(crate) fn maybe_extract_memories(client: &AiClient, messages: &[PersistedMes
         return;
     }
 
-    if let Some(parent) = memory_path.parent() {
-        if let Err(e) = std::fs::create_dir_all(parent) {
-            log::warn!("Failed to create memory dir: {e}");
-            return;
+    if let Err(e) = save_memory(&memory_path, &limited) {
+        log::warn!("Failed to update memory file: {e:#}");
+    }
+}
+
+/// Write the new memory file, keeping the previous version as `MEMORY.prev`.
+/// The current file is only copied aside, never moved, so a failure at any
+/// step still leaves it in place.
+fn save_memory(memory_path: &std::path::Path, content: &str) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = match std::fs::metadata(memory_path) {
+        Ok(meta) => {
+            let previous = std::fs::read(memory_path)?;
+            let mode = meta.permissions().mode() & 0o777;
+            let backup = memory_path.with_extension("prev");
+            if let Err(e) = crate::ai_auth::replace_file(&backup, &previous, mode) {
+                log::warn!("Failed to keep the previous memory file: {e:#}");
+            }
+            mode
         }
-    }
-
-    let prev_path = memory_path.with_extension("prev");
-    let _ = std::fs::rename(&memory_path, &prev_path);
-
-    let tmp = memory_path.with_extension("tmp");
-    if let Err(e) = std::fs::write(&tmp, limited.as_bytes()) {
-        log::warn!("Failed to write memory temp file: {e}");
-        return;
-    }
-    if let Err(e) = std::fs::rename(&tmp, &memory_path) {
-        log::warn!("Failed to rename memory file: {e}");
-    }
+        Err(_) => 0o644,
+    };
+    crate::ai_auth::replace_file(memory_path, content.as_bytes(), mode)
 }
 
 fn clean_memory_text(text: &str) -> String {
@@ -1138,6 +1181,128 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::ai_client::{ApiMode, AssistantConfig, ToolCall};
+
+    #[test]
+    fn failed_memory_update_keeps_the_current_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("MEMORY.md");
+        save_memory(&path, "- one").unwrap();
+        save_memory(&path, "- two").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "- two");
+        let prev = path.with_extension("prev");
+        assert_eq!(std::fs::read_to_string(&prev).unwrap(), "- one");
+
+        // Something in the way of a fixed temporary name.
+        std::fs::create_dir(path.with_extension("tmp")).unwrap();
+        let _ = save_memory(&path, "- two");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "- two");
+
+        use std::os::unix::fs::PermissionsExt;
+        let set_mode = |mode| {
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        set_mode(0o500);
+        let result = save_memory(&path, "- three");
+        set_mode(0o700);
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "- two");
+    }
+
+    #[test]
+    fn unanswered_approval_is_not_reported_as_a_rejection() {
+        use std::sync::mpsc::RecvTimeoutError;
+        assert!(approval_refusal(Ok(true)).is_none());
+        assert!(approval_refusal(Ok(false)).unwrap().1.contains("rejected"));
+        let (shown, recorded) = approval_refusal(Err(RecvTimeoutError::Timeout)).unwrap();
+        assert!(shown.contains("not run"));
+        assert!(recorded.contains("expired") && recorded.contains("did not reject"));
+        let (shown, _) = approval_refusal(Err(RecvTimeoutError::Disconnected)).unwrap();
+        assert!(shown.contains("not run"));
+    }
+
+    /// Serve each body as one SSE response and return the request bodies.
+    fn run_agent_against(bodies: Vec<String>) -> (Vec<StreamMsg>, Vec<serde_json::Value>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for body in bodies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let json = loop {
+                    let n = stream.read(&mut chunk).unwrap();
+                    assert!(n > 0, "request ended early");
+                    request.extend_from_slice(&chunk[..n]);
+                    let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    if let Ok(json) = serde_json::from_slice(&request[end + 4..]) {
+                        break json;
+                    }
+                };
+                requests.push(json);
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            }
+            requests
+        });
+
+        let mut config = test_client().config().clone();
+        config.base_url = format!("http://{address}");
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": { "name": "pwd", "parameters": { "type": "object" } }
+        })];
+        let (tx, rx) = std::sync::mpsc::channel();
+        run_agent(
+            AiClient::new_with_timeout(config, std::time::Duration::from_secs(10)),
+            "test".to_string(),
+            vec![ApiMessage::user("hi")],
+            tools,
+            "/tmp".to_string(),
+            String::new(),
+            Arc::new(AtomicBool::new(false)),
+            tx,
+        );
+        (rx.iter().collect(), server.join().unwrap())
+    }
+
+    #[test]
+    fn tool_call_without_arguments_runs_and_is_replayed_as_an_empty_object() {
+        let call = serde_json::json!({ "choices": [{
+            "delta": { "tool_calls": [{
+                "index": 0, "id": "c1", "function": { "name": "pwd", "arguments": "" }
+            }] },
+            "finish_reason": "tool_calls"
+        }] });
+        let text = serde_json::json!({ "choices": [{
+            "delta": { "content": "done" }, "finish_reason": "stop"
+        }] });
+        let (events, requests) = run_agent_against(vec![
+            format!("data: {call}\n\ndata: [DONE]\n\n"),
+            format!("data: {text}\n\ndata: [DONE]\n\n"),
+        ]);
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, StreamMsg::ToolDone { .. })));
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, StreamMsg::ToolFailed { .. })));
+        let replayed = requests[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["tool_calls"].is_array())
+            .unwrap();
+        assert_eq!(replayed["tool_calls"][0]["function"]["arguments"], "{}");
+    }
 
     #[test]
     fn unadvertised_tool_calls_are_outside_the_allowed_set() {
