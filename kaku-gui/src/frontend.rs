@@ -499,10 +499,13 @@ pub fn confirm_and_apply_update() {
     promise::spawn::spawn_into_main_thread(async move {
         if let Some(fe) = try_front_end() {
             if let Some(gui) = fe.gui_window_for_action() {
+                let was_closed =
+                    crate::session_restore::is_window_logically_closed(gui.mux_window_id);
                 gui.window.show();
-                gui.window.notify(TermWindowNotif::Apply(Box::new(|tw| {
-                    tw.show_update_confirmation();
-                })));
+                gui.window
+                    .notify(TermWindowNotif::Apply(Box::new(move |tw| {
+                        tw.show_update_confirmation(was_closed);
+                    })));
                 return;
             }
         }
@@ -742,8 +745,13 @@ fn run_kaku_subcommand_in_new_tab(
 
 pub fn set_default_terminal_with_feedback() {
     fn show_window_toast(message: &str) -> bool {
-        let mut windows = front_end().gui_windows();
-        windows.retain(|w| !crate::session_restore::is_window_logically_closed(w.mux_window_id));
+        // A closed window and the hotkey panel are hidden and would swallow it.
+        let fe = front_end();
+        let mut windows = fe.gui_windows();
+        windows.retain(|w| {
+            !crate::session_restore::is_window_logically_closed(w.mux_window_id)
+                && !fe.is_hotkey_window(w.mux_window_id)
+        });
         if windows.is_empty() {
             return false;
         }

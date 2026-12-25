@@ -1180,6 +1180,8 @@ pub struct TermWindow {
     text_input_pane: Option<PaneId>,
 
     quad_generation: usize,
+    /// The tab asking a quit or update question in a window that was closed.
+    reopened_to_ask: Option<TabId>,
     shape_generation: usize,
     shape_cache: RefCell<LfuCache<ShapeCacheKey, anyhow::Result<Rc<Vec<ShapedInfo>>>>>,
     line_to_ele_shape_cache: RefCell<LfuCache<LineToEleShapeCacheKey, LineToElementShapeItem>>,
@@ -1581,6 +1583,12 @@ impl TermWindow {
         let Some(tab) = Mux::get().get_active_tab_for_window(self.mux_window_id) else {
             return;
         };
+        // Typing or clicking puts the window to use, unless it only answers the
+        // question it was reopened for.
+        if self.reopened_to_ask != Some(tab.tab_id()) {
+            self.reopened_to_ask = None;
+            crate::session_restore::forget_logically_closed(self.mux_window_id);
+        }
         self.reclaim_tab_size(&tab);
     }
 
@@ -1927,6 +1935,7 @@ impl TermWindow {
             wrapped_link_probe: None,
             text_input_pane: None,
             quad_generation: 0,
+            reopened_to_ask: None,
             shape_generation: 0,
             shape_cache: RefCell::new(LfuCache::new(
                 "shape_cache.hit.rate",
@@ -4192,20 +4201,18 @@ impl TermWindow {
                 self.window.clone(),
             ) {
                 // The question must be seen, and without focus this window may
-                // be closed, minimized or hidden. Quitting must not turn a
-                // closed window into one the next launch restores.
+                // be closed, minimized or hidden.
                 let was_closed =
-                    crate::session_restore::is_window_logically_closed(self.mux_window_id)
-                        .then_some(self.mux_window_id);
+                    crate::session_restore::is_window_logically_closed(self.mux_window_id);
                 if self.focused.is_none() {
                     window.show();
                 }
                 let running_processes = collect_running_processes_across_windows(&mux);
                 let frame = self.confirm_frame_color();
                 let (overlay, future) = start_overlay(self, &tab, move |tab_id, term| {
-                    confirm_quit_program(frame, term, window, tab_id, running_processes, was_closed)
+                    confirm_quit_program(frame, term, window, tab_id, running_processes)
                 });
-                self.assign_overlay(tab.tab_id(), overlay);
+                self.assign_question(tab.tab_id(), overlay, was_closed);
                 promise::spawn::spawn(future).detach();
                 return;
             }
@@ -4213,6 +4220,23 @@ impl TermWindow {
         }
         #[cfg(target_os = "macos")]
         ::window::request_terminate(::window::QuitOrigin::WindowScopeQuitApplication);
+    }
+
+    /// Host a quit or update question. `was_closed` says the window was brought
+    /// back only to ask it, so confirming must not make the next launch restore
+    /// it. Asking again in the same tab keeps that.
+    fn assign_question(&mut self, tab_id: TabId, overlay: Arc<dyn Pane>, was_closed: bool) {
+        let was_closed = was_closed || self.reopened_to_ask == Some(tab_id);
+        self.assign_overlay(tab_id, overlay);
+        self.reopened_to_ask = was_closed.then_some(tab_id);
+    }
+
+    /// The question was confirmed: a window reopened only to ask is closed again.
+    pub(crate) fn close_again_after_question(&mut self) {
+        if self.reopened_to_ask.take().is_some() {
+            crate::session_restore::mark_window_logically_closed(self.mux_window_id);
+            crate::session_restore::mark_dirty();
+        }
     }
 
     /// Windows a window switch can land on; a closed one is hidden, not gone.
@@ -4678,7 +4702,7 @@ impl TermWindow {
     /// applying closes every window and stops running tasks. Routed here from
     /// the update toast click, menu "Restart to Update", and menu "Check for
     /// Updates" when a staged package is already ready.
-    pub(crate) fn show_update_confirmation(&mut self) {
+    pub(crate) fn show_update_confirmation(&mut self, was_closed: bool) {
         let mux = Mux::get();
         let tab = match mux.get_active_tab_for_window(self.mux_window_id) {
             Some(tab) => tab,
@@ -4691,7 +4715,7 @@ impl TermWindow {
             let (overlay, future) = start_overlay(self, &tab, move |tab_id, term| {
                 crate::overlay::confirm_apply_update(frame, term, window, tab_id, running_processes)
             });
-            self.assign_overlay(tab.tab_id(), overlay);
+            self.assign_question(tab.tab_id(), overlay, was_closed);
             promise::spawn::spawn(future).detach();
         }
     }
@@ -7138,6 +7162,9 @@ impl TermWindow {
             if current != pane_id {
                 return;
             }
+        }
+        if self.reopened_to_ask == Some(tab_id) {
+            self.reopened_to_ask = None;
         }
         if let Some(overlay) = self.tab_state(tab_id).overlay.take() {
             Mux::get().remove_pane(overlay.pane.pane_id());

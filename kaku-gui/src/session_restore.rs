@@ -2104,8 +2104,9 @@ pub fn restore_previous_window_from_menu(current_window_id: Option<MuxWindowId>)
 
 /// The window a startup restore may fill: an unused one. One that a gui-startup
 /// handler opened counts only while it is a bare shell, since closing what the
-/// handler started would lose it. Reusing the bare shell keeps such a handler
-/// from adding one more window to the session on every launch.
+/// handler started would lose it. That keeps a handler which opens one plain
+/// window from adding one per launch; a handler that opens more, or runs a
+/// program, still gets its windows beside the restored ones, by design.
 fn startup_restore_target(
     windows: Vec<MuxWindowId>,
     startup_windows: &[MuxWindowId],

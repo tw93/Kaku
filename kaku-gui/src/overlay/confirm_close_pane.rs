@@ -101,10 +101,10 @@ pub fn confirm_apply_update(
         &running_processes,
     );
     if confirm::run_confirmation(&message, frame, &mut term)? {
-        promise::spawn::spawn_into_main_thread(async move {
-            crate::frontend::apply_update_now();
-        })
-        .detach();
+        window.notify(TermWindowNotif::Apply(Box::new(|tw| {
+            tw.close_again_after_question();
+            promise::spawn::spawn(async { crate::frontend::apply_update_now() }).detach();
+        })));
     }
     TermWindow::schedule_cancel_overlay(window, tab_id, None);
 
@@ -117,24 +117,17 @@ pub fn confirm_quit_program(
     window: ::window::Window,
     tab_id: TabId,
     running_processes: Vec<String>,
-    was_closed: Option<mux::window::WindowId>,
 ) -> anyhow::Result<()> {
     let message = format_confirmation_message(
         "Quit Kaku?\nAll open tabs and panes will be closed.",
         &running_processes,
     );
     if confirm::run_confirmation(&message, frame, &mut term)? {
-        promise::spawn::spawn_into_main_thread(async move {
-            if let Some(id) = was_closed {
-                crate::session_restore::mark_window_logically_closed(id);
-                crate::session_restore::mark_dirty();
-            }
+        window.notify(TermWindowNotif::Apply(Box::new(|tw| {
+            tw.close_again_after_question();
             #[cfg(target_os = "macos")]
-            {
-                ::window::request_terminate(::window::QuitOrigin::ConfirmQuitOverlay);
-            }
-        })
-        .detach();
+            ::window::request_terminate(::window::QuitOrigin::ConfirmQuitOverlay);
+        })));
     }
     TermWindow::schedule_cancel_overlay(window, tab_id, None);
 
