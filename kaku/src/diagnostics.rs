@@ -558,10 +558,13 @@ impl Redactor {
             .into_owned();
         out = LONG_KEY_VALUE
             .replace_all(&out, |caps: &regex::Captures| {
-                // A long bare word without a digit is a setting's name.
+                // A long bare word in one case without a digit is a setting's name.
                 let quoted = caps.get(2).map(|quote| quote.as_str());
                 let value = &caps[0][caps[1].len()..];
-                if quoted.is_none() && !value.contains(|c: char| c.is_ascii_digit()) {
+                let has = |kind: fn(&char) -> bool| value.chars().any(|c| kind(&c));
+                let random = has(char::is_ascii_digit)
+                    || (has(char::is_ascii_uppercase) && has(char::is_ascii_lowercase));
+                if quoted.is_none() && !random {
                     return caps[0].to_string();
                 }
                 format!("{}{}<redacted>", &caps[1], quoted.unwrap_or(""))
@@ -850,10 +853,12 @@ key_down: sending "\r", Char('\r') NONE
             "tokens = { 'hunter2secret'",
             r#"Authorization: Digest username="u", response="hunter2secret""#,
             "Authorization: ApiKey hunter2secret",
+            "ssh-key: AbCdEfGhIjKlMnOpQrStUvWx hunter",
             r#"{"Authorization": "ApiKey hunter2secret", "n": 1}"#,
         ] {
             let out = redactor().redact(input);
             assert!(!out.contains("hunter2secret"), "{} -> {}", input, out);
+            assert!(!out.contains("AbCdEf"), "{} -> {}", input, out);
             assert_eq!(
                 input.contains("font_size = 14"),
                 out.contains("font_size = 14")

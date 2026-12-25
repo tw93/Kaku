@@ -1442,6 +1442,51 @@ impl App {
         None
     }
 
+    /// The next line after `at` that is not blank or a comment, `--[[ ]]`
+    /// blocks included.
+    fn next_code_line(lines: &[&str], at: usize) -> Option<usize> {
+        let (_, comment) = Self::split_trailing_comment(lines[at]);
+        let mut close = Self::block_comment_end(comment);
+        for (index, line) in lines.iter().enumerate().skip(at + 1) {
+            if let Some(end) = &close {
+                if line.contains(end.as_str()) {
+                    close = None;
+                }
+                continue;
+            }
+            let (code, comment) = Self::split_trailing_comment(line);
+            if !code.trim().is_empty() {
+                return Some(index);
+            }
+            close = Self::block_comment_end(comment);
+        }
+        None
+    }
+
+    /// What closes the block comment that `comment` opens and does not close.
+    fn block_comment_end(comment: &str) -> Option<String> {
+        let rest = comment.trim_start().strip_prefix("--[")?;
+        let level = rest.len() - rest.trim_start_matches('=').len();
+        let body = rest[level..].strip_prefix('[')?;
+        let end = format!("]{}]", "=".repeat(level));
+        (!body.contains(&end)).then_some(end)
+    }
+
+    /// Whether the value from `first` to `last` is a plain literal, which a
+    /// `(` on the next line cannot call.
+    fn is_literal(first: &str, last: &str) -> bool {
+        let last = Self::split_trailing_comment(last).0.trim();
+        match first.chars().next() {
+            Some('{') => last.ends_with('}'),
+            Some(quote @ ('\'' | '"')) => {
+                first == last && first.ends_with(quote) && first.matches(quote).count() == 2
+            }
+            _ => {
+                first == last && (matches!(first, "true" | "false") || first.parse::<f64>().is_ok())
+            }
+        }
+    }
+
     /// Whether a Lua value goes on from `line` to `next` without a bracket:
     /// nothing after the `=`, an operator on either side of the break, or a
     /// call or index on the next line.
@@ -1515,11 +1560,13 @@ impl App {
                         let mut value = &trimmed[eq_pos + 1..];
                         let mut brace_depth = Self::count_brace_depth(value);
 
-                        // Blank and comment lines may sit inside the value.
-                        while let Some(next) = (i + 1..lines.len())
-                            .find(|at| !Self::strip_trailing_comment(lines[*at]).trim().is_empty())
-                        {
-                            if brace_depth <= 0 && !Self::value_continues(value, lines[next]) {
+                        let first = Self::split_trailing_comment(value).0.trim();
+                        while let Some(next) = Self::next_code_line(&lines, i) {
+                            let is_new_statement = lines[next].trim().starts_with('(')
+                                && Self::is_literal(first, value);
+                            if brace_depth <= 0
+                                && (is_new_statement || !Self::value_continues(value, lines[next]))
+                            {
                                 break;
                             }
                             i = next;
@@ -3065,6 +3112,32 @@ return config
             app.fields[idx].value = "15".into();
         });
         assert_eq!(saved, content.replace("= 16", "= 15"));
+    }
+
+    #[test]
+    fn what_follows_a_finished_value_is_kept() {
+        let app = test_app();
+        for after in [
+            "--[[\n- bigger on the laptop\n]]",
+            "--[==[\n{ family = 'X' }\n]==]",
+            "-- note\n(function() setup() end)()",
+        ] {
+            let content = format!("config.font_size = 14\n{after}\nreturn config\n");
+            assert_eq!(
+                app.set_lua_config(&content, "font_size", "15"),
+                content.replace("= 14", "= 15")
+            );
+        }
+        let content = "config.font_size = 14 --[[ was\n- 13\n]]\nreturn config\n";
+        assert_eq!(
+            app.set_lua_config(content, "font_size", "15"),
+            content.replace("= 14", "= 15")
+        );
+        let content = "config.font_size =\n--[[ note\n- 13 ]]\n14\nreturn config\n";
+        assert_eq!(
+            app.set_lua_config(content, "font_size", "15"),
+            "config.font_size = 15\nreturn config\n"
+        );
     }
 
     #[test]
