@@ -78,19 +78,7 @@ pub fn execute(
                 anyhow::bail!("url must start with http:// or https://");
             }
             let raw = if let Some(script) = &config.web_fetch_script {
-                let output = std::process::Command::new("bash")
-                    .arg(script)
-                    .arg("--")
-                    .arg(url)
-                    .output()
-                    .context("web_fetch_script exec failed")?;
-                if !output.status.success() {
-                    anyhow::bail!(
-                        "fetch script failed: {}",
-                        String::from_utf8_lossy(&output.stderr)
-                    );
-                }
-                String::from_utf8_lossy(&output.stdout).into_owned()
+                web::run_fetch_script(script, url, web::FETCH_SCRIPT_TIMEOUT, cancel)?
             } else {
                 web::fetch_markdown_default(url)?
             };

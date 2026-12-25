@@ -3,6 +3,7 @@
 use anyhow::{Context, Result};
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::sync::atomic::AtomicBool;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -34,6 +35,40 @@ pub(super) fn read_error_body(resp: reqwest::blocking::Response) -> String {
     let mut buf = Vec::with_capacity(4096);
     let _ = resp.take(4096).read_to_end(&mut buf);
     String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// Wall-clock ceiling for one `web_fetch_script` run, matching `web_client`.
+pub(super) const FETCH_SCRIPT_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_FETCH_SCRIPT_BYTES: usize = 8 * 1024 * 1024;
+
+/// Fetch a URL with the user's `web_fetch_script`.
+pub(super) fn run_fetch_script(
+    script: impl AsRef<std::ffi::OsStr>,
+    url: &str,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<String> {
+    let run = super::shell::run_captured(
+        std::process::Command::new("bash")
+            .arg(script)
+            .arg("--")
+            .arg(url)
+            .stdin(std::process::Stdio::null()),
+        MAX_FETCH_SCRIPT_BYTES,
+        timeout,
+        cancel,
+    )
+    .context("web_fetch_script exec failed")?;
+    if run.canceled {
+        anyhow::bail!("web_fetch canceled");
+    }
+    if run.timed_out {
+        anyhow::bail!("fetch script timed out after {}s", timeout.as_secs());
+    }
+    if !run.status.is_some_and(|status| status.success()) {
+        anyhow::bail!("fetch script failed: {}", run.stderr);
+    }
+    Ok(run.stdout)
 }
 
 /// Fetch a URL as Markdown. Primary: defuddle.md. Fallback: r.jina.ai.
@@ -445,6 +480,28 @@ pub(super) fn maybe_summarize_fetched(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fetch_script_is_bounded_by_timeout_and_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok = dir.path().join("ok.sh");
+        std::fs::write(&ok, "echo \"page $2\"").unwrap();
+        let hang = dir.path().join("hang.sh");
+        std::fs::write(&hang, "sleep 30").unwrap();
+        let url = "https://example.com";
+        let never = AtomicBool::new(false);
+
+        let page = run_fetch_script(&ok, url, Duration::from_secs(20), &never).unwrap();
+        assert_eq!(page.trim(), "page https://example.com");
+
+        let start = std::time::Instant::now();
+        let error = run_fetch_script(&hang, url, Duration::from_secs(1), &never).unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{}", error);
+        let error = run_fetch_script(&hang, url, Duration::from_secs(20), &AtomicBool::new(true))
+            .unwrap_err();
+        assert!(error.to_string().contains("canceled"), "{}", error);
+        assert!(start.elapsed() < Duration::from_secs(15));
+    }
 
     #[test]
     fn direct_http_requests_reject_local_and_private_destinations() {

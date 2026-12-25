@@ -54,6 +54,8 @@ const MAX_RESPONSE_CITATIONS: usize = 256;
 const MAX_RESPONSE_CITATION_TITLE_CHARS: usize = 512;
 const MAX_RESPONSE_CITATION_URL_CHARS: usize = 2_048;
 const MAX_ERROR_BODY_BYTES: usize = 4 * 1024;
+const MAX_PROVIDER_ERROR_CHARS: usize = 500;
+const MAX_PLAIN_BODY_BYTES: usize = 64 * 1024;
 
 // ─── Message types ────────────────────────────────────────────────────────────
 
@@ -516,6 +518,9 @@ impl AiClient {
         let mut think_filter = InlineThinkFilter::new();
         let mut stream_bytes = 0usize;
         let mut stream_events = 0usize;
+        let mut saw_content = false;
+        // A gateway can answer 200 with a plain JSON body instead of a stream.
+        let mut plain_body = String::new();
 
         loop {
             if cancelled.load(Ordering::Relaxed) {
@@ -530,6 +535,10 @@ impl AiClient {
             }
             let line = std::str::from_utf8(&line_bytes).context("API SSE line was not UTF-8")?;
             let Some(data) = sse_data_payload(line) else {
+                if stream_events == 0 && plain_body.len() + line.len() <= MAX_PLAIN_BODY_BYTES {
+                    plain_body.push_str(line);
+                    plain_body.push('\n');
+                }
                 continue;
             };
             add_stream_event(&mut stream_events, "API")?;
@@ -543,6 +552,10 @@ impl AiClient {
                     continue;
                 }
             };
+
+            if let Some(message) = provider_error_message(&chunk) {
+                anyhow::bail!("API error: {message}");
+            }
 
             let Some(choice) = chunk["choices"].get(0) else {
                 continue;
@@ -566,6 +579,7 @@ impl AiClient {
             // Text delta: filter inline <think> tags (Zhipu glm-5-turbo et al.
             // embed reasoning inside content rather than a dedicated field).
             if let Some(content) = delta["content"].as_str() {
+                saw_content |= !content.is_empty();
                 for seg in think_filter.feed(content) {
                     match seg {
                         ThinkSegment::Token(t) => on_token(&t),
@@ -599,6 +613,20 @@ impl AiClient {
             match seg {
                 ThinkSegment::Token(t) => on_token(&t),
                 ThinkSegment::Reasoning(r) => on_reasoning(&r),
+            }
+        }
+
+        if !saw_content
+            && tc_buf.is_empty()
+            && finish_reason.is_empty()
+            && !cancelled.load(Ordering::Relaxed)
+        {
+            let message = serde_json::from_str::<serde_json::Value>(&plain_body)
+                .ok()
+                .and_then(|body| provider_error_message(&body));
+            match message {
+                Some(message) => anyhow::bail!("API error: {message}"),
+                None => anyhow::bail!("API response ended without any content"),
             }
         }
 
@@ -928,6 +956,35 @@ fn reasoning_delta_text<'a>(
         .or_else(|| choice["message"]["reasoning"].as_str())
 }
 
+/// The error a provider reported inside a successful HTTP response, on one
+/// line and bounded for display. Accepts the OpenAI object, a bare string, the
+/// one-element array Gemini wraps it in, and vLLM's `object: "error"`.
+fn provider_error_message(value: &serde_json::Value) -> Option<String> {
+    let value = value.get(0).unwrap_or(value);
+    let error = &value["error"];
+    let has_error = match error {
+        serde_json::Value::Object(fields) => !fields.is_empty(),
+        serde_json::Value::String(text) => !text.is_empty(),
+        serde_json::Value::Bool(flag) => *flag,
+        _ => false,
+    };
+    if !has_error && value["object"] != "error" {
+        return None;
+    }
+    let text = error
+        .as_str()
+        .or_else(|| error["message"].as_str())
+        .or_else(|| value["message"].as_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| value.to_string());
+    Some(
+        text.chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(MAX_PROVIDER_ERROR_CHARS)
+            .collect(),
+    )
+}
+
 fn sse_data_payload(line: &str) -> Option<&str> {
     line.strip_prefix("data:").map(str::trim_start)
 }
@@ -1170,6 +1227,89 @@ mod tests {
         assert_eq!(sse_data_payload("data:{\"x\":1}"), Some("{\"x\":1}"));
         assert_eq!(sse_data_payload("data: {\"x\":1}"), Some("{\"x\":1}"));
         assert_eq!(sse_data_payload("event: message"), None);
+    }
+
+    /// Answer one chat-completions request with `body` and return the text.
+    fn chat_against(body: &str) -> anyhow::Result<String> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let body = body.to_string();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            loop {
+                let count = stream.read(&mut chunk).unwrap();
+                assert!(count > 0, "request ended early");
+                request.extend_from_slice(&chunk[..count]);
+                let end = request.windows(4).position(|w| w == b"\r\n\r\n");
+                if end.is_some_and(|end| {
+                    serde_json::from_slice::<serde_json::Value>(&request[end + 4..]).is_ok()
+                }) {
+                    break;
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        });
+        let config = AssistantConfig {
+            api_key: "test-token".to_string(),
+            chat_model: "test".to_string(),
+            chat_model_choices: Vec::new(),
+            base_url: format!("http://{address}"),
+            custom_headers: Vec::new(),
+            provider: "Custom".to_string(),
+            api_mode: ApiMode::ChatCompletions,
+            auth_type: "api_key".to_string(),
+            chat_tools_enabled: false,
+            native_web_search: false,
+            web_search_provider: None,
+            web_search_api_key: None,
+            web_fetch_script: None,
+            fast_model: None,
+            memory_curator_model: None,
+        };
+        let result = AiClient::new_with_timeout(config, std::time::Duration::from_secs(5))
+            .complete_once("test", &[ApiMessage::user("hello")]);
+        server.join().unwrap();
+        result
+    }
+
+    #[test]
+    fn errors_inside_a_successful_response_are_reported() {
+        for body in [
+            "data: {\"error\":{\"message\":\"quota exceeded\",\"code\":429}}\n\n",
+            "data: {\"error\":\"quota exceeded\"}\n\ndata: [DONE]\n\n",
+            "{\"error\":{\"message\":\"quota exceeded\"}}",
+            "[{\n  \"error\": {\n    \"message\": \"quota exceeded\"\n  }\n}]",
+            "{\"object\":\"error\",\"message\":\"quota exceeded\"}",
+        ] {
+            let error = chat_against(body).expect_err(body).to_string();
+            assert!(error.contains("quota exceeded"), "{}: {}", body, error);
+        }
+        let long = format!("{{\"error\":\"{}\"}}", "x".repeat(5000));
+        assert!(chat_against(&long).unwrap_err().to_string().len() < 600);
+    }
+
+    #[test]
+    fn a_response_without_content_or_finish_reason_is_an_error() {
+        for body in ["", "data: [DONE]\n\n", ": keep-alive\n\n"] {
+            let error = chat_against(body).expect_err(body).to_string();
+            assert!(error.contains("without any content"), "{}", error);
+        }
+    }
+
+    #[test]
+    fn streams_ending_without_done_or_with_an_empty_answer_still_succeed() {
+        let text = "data: {\"error\":null,\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n";
+        assert_eq!(chat_against(text).unwrap(), "ok");
+        let empty = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+        assert_eq!(chat_against(empty).unwrap(), "");
     }
 
     #[test]

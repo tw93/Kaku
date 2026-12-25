@@ -10,9 +10,9 @@ use super::transport::{
     add_stream_bytes, add_stream_event, read_response_body_capped, read_sse_line_capped,
 };
 use super::{
-    sse_data_payload, ApiMessage, ChatStepResult, ToolCall, ToolCallBuf, MAX_RESPONSE_CITATIONS,
-    MAX_RESPONSE_CITATION_TITLE_CHARS, MAX_RESPONSE_CITATION_URL_CHARS, MAX_RESPONSE_OUTPUT_ITEMS,
-    MAX_RESPONSE_TOOL_ARGUMENT_BYTES, MAX_RESPONSE_TOOL_CALLS,
+    provider_error_message, sse_data_payload, ApiMessage, ChatStepResult, ToolCall, ToolCallBuf,
+    MAX_RESPONSE_CITATIONS, MAX_RESPONSE_CITATION_TITLE_CHARS, MAX_RESPONSE_CITATION_URL_CHARS,
+    MAX_RESPONSE_OUTPUT_ITEMS, MAX_RESPONSE_TOOL_ARGUMENT_BYTES, MAX_RESPONSE_TOOL_CALLS,
 };
 
 pub(super) fn translate_responses_messages(
@@ -362,6 +362,11 @@ fn parse_responses_sse<R: BufRead>(
                 let message = response_error_message(&event).unwrap_or("unknown error");
                 anyhow::bail!("{provider_label} failed: {message}");
             }
+            None => {
+                if let Some(message) = provider_error_message(&event) {
+                    anyhow::bail!("{provider_label} failed: {message}");
+                }
+            }
             _ => {}
         }
     }
@@ -435,7 +440,10 @@ fn validate_completed_response(response: &serde_json::Value, provider_label: &st
             anyhow::bail!("{provider_label} failed: {message}")
         }
         Some(status) => anyhow::bail!("{provider_label} returned unexpected status `{status}`"),
-        None => anyhow::bail!("{provider_label} response omitted completion status"),
+        None => match provider_error_message(response) {
+            Some(message) => anyhow::bail!("{provider_label} failed: {message}"),
+            None => anyhow::bail!("{provider_label} response omitted completion status"),
+        },
     }
 }
 
@@ -1148,6 +1156,23 @@ mod tests {
             result.response_items[0]["content"][0]["text"],
             "final answer"
         );
+    }
+
+    #[test]
+    fn responses_report_an_untyped_error_body() {
+        let body = serde_json::json!({ "error": { "message": "quota exceeded" } });
+        let json = parse_responses_value(&body, &mut |_| {}, &mut |_| {}, "test");
+        let sse = parse_responses_sse(
+            Cursor::new(format!("data: {body}\n\n")),
+            &AtomicBool::new(false),
+            &mut |_| {},
+            &mut |_| {},
+            "test",
+        );
+        for result in [json, sse] {
+            let error = result.err().expect("must fail").to_string();
+            assert!(error.contains("quota exceeded"), "{}", error);
+        }
     }
 
     #[test]
