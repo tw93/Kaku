@@ -153,14 +153,20 @@ pub fn set_lang_from_locale() {
 
             // If this looks like a working locale then export it to
             // the environment so that our child processes inherit it.
+            // The next setlocale call overwrites the string this one returns,
+            // so keep a copy to restore. Lua's %c, %s and %w follow LC_CTYPE
+            // and split multi-byte characters under a UTF-8 one.
             let old = libc::setlocale(libc::LC_CTYPE, std::ptr::null());
+            let old = (!old.is_null()).then(|| std::ffi::CStr::from_ptr(old).to_owned());
             if !libc::setlocale(libc::LC_CTYPE, candidate_cstr.as_ptr()).is_null() {
                 std::env::set_var("LANG", &candidate);
             } else {
                 log::debug!("setlocale({}) failed, fall back to en_US.UTF-8", candidate);
                 std::env::set_var("LANG", "en_US.UTF-8");
             }
-            libc::setlocale(libc::LC_CTYPE, old);
+            if let Some(old) = old {
+                libc::setlocale(libc::LC_CTYPE, old.as_ptr());
+            }
         }
     }
 }

@@ -288,6 +288,8 @@ mod tests {
         );
         let lua = Lua::new();
         let sanitize: Function = lua.load(&script).eval().unwrap();
+        // Lua's %c follows LC_CTYPE, which the app may run with set to UTF-8.
+        unsafe { libc::setlocale(libc::LC_CTYPE, b"en_US.UTF-8\0".as_ptr().cast()) };
         // Ctrl+O accepts the line in zsh and Escape starts a key binding.
         for (input, expected) in [
             ("rm -rf x\u{f}", "rm -rf x"),

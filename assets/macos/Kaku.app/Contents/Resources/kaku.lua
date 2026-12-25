@@ -1151,8 +1151,9 @@ local function sanitize_suggested_command(value)
   local first_line = command:match("([^\n]+)") or command
   first_line = trim_surrounding_whitespace(first_line)
   first_line = first_line:gsub("^%$%s*", "")
-  -- A control character such as Ctrl+O would run the command unreviewed.
-  first_line = first_line:gsub("%c", "")
+  -- A control character such as Ctrl+O would run the command unreviewed. Not %c:
+  -- under a UTF-8 locale it also matches bytes inside multi-byte characters.
+  first_line = first_line:gsub("[%z\1-\31\127]", "")
   return first_line
 end
 
