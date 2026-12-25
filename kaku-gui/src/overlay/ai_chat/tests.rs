@@ -1088,15 +1088,19 @@ mod interaction_tests {
         let mut app = app();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         app.pending_approval = Some(("shell: rm build.log".into(), tx));
-        app.input = "next question".into();
         let mut press = |key, modifiers| {
             super::super::input::handle_key(&KeyEvent { key, modifiers }, &mut app);
         };
+        // Typed after the question appeared, by someone who has not seen it.
+        for c in "nextt".chars() {
+            press(KeyCode::Char(c), Modifiers::NONE);
+        }
+        press(KeyCode::Backspace, Modifiers::NONE);
         press(KeyCode::Enter, Modifiers::NONE);
         assert!(rx.try_recv().is_err());
         press(KeyCode::Char('y'), Modifiers::CTRL);
         assert_eq!(rx.try_recv(), Ok(true));
-        assert_eq!(app.input, "next question");
+        assert_eq!(app.input, "next");
     }
 
     #[test]

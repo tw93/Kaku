@@ -463,11 +463,20 @@ pub(super) fn printf_only_prints(args: &[String]) -> bool {
     let Some((format, values)) = args.split_first() else {
         return true;
     };
-    let only_text = format.split('%').skip(1).all(|spec| {
-        let kind = spec.trim_start_matches(|c: char| c.is_ascii_digit() || "-+ #.".contains(c));
-        kind.is_empty() || kind.starts_with(['s', 'b', 'c'])
+    let mut kinds = format
+        .split('%')
+        .skip(1)
+        .map(|spec| spec.trim_start_matches(|c: char| c.is_ascii_digit() || "-+ #.".contains(c)));
+    let only_text = kinds
+        .clone()
+        .all(|kind| kind.is_empty() || kind.starts_with(['s', 'b', 'c']));
+    // `%n` stores a count in the variable it is given.
+    let stores = kinds.any(|kind| {
+        kind.trim_start_matches(|c: char| c.is_ascii_digit() || "*.hlLjztq".contains(c))
+            .starts_with('n')
     });
     !format.starts_with('-')
+        && !stores
         && (only_text
             || values.iter().all(|value| {
                 // The words between numbers may be text, but never an expression.
@@ -521,7 +530,7 @@ pub(super) fn ps_shows_environment(args: &[String]) -> bool {
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let Some(flags) = arg.strip_prefix('-') else {
-            if arg.contains('e') && arg.chars().all(|c| c.is_ascii_alphabetic()) {
+            if arg.contains(['e', 'E']) && arg.chars().all(|c| c.is_ascii_alphabetic()) {
                 return true;
             }
             continue;
@@ -561,6 +570,21 @@ pub(super) struct RecursiveRead {
     pub scope: TreeScope,
 }
 
+/// rg's short flags that take the rest of their word, or the next one.
+const RG_VALUE_FLAGS: [char; 14] = [
+    'A', 'B', 'C', 'E', 'M', 'T', 'd', 'e', 'f', 'g', 'j', 'm', 'r', 't',
+];
+
+/// `short_flag_present` for rg, without the value in `-trust` or `-ePAT`.
+fn rg_flag_present(args: &[String], flag: char) -> bool {
+    args.iter().any(|arg| {
+        arg.strip_prefix('-')
+            .filter(|short| !short.starts_with('-'))
+            .and_then(|short| short.split(RG_VALUE_FLAGS).next())
+            .is_some_and(|flags| flags.contains(flag))
+    })
+}
+
 /// Whether an `rg` glob or type brings hidden or ignored files back in: rg
 /// lets a matching one override both.
 fn rg_selects_hidden(args: &[String]) -> bool {
@@ -570,15 +594,32 @@ fn rg_selects_hidden(args: &[String]) -> bool {
     ];
     let glob_is_plain = |glob: &str| {
         glob.starts_with('!')
-            || glob.rsplit_once('.').is_some_and(|(_, extensions)| {
-                extensions
-                    .trim_start_matches('{')
-                    .trim_end_matches('}')
-                    .split(',')
-                    .all(|extension| CODE.contains(&extension))
+            || glob.rsplit_once('.').is_some_and(|(before, extensions)| {
+                let extensions = extensions
+                    .strip_prefix('{')
+                    .and_then(|list| list.strip_suffix('}'))
+                    .unwrap_or(extensions);
+                !before.contains('{')
+                    && extensions
+                        .split(',')
+                        .all(|extension| CODE.contains(&extension))
             })
     };
-    let type_is_plain = |name: &str| !matches!(name, "sh" | "all");
+    const CODE_TYPES: [&str; 12] = [
+        "cs",
+        "kotlin",
+        "markdown",
+        "objc",
+        "objcpp",
+        "python",
+        "ruby",
+        "rust",
+        "sass",
+        "typescript",
+        "zig",
+        "dart",
+    ];
+    let type_is_plain = |name: &str| CODE.contains(&name) || CODE_TYPES.contains(&name);
     let mut args = args.iter().map(String::as_str);
     while let Some(arg) = args.next() {
         if arg == "--" {
@@ -589,11 +630,10 @@ fn rg_selects_hidden(args: &[String]) -> bool {
                 Some((name, value)) => (name, Some(value)),
                 None => (long, None),
             }
-        } else if let Some(at) = arg.strip_prefix('-').and_then(|short| {
-            short.find([
-                'A', 'B', 'C', 'E', 'M', 'T', 'd', 'e', 'f', 'g', 'j', 'm', 'r', 't',
-            ])
-        }) {
+        } else if let Some(at) = arg
+            .strip_prefix('-')
+            .and_then(|short| short.find(RG_VALUE_FLAGS))
+        {
             let attached = &arg[at + 2..];
             let attached = attached.strip_prefix('=').unwrap_or(attached);
             (
@@ -647,23 +687,21 @@ pub(super) fn recursive_read(command: &str, args: &[String]) -> Option<Recursive
         }
         "rg" => {
             let selected = rg_selects_hidden(args);
-            let unrestricted = short_flag_present(args, &['u']) || long(&["--unrestricted"]);
+            let unrestricted = rg_flag_present(args, 'u') || long(&["--unrestricted"]);
             TreeScope {
                 hidden: selected
                     || unrestricted
-                    || short_flag_present(args, &['.'])
+                    || rg_flag_present(args, '.')
                     || long(&["--hidden"]),
                 ignored: selected || unrestricted || long(&["--no-ignore", "--ignore-file"]),
-                follow: short_flag_present(args, &['L']) || long(&["--follow"]),
+                follow: rg_flag_present(args, 'L') || long(&["--follow"]),
             }
         }
         _ => return None,
     };
     let value_flags: &[char] = match command {
         "grep" => &['A', 'B', 'C', 'D', 'd', 'e', 'f', 'm'],
-        "rg" => &[
-            'A', 'B', 'C', 'E', 'M', 'T', 'd', 'e', 'f', 'g', 'j', 'm', 'r', 't',
-        ],
+        "rg" => &RG_VALUE_FLAGS,
         _ => &[],
     };
     const LONG_WITHOUT_VALUE: [&str; 8] = [

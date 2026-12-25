@@ -40,6 +40,18 @@ pub(super) fn handle_key(key: &KeyEvent, app: &mut App) -> Action {
             (KeyCode::PageDown, _) => app.scroll_approval(false, app.rows.saturating_sub(4).max(1)),
             (KeyCode::Home, _) => app.approval_scroll = 0,
             (KeyCode::End, _) => app.scroll_approval(false, usize::MAX),
+            // Someone still typing has not read the question: the text goes to
+            // the draft, and Enter no longer allows it.
+            (KeyCode::Char(c), Modifiers::NONE | Modifiers::SHIFT) if !c.is_control() => {
+                let at = char_to_byte_pos(&app.input, app.input_cursor);
+                app.input.insert(at, *c);
+                app.input_cursor += 1;
+            }
+            (KeyCode::Backspace, Modifiers::NONE) if app.input_cursor > 0 => {
+                app.input_cursor -= 1;
+                let at = char_to_byte_pos(&app.input, app.input_cursor);
+                app.input.remove(at);
+            }
             _ => {}
         }
         return Action::Continue;

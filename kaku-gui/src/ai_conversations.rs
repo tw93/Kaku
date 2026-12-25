@@ -281,8 +281,10 @@ impl std::ops::Deref for OpenConversation {
 /// Open the active conversation for a chat, or one of its own when another chat
 /// already shows the active one.
 pub fn open_active() -> Result<(OpenConversation, Vec<PersistedMessage>)> {
-    let (id, messages) = ensure_active()?;
+    let (id, _) = ensure_active()?;
     if let Some(open) = OpenConversation::claim(&id) {
+        // Read once it is ours: the chat that held it may have just saved.
+        let messages = switch_active(&id)?;
         return Ok((open, messages));
     }
     // Reuse a conversation nobody wrote in, so reopening chats does not fill
