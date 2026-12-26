@@ -318,50 +318,66 @@ fn candidate_summary(sdp: &str) -> String {
     format!("{host} local, {mdns} mDNS, {public} public and {relayed} relayed candidates")
 }
 
-/// The Mac's IPv4 addresses a peer may reach directly. Left out: loopback,
-/// link-local, and 198.18.0.0/15, where proxy apps in TUN mode (Stash,
-/// Clash) put a fake interface that no peer can reach; the route to the
-/// internet picked that one on the maintainer's Mac. Tailscale's 100.64/10
-/// stays, as a path that works across networks. Each comes with the index
-/// of the interface that owns it, for `Sockets::bind`.
+/// The Mac's IPv4 and global unicast IPv6 addresses a peer may reach directly.
+/// Left out: loopback, link-local, ULA, and 198.18.0.0/15, where proxy apps in
+/// TUN mode (Stash, Clash) put a fake interface that no peer can reach.
+/// Tailscale's 100.64/10 stays, and global IPv6 unicast enables direct P2P
+/// across cellular CGNAT networks. Each comes with its interface index for
+/// `Sockets::bind`.
 fn local_ips() -> Vec<(IpAddr, u32)> {
-    let mut ips = Vec::new();
+    let mut ipv4s = Vec::new();
+    let mut ipv6s = Vec::new();
     // SAFETY: getifaddrs hands back a list that stays valid until
     // freeifaddrs, and every pointer read is checked for null first.
     unsafe {
         let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
         if libc::getifaddrs(&mut head) != 0 {
-            return ips;
+            return Vec::new();
         }
         let mut at = head;
         while !at.is_null() {
             let ifa = &*at;
             let up = ifa.ifa_flags & libc::IFF_UP as u32 != 0
                 && ifa.ifa_flags & libc::IFF_LOOPBACK as u32 == 0;
-            if up
-                && !ifa.ifa_addr.is_null()
-                && i32::from((*ifa.ifa_addr).sa_family) == libc::AF_INET
-            {
-                let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
-                let ip = IpAddr::V4(Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)));
-                let index = libc::if_nametoindex(ifa.ifa_name);
-                if reachable_ip(ip) && !ips.iter().any(|&(known, _)| known == ip) {
-                    ips.push((ip, index));
+            if up && !ifa.ifa_addr.is_null() {
+                let family = i32::from((*ifa.ifa_addr).sa_family);
+                if family == libc::AF_INET {
+                    let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                    let ip = IpAddr::V4(Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)));
+                    let index = libc::if_nametoindex(ifa.ifa_name);
+                    if reachable_ip(ip) && !ipv4s.iter().any(|&(known, _)| known == ip) {
+                        ipv4s.push((ip, index));
+                    }
+                } else if family == libc::AF_INET6 {
+                    let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
+                    let ip = IpAddr::V6(std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr));
+                    let index = libc::if_nametoindex(ifa.ifa_name);
+                    if reachable_ip(ip) && !ipv6s.iter().any(|&(known, _)| known == ip) {
+                        ipv6s.push((ip, index));
+                    }
                 }
             }
             at = ifa.ifa_next;
         }
         libc::freeifaddrs(head);
     }
-    ips.truncate(4);
-    ips
+    ipv4s.truncate(4);
+    ipv6s.truncate(2);
+    ipv4s.extend(ipv6s);
+    ipv4s
 }
 
 fn reachable_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => reachable(v4),
-        IpAddr::V6(_) => false,
+        IpAddr::V6(v6) => reachable_v6(v6),
     }
+}
+
+fn reachable_v6(ip: std::net::Ipv6Addr) -> bool {
+    let seg = ip.segments();
+    // Global unicast (2000::/3), excluding documentation (2001:db8::/32).
+    (seg[0] & 0xe000) == 0x2000 && !(seg[0] == 0x2001 && seg[1] == 0x0db8)
 }
 
 fn reachable(ip: Ipv4Addr) -> bool {
@@ -393,7 +409,7 @@ impl Sockets {
             let Ok(socket) = UdpSocket::bind(SocketAddr::new(ip, 0)).await else {
                 continue;
             };
-            pin_to_interface(&socket, index);
+            pin_to_interface(&socket, ip, index);
             sockets.push(Arc::new(socket));
         }
         anyhow::ensure!(!sockets.is_empty(), "no local address");
@@ -453,18 +469,22 @@ impl Drop for Sockets {
 /// proxy's exit or nothing within `STUN_WAIT`, and a path that did open ran
 /// through the proxy's UDP relay at seconds of round trip (2026-10-26). Only
 /// these sockets are affected; the relay link and other apps keep the proxy.
-fn pin_to_interface(socket: &UdpSocket, index: u32) {
+fn pin_to_interface(socket: &UdpSocket, ip: IpAddr, index: u32) {
     use std::os::fd::AsRawFd;
     if index == 0 {
         return;
     }
+    let (level, opt) = match ip {
+        IpAddr::V4(_) => (libc::IPPROTO_IP, libc::IP_BOUND_IF),
+        IpAddr::V6(_) => (libc::IPPROTO_IPV6, libc::IPV6_BOUND_IF),
+    };
     let value = index as libc::c_int;
-    // SAFETY: the fd belongs to `socket`, and the option takes a c_int.
+    // SAFETY: the fd belongs to `socket`, and both IP_BOUND_IF and IPV6_BOUND_IF take a c_int.
     let set = unsafe {
         libc::setsockopt(
             socket.as_raw_fd(),
-            libc::IPPROTO_IP,
-            libc::IP_BOUND_IF,
+            level,
+            opt,
             (&value as *const libc::c_int).cast(),
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         )
@@ -489,28 +509,42 @@ async fn reflexive_all(
         return Vec::new();
     }
     let deadline = tokio::time::Instant::now() + STUN_WAIT;
-    let mut servers = Vec::new();
+    let mut servers_v4 = Vec::new();
+    let mut servers_v6 = Vec::new();
     for name in names {
         if let Ok(Ok(found)) =
             tokio::time::timeout_at(deadline, tokio::net::lookup_host(name)).await
         {
-            let found: Vec<SocketAddr> = found.filter(|a| a.is_ipv4()).collect();
-            let real = |a: &&SocketAddr| !matches!(a.ip(), IpAddr::V4(v4) if proxy_fake(v4));
-            match found.iter().find(real) {
-                Some(&server) => servers.push(server),
+            let all: Vec<SocketAddr> = found.collect();
+            let found_v4: Vec<SocketAddr> = all.iter().copied().filter(|a| a.is_ipv4()).collect();
+            let real_v4 = |a: &&SocketAddr| !matches!(a.ip(), IpAddr::V4(v4) if proxy_fake(v4));
+            match found_v4.iter().find(real_v4) {
+                Some(&server) => servers_v4.push(server),
                 // The sockets are pinned past the proxy, so a fake address
                 // from its DNS leads nowhere.
-                None if !found.is_empty() => log::info!(
+                None if !found_v4.is_empty() => log::info!(
                     "kaku-remote p2p: {name} resolves only to a proxy's fake address, skipped"
                 ),
                 None => {}
             }
+            if let Some(&server_v6) = all
+                .iter()
+                .find(|a| matches!(a.ip(), IpAddr::V6(v6) if reachable_v6(v6)))
+            {
+                servers_v6.push(server_v6);
+            }
         }
     }
     let asks = sockets.iter().map(|socket| {
-        let servers = &servers;
+        let servers_v4 = &servers_v4;
+        let servers_v6 = &servers_v6;
         async move {
             let base = socket.local_addr().ok()?;
+            let servers = if base.is_ipv4() {
+                servers_v4
+            } else {
+                servers_v6
+            };
             let public = tokio::time::timeout_at(deadline, reflexive(socket, servers))
                 .await
                 .ok()??;
@@ -570,7 +604,7 @@ fn binding_request(id: &[u8; 12]) -> [u8; 20] {
 }
 
 /// The XOR-MAPPED-ADDRESS of a successful binding response to request
-/// `id`, IPv4 only.
+/// `id`, supporting both IPv4 (0x01) and IPv6 (0x02) per RFC 5389.
 fn mapped_address(msg: &[u8], id: &[u8; 12]) -> Option<SocketAddr> {
     if msg.len() < 20 || msg[..2] != [0x01, 0x01] || msg[4..8] != STUN_MAGIC || msg[8..20] != id[..]
     {
@@ -588,6 +622,20 @@ fn mapped_address(msg: &[u8], id: &[u8; 12]) -> Option<SocketAddr> {
             let ip = u32::from_be_bytes([value[4], value[5], value[6], value[7]])
                 ^ u32::from_be_bytes(STUN_MAGIC);
             return Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(ip)), port));
+        }
+        if kind == 0x0020 && size >= 20 && value[1] == 0x02 {
+            let port = u16::from_be_bytes([value[2], value[3]]) ^ 0x2112;
+            let mut mask = [0u8; 16];
+            mask[..4].copy_from_slice(&STUN_MAGIC);
+            mask[4..].copy_from_slice(id);
+            let mut octets = [0u8; 16];
+            for i in 0..16 {
+                octets[i] = value[4 + i] ^ mask[i];
+            }
+            return Some(SocketAddr::new(
+                IpAddr::V6(std::net::Ipv6Addr::from(octets)),
+                port,
+            ));
         }
         at += 4 + size.div_ceil(4) * 4;
     }
@@ -1217,6 +1265,50 @@ mod tests {
         assert_eq!(
             o.relay_out.recv().await.as_deref(),
             Some("{\"type\":\"pong\"}")
+        );
+    }
+
+    #[test]
+    fn ipv6_reachability_accepts_global_unicast_only() {
+        assert!(reachable_ip("2409:8a1e:1234::1".parse().unwrap()));
+        assert!(reachable_ip("2606:4700:4700::1111".parse().unwrap()));
+        assert!(!reachable_ip("::1".parse().unwrap()));
+        assert!(!reachable_ip("::".parse().unwrap()));
+        assert!(!reachable_ip("fe80::1".parse().unwrap()));
+        assert!(!reachable_ip("fc00::1".parse().unwrap()));
+        assert!(!reachable_ip("fd12:3456::1".parse().unwrap()));
+        assert!(!reachable_ip("2001:db8::1".parse().unwrap()));
+        assert!(!reachable_ip("ff02::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn mapped_address_decodes_rfc5389_ipv6_xor_mapped() {
+        let id: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let target: std::net::Ipv6Addr = "2409:8a1e:abcd:1::42".parse().unwrap();
+        let port: u16 = 54321;
+        let mut mask = [0u8; 16];
+        mask[..4].copy_from_slice(&STUN_MAGIC);
+        mask[4..].copy_from_slice(&id);
+        let octets = target.octets();
+        let mut xored = [0u8; 16];
+        for i in 0..16 {
+            xored[i] = octets[i] ^ mask[i];
+        }
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&[0x01, 0x01]); // Binding Success
+        msg.extend_from_slice(&24u16.to_be_bytes()); // attr header (4) + value (20)
+        msg.extend_from_slice(&STUN_MAGIC);
+        msg.extend_from_slice(&id);
+        msg.extend_from_slice(&0x0020u16.to_be_bytes()); // XOR-MAPPED-ADDRESS
+        msg.extend_from_slice(&20u16.to_be_bytes());
+        msg.push(0);
+        msg.push(0x02); // IPv6
+        msg.extend_from_slice(&(port ^ 0x2112).to_be_bytes());
+        msg.extend_from_slice(&xored);
+
+        assert_eq!(
+            mapped_address(&msg, &id),
+            Some(SocketAddr::new(IpAddr::V6(target), port))
         );
     }
 

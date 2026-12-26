@@ -1419,36 +1419,36 @@ fn extract_claude_code_fields(val: &serde_json::Value) -> Vec<FieldEntry> {
         });
     }
 
-    // Show env-based provider config if present (e.g. OpenRouter, Pipe AI, Kimi)
-    if let Some(env) = val.get("env").and_then(|e| e.as_object()) {
-        let base_url = env
-            .get("ANTHROPIC_BASE_URL")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let auth_token = env
-            .get("ANTHROPIC_AUTH_TOKEN")
-            .or_else(|| env.get("ANTHROPIC_API_KEY"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
+    // Always expose Base URL so users can configure custom Anthropic proxies
+    // directly in `kaku ai`; show API Key whenever configured in `env`.
+    let env = val.get("env").and_then(|e| e.as_object());
+    let base_url = env
+        .and_then(|e| e.get("ANTHROPIC_BASE_URL"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let auth_token = env
+        .and_then(|e| {
+            e.get("ANTHROPIC_AUTH_TOKEN")
+                .or_else(|| e.get("ANTHROPIC_API_KEY"))
+        })
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
 
-        if !base_url.is_empty() {
-            fields.push(FieldEntry {
-                key: "Base URL".into(),
-                value: base_url,
-                options: vec![],
-                ..Default::default()
-            });
-        }
-        if !auth_token.is_empty() {
-            fields.push(FieldEntry {
-                key: "API Key".into(),
-                value: mask_key(&auth_token),
-                options: vec![],
-                ..Default::default()
-            });
-        }
+    fields.push(FieldEntry {
+        key: "Base URL".into(),
+        value: base_url,
+        options: vec![],
+        ..Default::default()
+    });
+    if !auth_token.is_empty() {
+        fields.push(FieldEntry {
+            key: "API Key".into(),
+            value: mask_key(&auth_token),
+            options: vec![],
+            ..Default::default()
+        });
     }
 
     fields
@@ -3227,7 +3227,11 @@ fn run_loop(
                 app.status_expire = None;
                 if app.is_selecting() {
                     match key.code {
-                        code if is_confirm_key(code) => app.confirm_select(),
+                        // Do not treat space as confirm inside the filterable
+                        // selector so users can type spaces in model queries.
+                        KeyCode::Enter | KeyCode::Char('\n') | KeyCode::Char('\r') => {
+                            app.confirm_select()
+                        }
                         KeyCode::Esc => app.cancel_select(),
                         KeyCode::Up => app.move_select_up(),
                         KeyCode::Down => app.move_select_down(),

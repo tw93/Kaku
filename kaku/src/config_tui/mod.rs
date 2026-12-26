@@ -2,7 +2,9 @@ mod ui;
 
 use crate::utils::open_path_in_editor;
 use anyhow::Context;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers,
+};
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
@@ -48,12 +50,14 @@ pub fn run(
     stdout
         .execute(EnterAlternateScreen)
         .context("enter alternate screen")?;
+    let _ = stdout.execute(EnableBracketedPaste);
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend).context("create terminal")?;
 
     let result = run_app(&mut terminal, &mut app);
 
     disable_raw_mode().context("disable raw mode")?;
+    let _ = terminal.backend_mut().execute(DisableBracketedPaste);
     terminal
         .backend_mut()
         .execute(LeaveAlternateScreen)
@@ -75,6 +79,15 @@ fn run_app(
             Ok(e) => e,
             Err(e) => return Err(e.into()),
         };
+
+        if let Event::Paste(text) = event {
+            if app.mode == Mode::Editing && !text.is_empty() {
+                for ch in text.chars().filter(|c| *c != '\r' && *c != '\n') {
+                    app.edit_insert(ch);
+                }
+            }
+            continue;
+        }
 
         let Event::Key(key) = event else { continue };
         if key.kind != KeyEventKind::Press {

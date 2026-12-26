@@ -1328,9 +1328,13 @@
   // cursor also exists at password prompts, so never paint unconfirmed text.
   term.onData((data) => {
     if (ctrlDown && data.length === 1) {
+      const code = data.charCodeAt(0);
+      if (code >= 0x40 && code <= 0x7e) {
+        setCtrl(false);
+        send({ type: "key", key: data.toLowerCase(), ctrl: true, alt: false, shift: false });
+        return;
+      }
       setCtrl(false);
-      send({ type: "key", key: data.toLowerCase(), ctrl: true, alt: false, shift: false });
-      return;
     }
     send({ type: "text", data });
   });
@@ -1715,6 +1719,27 @@
     }
     return st;
   };
+  const charCols = (cp) => {
+    if (cp === 0 || (cp >= 0x0300 && cp <= 0x036f) || (cp >= 0xfe00 && cp <= 0xfe0f) || cp === 0x200d) return 0;
+    if (
+      (cp >= 0x1100 && cp <= 0x115f) ||
+      (cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f) ||
+      (cp >= 0xac00 && cp <= 0xd7a3) ||
+      (cp >= 0xf900 && cp <= 0xfaff) ||
+      (cp >= 0xfe10 && cp <= 0xfe19) ||
+      (cp >= 0xfe30 && cp <= 0xfe6f) ||
+      (cp >= 0xff00 && cp <= 0xff60) ||
+      (cp >= 0xffe0 && cp <= 0xffe6) ||
+      (cp >= 0x1f300 && cp <= 0x1faf6) ||
+      (cp >= 0x20000 && cp <= 0x3fffd)
+    ) return 2;
+    return 1;
+  };
+  const displayCols = (text) => {
+    let w = 0;
+    for (const ch of text) w += charCols(ch.codePointAt(0));
+    return w;
+  };
   const rowElement = (data, cell) => {
     const row = document.createElement("div");
     row.className = "row";
@@ -1746,7 +1771,7 @@
         run.append(span);
       }
       span.textContent += text;
-      col += [...text].length;
+      col += displayCols(text);
     };
     let last = 0;
     for (const m of data.matchAll(SEQ)) {

@@ -21,6 +21,10 @@ pub struct DoctorCommand {
     /// Shell integration to diagnose and repair
     #[arg(long, value_enum)]
     pub shell: Option<ManagedShell>,
+
+    /// Skip slow process sampling and Finder reveal of Kaku-Diagnose.zip
+    #[arg(long)]
+    pub fast: bool,
 }
 
 impl DoctorCommand {
@@ -39,7 +43,9 @@ impl DoctorCommand {
             }
         }
 
-        write_diagnostics_bundle(&text);
+        if !self.fast {
+            write_diagnostics_bundle(&text);
+        }
         Ok(())
     }
 }
@@ -674,6 +680,9 @@ fn build_runtime_group(shell_kind: &ShellKind) -> DoctorGroup {
         fix: login_shell_probe.fix,
     });
 
+    checks.push(build_user_config_check());
+    checks.push(build_ai_config_check());
+
     #[cfg(target_os = "macos")]
     checks.push(build_local_network_check());
 
@@ -684,6 +693,118 @@ fn build_runtime_group(shell_kind: &ShellKind) -> DoctorGroup {
         title: "Runtime",
         status: group_status(&checks),
         checks,
+    }
+}
+
+fn build_user_config_check() -> DoctorCheck {
+    let config_path = config::HOME_DIR
+        .join(".config")
+        .join("kaku")
+        .join("kaku.lua");
+    if !config_path.exists() {
+        return DoctorCheck {
+            title: "User Config (kaku.lua)",
+            status: DoctorStatus::Info,
+            summary: "Using bundled defaults (no ~/.config/kaku/kaku.lua yet)".to_string(),
+            details: vec![format!("Expected path: {}", config_path.display())],
+            fix: None,
+        };
+    }
+    match config::configuration_result() {
+        Ok(_) => DoctorCheck {
+            title: "User Config (kaku.lua)",
+            status: DoctorStatus::Ok,
+            summary: format!("Loaded {} cleanly", config_path.display()),
+            details: Vec::new(),
+            fix: None,
+        },
+        Err(err) => DoctorCheck {
+            title: "User Config (kaku.lua)",
+            status: DoctorStatus::Fail,
+            summary: format!("Failed to load {}", config_path.display()),
+            details: vec![format!("{err:#}")],
+            fix: Some(
+                "Fix the Lua error in ~/.config/kaku/kaku.lua or run `kaku config`".to_string(),
+            ),
+        },
+    }
+}
+
+fn build_ai_config_check() -> DoctorCheck {
+    let base = config::HOME_DIR.join(".config").join("kaku");
+    let assistant_path = base.join("assistant.toml");
+    let cap_path = base.join("ai_inline_capability");
+    validate_ai_config_files(&assistant_path, &cap_path)
+}
+
+fn validate_ai_config_files(assistant_path: &Path, cap_path: &Path) -> DoctorCheck {
+    let cap_state = fs::read_to_string(cap_path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if !assistant_path.exists() {
+        return DoctorCheck {
+            title: "AI Assistant Config",
+            status: DoctorStatus::Info,
+            summary: "Not configured yet (run `kaku ai` to set up)".to_string(),
+            details: vec![format!(
+                "Inline capability flag: {}",
+                cap_state.as_deref().unwrap_or("missing")
+            )],
+            fix: None,
+        };
+    }
+
+    let raw = match fs::read_to_string(assistant_path) {
+        Ok(text) => text,
+        Err(err) => {
+            return DoctorCheck {
+                title: "AI Assistant Config",
+                status: DoctorStatus::Fail,
+                summary: format!("Cannot read {}", assistant_path.display()),
+                details: vec![err.to_string()],
+                fix: Some("Check permissions on ~/.config/kaku/assistant.toml".to_string()),
+            };
+        }
+    };
+
+    match raw.parse::<toml::Value>() {
+        Ok(doc) => {
+            let provider = doc
+                .get("provider")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            let model = doc
+                .get("model")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("(default)");
+            let auth_type = doc
+                .get("auth_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("api_key");
+            DoctorCheck {
+                title: "AI Assistant Config",
+                status: DoctorStatus::Ok,
+                summary: format!("Valid TOML (provider: {provider}, model: {model})"),
+                details: vec![
+                    format!("Auth mode: {auth_type}"),
+                    format!(
+                        "Inline capability flag: {}",
+                        cap_state.as_deref().unwrap_or("missing")
+                    ),
+                ],
+                fix: None,
+            }
+        }
+        Err(err) => DoctorCheck {
+            title: "AI Assistant Config",
+            status: DoctorStatus::Fail,
+            summary: format!("Invalid TOML in {}", assistant_path.display()),
+            details: vec![err.to_string()],
+            fix: Some("Run `kaku ai` or fix syntax in ~/.config/kaku/assistant.toml".to_string()),
+        },
     }
 }
 
@@ -1689,5 +1810,25 @@ typeset -g _kaku_external_autosuggest_provider=0
         assert!(zsh_init_defers_autosuggestions_to_provider(
             content, "kiro-cli"
         ));
+    }
+
+    #[test]
+    fn ai_config_check_handles_missing_valid_and_broken_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml_path = dir.path().join("assistant.toml");
+        let cap_path = dir.path().join("ai_inline_capability");
+
+        let missing = validate_ai_config_files(&toml_path, &cap_path);
+        assert_eq!(missing.status, DoctorStatus::Info);
+
+        fs::write(&toml_path, "provider = \"OpenAI\"\nmodel = \"gpt-5\"\n").unwrap();
+        fs::write(&cap_path, "ready\n").unwrap();
+        let valid = validate_ai_config_files(&toml_path, &cap_path);
+        assert_eq!(valid.status, DoctorStatus::Ok);
+        assert!(valid.summary.contains("OpenAI"));
+
+        fs::write(&toml_path, "provider = [broken\n").unwrap();
+        let broken = validate_ai_config_files(&toml_path, &cap_path);
+        assert_eq!(broken.status, DoctorStatus::Fail);
     }
 }
