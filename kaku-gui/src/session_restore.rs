@@ -1511,6 +1511,20 @@ const BASH_RESUME_JOB_SCRIPT: &str = concat!(
     r#"fi; builtin exec "$0" -l"#,
 );
 
+const FISH_RESUME_FIRST_SCRIPT: &str = concat!(
+    r#"set -l __kaku_sh $argv[1]; set -l __kaku_a0 $argv[2]; set -l __kaku_args $argv[3..]; "#,
+    r#"if string match -q '/*' -- $__kaku_a0; set -l __kaku_p $__kaku_a0; else; set -l __kaku_p (command -v -- $__kaku_a0 2>/dev/null); end; "#,
+    r#"if test -n "$__kaku_p" -a -x "$__kaku_p" -a ! -d "$__kaku_p"; exec $__kaku_p $__kaku_args; end; "#,
+    r#"exec $__kaku_sh -l"#,
+);
+
+const FISH_RESUME_JOB_SCRIPT: &str = concat!(
+    r#"set -l __kaku_sh $argv[1]; set -l __kaku_a0 $argv[2]; set -l __kaku_args $argv[3..]; "#,
+    r#"if string match -q '/*' -- $__kaku_a0; set -l __kaku_p $__kaku_a0; else; set -l __kaku_p (command -v -- $__kaku_a0 2>/dev/null); end; "#,
+    r#"if test -n "$__kaku_p" -a -x "$__kaku_p" -a ! -d "$__kaku_p"; $__kaku_p $__kaku_args; end; "#,
+    r#"exec $__kaku_sh -l"#,
+);
+
 fn resolve_default_shell_for_resume() -> String {
     let cfg = config::configuration();
     if let Some(prog) = cfg.default_prog.as_ref() {
@@ -1556,6 +1570,16 @@ fn build_program_resume_command(
                 cmd.args(["-l", "-c", BASH_RESUME_FIRST_SCRIPT, default_shell]);
             } else {
                 cmd.args(["-l", "-i", "-c", BASH_RESUME_JOB_SCRIPT, default_shell]);
+            }
+            cmd.args(argv);
+            cmd
+        }
+        Some("fish") => {
+            let mut cmd = portable_pty::CommandBuilder::new(default_shell);
+            if is_first_process {
+                cmd.args(["-l", "-i", "-c", FISH_RESUME_FIRST_SCRIPT, default_shell]);
+            } else {
+                cmd.args(["-l", "-i", "-c", FISH_RESUME_JOB_SCRIPT, default_shell]);
             }
             cmd.args(argv);
             cmd
@@ -3277,6 +3301,26 @@ mod tests {
 
         bad_argv.argv = vec!["nvim".into(), "bad\narg".into()];
         assert!(prepare_program_resume("local", &bad_argv, 501, false, "/bin/zsh").is_none());
+
+        // Fish shells get a login interactive fish wrapper that drops back into fish.
+        let fish_cmd = build_program_resume_command(
+            &["nvim".into(), "src/main.rs".into()],
+            false,
+            "/opt/homebrew/bin/fish",
+        );
+        let fish_argv: Vec<String> = fish_cmd
+            .get_argv()
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(fish_argv[0], "/opt/homebrew/bin/fish");
+        assert_eq!(fish_argv[1], "-l");
+        assert_eq!(fish_argv[2], "-i");
+        assert_eq!(fish_argv[3], "-c");
+        assert!(fish_argv[4].contains("exec $__kaku_sh -l"));
+        assert_eq!(fish_argv[5], "/opt/homebrew/bin/fish");
+        assert_eq!(fish_argv[6], "nvim");
+        assert_eq!(fish_argv[7], "src/main.rs");
     }
 
     /// Run a resume command with no terminal and an empty HOME, so the

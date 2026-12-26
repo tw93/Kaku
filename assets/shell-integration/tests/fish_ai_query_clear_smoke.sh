@@ -61,7 +61,7 @@ if command -v fish >/dev/null 2>&1; then
     source "$HOME/.config/kaku/fish/kaku.fish" >/dev/null
     __kaku_semantic_precmd
   ')"
-  [[ "$mouse_reset" == $'\e[?1000;1002;1003;1004;1005;1006;1007;1016l\e[?25h\e]133;A\a' ]] \
+  [[ "$mouse_reset" == $'\e[?1000;1002;1003;1004;1005;1006;1007;1016l\e[?25h\e]133;A;redraw=1\a' ]] \
     || fail "prompt did not reset stale mouse/focus reporting and show the cursor before its marker"
 
   command_status="$(env HOME="$HOME" TERM_PROGRAM=Kaku "$fish_bin" --no-config -c '
@@ -80,7 +80,7 @@ if command -v fish >/dev/null 2>&1; then
     set -gx KAKU_SESSION 1
     __kaku_semantic_precmd
   ')"
-  [[ "$outside_reset" == $'\e]133;A\a' ]] \
+  [[ "$outside_reset" == $'\e]133;A;redraw=1\a' ]] \
     || fail "mouse hook changed a different terminal"
 
   starship_stub_dir="$tmp_dir/starship-bin"

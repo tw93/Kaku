@@ -556,4 +556,32 @@ fsh_seed_state="$(
 [[ "$fsh_seed_state" == *"seeded-before-source"* && "$fsh_seed_state" == *"theme=# bundled free theme"* ]] \
   || fail "expected the bundled secondary theme in place before fast-syntax-highlighting loads, got: $fsh_seed_state"
 
+# Pure-Zsh zero-fork Base64, OSC 133;B, OSC 7, WEZTERM_PROG, and gated typing cancel.
+b64_and_marks="$(
+  HOME="$tmp_home" TERM=xterm-256color TERM_PROGRAM=Kaku WEZTERM_PANE=1 zsh -dfc '
+    add-zsh-hook() { :; }
+    source "$HOME/.config/kaku/zsh/kaku.zsh" >/dev/null
+    _kaku_b64_encode "你好 Kaku #1"
+    expected="$(printf "%s" "你好 Kaku #1" | base64 | tr -d "\r\n")"
+    [[ "$REPLY" == "$expected" ]] || { print -u2 "b64 mismatch: $REPLY vs $expected"; exit 1; }
+    # Typing after exit 0 must not emit kaku_user_typing.
+    _kaku_ai_fix_armed=0
+    _kaku_ai_waiting=0
+    _kaku_ai_cancel_sent=0
+    BUFFER="echo hi"
+    cancel_idle="$(_kaku_cancel_ai_on_typing)"
+    [[ -z "$cancel_idle" ]] || { print -u2 "unexpected idle cancel output"; exit 1; }
+    # OSC 133;B, OSC 7, and WEZTERM_PROG all emit cleanly.
+    b_mark="$(_kaku_semantic_line_init)"
+    [[ "$b_mark" == $'\''\e]133;B\a'\'' ]] || { print -u2 "missing OSC 133;B"; exit 1; }
+    osc7="$(_kaku_osc7_precmd)"
+    [[ "$osc7" == $'\''\e]7;file://'\''* ]] || { print -u2 "missing OSC 7: $osc7"; exit 1; }
+    prog="$(_kaku_ai_preexec "pnpm dev")"
+    [[ "$prog" == *"SetUserVar=WEZTERM_PROG="* ]] || { print -u2 "missing WEZTERM_PROG: $prog"; exit 1; }
+    print -r -- "ok"
+  '
+)"
+[[ "$b64_and_marks" == "ok" ]] \
+  || fail "zero-fork base64 / OSC 133;B / OSC 7 / WEZTERM_PROG check failed: $b64_and_marks"
+
 echo "setup_zsh update-only smoke test passed"

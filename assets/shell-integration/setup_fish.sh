@@ -731,6 +731,7 @@ write_kaku_tmux_file() {
 # This file is managed by Kaku.app. Any changes may be overwritten.
 
 set -g mouse on
+set -ga update-environment KAKU_SESSION
 bind-key -n S-WheelUpPane if-shell -F '#{pane_in_mode}' 'send-keys -X -N 5 scroll-up' 'copy-mode -e -u'
 bind-key -n S-WheelDownPane if-shell -F '#{pane_in_mode}' 'send-keys -X -N 5 scroll-down' ''
 EOF
@@ -926,12 +927,15 @@ end
 
 # === sudo TERM fix ===
 # sudo resets TERMINFO_DIRS, so root processes may fail with "unknown terminal kaku".
+# Guard: keep a user-defined sudo function untouched.
+if not functions -q sudo
 function sudo
     if test "$TERM" = kaku; and not set -q KAKU_SUDO_SKIP_TERM_FIX
         TERM=xterm-256color command sudo $argv
     else
         command sudo $argv
     end
+end
 end
 
 # === OSC 7: Working directory reporting ===
@@ -954,10 +958,42 @@ function __kaku_semantic_precmd --on-event fish_prompt
     if test "$TERM_PROGRAM" = Kaku; or begin; test -n "$TMUX"; and test -n "$KAKU_SESSION"; end
         printf '\033[?1000;1002;1003;1004;1005;1006;1007;1016l\033[?25h'
     end
-    printf '\033]133;A\007'
+    printf '\033]133;A;redraw=1\007'
+    # Wrap fish_prompt once so OSC 133;B marks the exact start of user input
+    # after Starship or a user prompt finishes drawing.
+    if functions -q fish_prompt; and not functions -q __kaku_orig_fish_prompt
+        functions -c fish_prompt __kaku_orig_fish_prompt
+        function fish_prompt
+            __kaku_orig_fish_prompt
+            printf '\033]133;B\007'
+        end
+    end
 end
 
-# === OSC 1337: User variables (AI fix hooks) ===
+# === Smart Tab & GUI line-editor selection bindings ===
+if not set -q KAKU_SMART_TAB_DISABLE; and test $_kaku_in_kaku = 1
+    function __kaku_tab_widget
+        set -l before (commandline)
+        set -l trimmed (string trim -l -- $before)
+        if test "$KAKU_TAB_ACCEPT_SUGGEST_FIRST" = 1; and test -n "$trimmed"; and not string match -q '* *' -- $trimmed; and not string match -q '*/*' -- $trimmed
+            commandline -f accept-autosuggestion
+            if test (commandline) = "$before"
+                commandline -f complete
+            end
+        else
+            commandline -f complete
+        end
+    end
+    bind \t __kaku_tab_widget
+end
+
+# Terminal-assisted selection shortcuts (distinct CSI sequences from Kaku GUI).
+bind \e\[990~ 'beginning-of-line' 'begin-selection' 'end-of-line'
+bind \e\[991~ 'begin-selection' 'beginning-of-line'
+bind \e\[992~ 'begin-selection' 'end-of-line'
+bind \e\[995~ 'end-selection'
+
+# === OSC 1337: User variables (AI fix hooks & WEZTERM_PROG) ===
 function __kaku_set_user_var
     # Only emit when inside a Kaku/WezTerm pane.
     # Guards return 1: a bare return inherits the guard's success status,
@@ -981,18 +1017,27 @@ end
 
 # Authenticate Kaku's privileged control messages so arbitrary PTY output
 # cannot trigger local AI requests or reuse the user's assistant credentials.
+set -g _kaku_ai_capability_cache ""
+
 function __kaku_set_ai_user_var
     set -l capability_file "$HOME/.config/kaku/ai_inline_capability"
-    test -r "$capability_file"; or return 1
-    # read reports EOF as failure when the file lacks a trailing newline,
-    # but still fills the variable; accept that case (#511).
-    read -l capability < "$capability_file"; or test -n "$capability"; or return 1
-    test -n "$capability"; or return 1
+    set -l capability "$_kaku_ai_capability_cache"
+    if test -z "$capability"
+        test -r "$capability_file"; or return 1
+        # read reports EOF as failure when the file lacks a trailing newline,
+        # but still fills the variable; accept that case (#511).
+        read -l capability < "$capability_file"; or test -n "$capability"; or return 1
+        test -n "$capability"; or return 1
+        set -g _kaku_ai_capability_cache "$capability"
+    end
     __kaku_set_user_var $argv[1] "$capability:$argv[2]"
 end
 
-# Capture last command for AI suggestion (preexec fires before command runs)
+# Capture last command for AI suggestion and WEZTERM_PROG (preexec fires before command runs)
 function __kaku_ai_preexec --on-event fish_preexec
+    if test "$TERM_PROGRAM" = Kaku; or begin; test -n "$TMUX"; and test -n "$KAKU_SESSION"; end
+        __kaku_set_user_var WEZTERM_PROG $argv[1]; or true
+    end
     if set -q KAKU_AUTO_DISABLE
         return
     end
@@ -1003,6 +1048,9 @@ end
 # Capture exit code for AI suggestion (fish_prompt fires after command finishes)
 function __kaku_ai_precmd --on-event fish_prompt
     set -l last_exit $status
+    if test "$TERM_PROGRAM" = Kaku; or begin; test -n "$TMUX"; and test -n "$KAKU_SESSION"; end
+        __kaku_set_user_var WEZTERM_PROG ""; or true
+    end
     if set -q KAKU_AUTO_DISABLE
         set -g _kaku_ai_cmd_pending 0
         return

@@ -1612,11 +1612,33 @@ _kaku_semantic_preexec() {
     fi
     return 0
 }
+# Mark where user input begins right after PS1 finishes rendering (OSC 133;B),
+# so SemanticType::Input accurately separates the prompt from typed commands.
+_kaku_semantic_line_init() {
+    if [[ "\${TERM_PROGRAM:-}" == "Kaku" || ( -n "\${TMUX:-}" && -n "\${KAKU_SESSION:-}" ) ]]; then
+        printf '\033]133;B\007'
+    fi
+}
+# Report current working directory via OSC 7 (zero-fork percent-encoding).
+_kaku_osc7_precmd() {
+    (( \${+__p9k_instant_prompt_active} )) && return 0
+    if [[ "\${TERM_PROGRAM:-}" == "Kaku" || ( -n "\${TMUX:-}" && -n "\${KAKU_SESSION:-}" ) ]]; then
+        local pwd_enc="\${PWD//%/%%25}"
+        pwd_enc="\${pwd_enc// /%20}"
+        pwd_enc="\${pwd_enc//#/%23}"
+        pwd_enc="\${pwd_enc//\?/%3F}"
+        printf '\033]7;file://%s%s\033\\' "\${HOST:-localhost}" "\$pwd_enc"
+    fi
+    return 0
+}
 if [[ \${precmd_functions[(Ie)_kaku_semantic_precmd]} -eq 0 ]]; then
     precmd_functions+=(_kaku_semantic_precmd)
 fi
 if [[ \${preexec_functions[(Ie)_kaku_semantic_preexec]} -eq 0 ]]; then
     preexec_functions+=(_kaku_semantic_preexec)
+fi
+if [[ \${precmd_functions[(Ie)_kaku_osc7_precmd]} -eq 0 ]]; then
+    precmd_functions+=(_kaku_osc7_precmd)
 fi
 # Powerlevel10k's instant prompt draws the first prompt before any precmd,
 # so the hooks above cannot mark it, and a resize right after launch then
@@ -1625,6 +1647,34 @@ fi
 if [[ "\${TERM_PROGRAM:-}" == "Kaku" || ( -n "\${TMUX:-}" && -n "\${KAKU_SESSION:-}" ) ]]; then
     (( \${+POWERLEVEL9K_TERM_SHELL_INTEGRATION} )) || typeset -g POWERLEVEL9K_TERM_SHELL_INTEGRATION=true
 fi
+
+# Pure-Zsh zero-fork Base64 encoder for typical control payloads (<= 1 KiB).
+# Writes result to REPLY so callers avoid subshell forks on every prompt/key.
+_kaku_b64_encode() {
+    emulate -L zsh
+    setopt no_multibyte
+    local alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    local s="\$1"
+    local len=\${#s}
+    local out=""
+    local i=1 c0 c1 c2 b0 b1 b2
+    while (( i <= len )); do
+        c0=\${s[i]}; b0=\$(( #c0 ))
+        if (( i + 1 <= len )); then
+            c1=\${s[i+1]}; b1=\$(( #c1 ))
+            if (( i + 2 <= len )); then
+                c2=\${s[i+2]}; b2=\$(( #c2 ))
+                out+="\${alphabet[1 + (b0 >> 2)]}\${alphabet[1 + (((b0 & 3) << 4) | (b1 >> 4))]}\${alphabet[1 + (((b1 & 15) << 2) | (b2 >> 6))]}\${alphabet[1 + (b2 & 63)]}"
+            else
+                out+="\${alphabet[1 + (b0 >> 2)]}\${alphabet[1 + (((b0 & 3) << 4) | (b1 >> 4))]}\${alphabet[1 + ((b1 & 15) << 2)]}="
+            fi
+        else
+            out+="\${alphabet[1 + (b0 >> 2)]}\${alphabet[1 + ((b0 & 3) << 4)]}=="
+        fi
+        (( i += 3 ))
+    done
+    REPLY="\$out"
+}
 
 # Kaku AI fix hooks (error-only):
 # - preexec captures the command text
@@ -1648,10 +1698,15 @@ _kaku_set_user_var() {
     fi
 
     local encoded=""
-    if command -v base64 >/dev/null 2>&1; then
-        encoded="\$(printf '%s' "\$value" | base64)"
+    local REPLY=""
+    if (( \${#value} <= 1024 )); then
+        _kaku_b64_encode "\$value"
+        encoded="\$REPLY"
+    elif command -v base64 >/dev/null 2>&1; then
+        encoded="\$(printf '%s' "\$value" | base64 | tr -d '\\r\\n')"
     else
-        return 1
+        _kaku_b64_encode "\$value"
+        encoded="\$REPLY"
     fi
 
     if [[ -n "\${TMUX:-}" ]]; then
@@ -1663,36 +1718,50 @@ _kaku_set_user_var() {
 
 # Authenticate Kaku's privileged control messages so arbitrary PTY output
 # cannot trigger local AI requests or reuse the user's assistant credentials.
+typeset -g _kaku_ai_capability_cache=""
+
 _kaku_set_ai_user_var() {
     local name="\$1"
     local value="\$2"
     local capability_file="\$HOME/.config/kaku/ai_inline_capability"
-    local capability=""
+    local capability="\${_kaku_ai_capability_cache:-}"
 
-    [[ -r "\$capability_file" ]] || return 1
-    # read reports EOF as failure when the file lacks a trailing newline,
-    # but still fills the variable; accept that case (#511).
-    IFS= read -r capability < "\$capability_file" || [[ -n "\$capability" ]] || return 1
-    [[ -n "\$capability" ]] || return 1
+    if [[ -z "\$capability" ]]; then
+        [[ -r "\$capability_file" ]] || return 1
+        # read reports EOF as failure when the file lacks a trailing newline,
+        # but still fills the variable; accept that case (#511).
+        IFS= read -r capability < "\$capability_file" || [[ -n "\$capability" ]] || return 1
+        [[ -n "\$capability" ]] || return 1
+        _kaku_ai_capability_cache="\$capability"
+    fi
     _kaku_set_user_var "\$name" "\${capability}:\${value}"
 }
 
 # Only emit exit code when a real command was executed.
 # Empty Enter should not re-trigger AI suggestions for the previous failure.
 typeset -g _kaku_ai_cmd_pending=0
+typeset -g _kaku_ai_fix_armed=0
 
 _kaku_ai_preexec() {
+    if [[ "\${TERM_PROGRAM:-}" == "Kaku" || ( -n "\${TMUX:-}" && -n "\${KAKU_SESSION:-}" ) ]]; then
+        _kaku_set_user_var "WEZTERM_PROG" "\$1" || true
+    fi
     if [[ -n "\${KAKU_AUTO_DISABLE:-}" ]]; then
         return
     fi
     _kaku_ai_cmd_pending=1
+    _kaku_ai_fix_armed=0
     _kaku_set_ai_user_var "kaku_last_cmd" "\$1" || true
 }
 
 _kaku_ai_precmd() {
     local last_exit_code="\$?"
+    if [[ "\${TERM_PROGRAM:-}" == "Kaku" || ( -n "\${TMUX:-}" && -n "\${KAKU_SESSION:-}" ) ]]; then
+        _kaku_set_user_var "WEZTERM_PROG" "" || true
+    fi
     if [[ -n "\${KAKU_AUTO_DISABLE:-}" ]]; then
         _kaku_ai_cmd_pending=0
+        _kaku_ai_fix_armed=0
         return 0
     fi
     if [[ "\${_kaku_ai_cmd_pending:-0}" != "1" ]]; then
@@ -1700,6 +1769,14 @@ _kaku_ai_precmd() {
     fi
     _kaku_set_ai_user_var "kaku_last_exit_code" "\$last_exit_code" || true
     _kaku_ai_cmd_pending=0
+    case "\$last_exit_code" in
+        0|129|130|131|133|137|138|140|141|143|148)
+            _kaku_ai_fix_armed=0
+            ;;
+        *)
+            _kaku_ai_fix_armed=1
+            ;;
+    esac
 }
 
 if [[ \${preexec_functions[(Ie)_kaku_ai_preexec]} -eq 0 ]]; then
@@ -1710,14 +1787,15 @@ if [[ \${precmd_functions[(Ie)_kaku_ai_precmd]} -eq 0 ]]; then
 fi
 
 # Cancel AI suggestions when user starts typing (before pressing Enter).
-# This prevents AI notices from appearing after the user has already begun
-# entering a new command, avoiding interruption.
+# Only fires when an auto-fix or # query is actually active, keeping normal
+# typing completely free of extra escape sequences or disk reads.
 typeset -g _kaku_ai_cancel_sent=0
 
 _kaku_cancel_ai_on_typing() {
-    if [[ "\$_kaku_ai_cancel_sent" == "0" && -n "\$BUFFER" ]]; then
+    if (( \${_kaku_ai_fix_armed:-0} )) && [[ "\$_kaku_ai_cancel_sent" == "0" && -n "\$BUFFER" ]]; then
         _kaku_set_ai_user_var "kaku_user_typing" "1" || true
         _kaku_ai_cancel_sent=1
+        _kaku_ai_fix_armed=0
     fi
     # Editing a submitted "# query" line drops the request (#655).
     if (( \${_kaku_ai_waiting:-0} )) && [[ "\$CURSOR:\$BUFFER" != "\$_kaku_ai_waiting_line" ]]; then
@@ -1734,6 +1812,7 @@ autoload -Uz add-zle-hook-widget 2>/dev/null
 if (( \$+functions[add-zle-hook-widget] )); then
     add-zle-hook-widget line-pre-redraw _kaku_cancel_ai_on_typing
     add-zle-hook-widget line-init _kaku_reset_ai_cancel_flag
+    add-zle-hook-widget line-init _kaku_semantic_line_init
 fi
 
 # AI generate: intercept Enter on "# query" lines via accept-line widget.
