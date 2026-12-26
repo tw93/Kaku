@@ -1,31 +1,29 @@
-# V0.34.0 Daylight
+# V0.35.0 Focus
 
 <div align="center">
   <img src="https://raw.githubusercontent.com/tw93/Kaku/main/assets/logo.png" alt="Kaku Logo" width="120" height="120" />
-  <h1 style="margin: 12px 0 6px;">Kaku V0.34.0</h1>
+  <h1 style="margin: 12px 0 6px;">Kaku V0.35.0</h1>
   <p><em>A fast, out-of-the-box terminal built for AI coding.</em></p>
 </div>
 
 ### Changelog
-1. **Pure White Theme**: `Pure White` joins the built-in themes in `kaku config`, a plain white background with the light palette.
-2. **Antigravity CLI in Tabs**: Tabs running `agy` show its icon and the title of the current conversation.
-3. **Closing and Quitting**: Quitting asks before it ends programs in windows you had closed, and Restore Previous Window brings back the window that is still running.
-4. **Kaku Assistant**: It asks before a command can write a file, run another program, read a credential or send your data, and two chats open at once each keep their own messages, and closing one mid-answer keeps the answer and your draft.
-5. **`k` in the Terminal**: A command runs only after you type a whole answer and press Enter, and long or Chinese text wraps instead of being cut.
-6. **Your Config Stays Yours**: Saving a setting in `kaku config` or `kaku ai` changes only that value and leaves your other lines and comments alone.
-7. **Safer Updates**: Kaku verifies the app signature before it offers a downloaded update, and tells you before quitting if the install folder is not writable.
-8. **Terminal and Shell Fixes**: The `#` spinner no longer covers what you type, New Kaku Tab Here opens only the folder you picked, `Cmd + Shift + A` opens AI settings in its own window, a git branch name can no longer run as a command in the prompt, and `Cmd + 9` goes to the last tab.
+1. **Open File Links at the Line**: `Cmd + Click` on a path such as `src/main.rs:42:10` opens at that line and column in Cursor, VS Code, Windsurf, Zed, Sublime Text, Xcode, and JetBrains IDEs, opens Vim, Neovim, and Helix in a new tab, and falls back to the file's default Finder editor when VS Code is not installed.
+2. **Kaku Assistant**: File writes and patches show a unified diff before you approve them, `@file` and `@git` attach project files or current git changes, conversations stay scoped to each working directory, and multi-line drafts support Up and Down movement, undo, and Chinese input methods without losing text.
+3. **Safer `Cmd + Shift + E` Fixes**: `Cmd + Shift + E` runs read-only commands right away and pastes anything that edits files, builds, installs, or keeps running for you to review first, while automatic error fixes send only the failed command's own output with keys and tokens masked.
+4. **Coding Agents in Tabs**: Tabs recognize Aider, Goose, OpenCode, Crush, and Amp alongside existing agents, show an attention dot when a long-running agent stops printing and waits for you, pass `Shift + Enter` through the agent's keyboard protocol, and let `Cmd + V` paste screenshots into an agent prompt.
+5. **Faster Rendering, Input, and Shells**: Keystrokes appear right away while output streams, WebGPU draws sharper text with display-matched frame pacing and font-scaled trackpad scrolling, Zsh and Fish prompts avoid extra subprocesses while bringing Smart Tab and working-directory tracking to Fish, and lower-resolution external displays start at the right font size.
+6. **Reliable Updates on macOS 27.3**: Restart to Update finishes replacing Kaku and refreshing shell integration before quitting the running app, so macOS Background Task Management can no longer interrupt the update and reopen the old version.
+7. **Remote Web Terminal and CLI**: `kaku remote` connects over IPv6 direct WebRTC paths as well as IPv4 and aligns wide CJK characters in the browser, while `kaku config`, `kaku ai`, and `kaku doctor` validate configuration files and custom install locations cleanly.
 
 ### 更新日志
-1. **Pure White 主题**：`kaku config` 的内置主题里新增 `Pure White`，纯白背景配浅色色板。
-2. **标签页支持 Antigravity CLI**：运行 `agy` 的标签页会显示它的图标和当前对话的标题。
-3. **关闭与退出**：退出时如果已关闭的窗口里还有程序在运行会先问你，Restore Previous Window 会直接找回那个还在运行的窗口。
-4. **Kaku Assistant**：命令要写文件、启动其他程序、读取凭据或往外发数据之前都会先问你，同时打开的两个对话各自保留自己的消息，回答到一半关掉对话，已有的内容和草稿也会留着。
-5. **终端里的 `k`**：输入完整的回答并按回车后命令才会执行，长文本和中文会自动换行而不是被截断。
-6. **配置只改你动过的地方**：在 `kaku config` 和 `kaku ai` 里保存设置只会改动对应的值，其他行和注释都原样保留。
-7. **更新更稳妥**：下载好的更新会先验证应用签名再提示安装，安装目录没有写入权限时会在退出前告诉你。
-8. **终端与 shell 修复**：`#` 的等待动画不再盖住正在输入的内容，New Kaku Tab Here 只会打开你选的文件夹，`Cmd + Shift + A` 会在单独的窗口里打开 AI 设置，提示符里的 git 分支名不会再被当成命令执行，`Cmd + 9` 会跳到最后一个标签页。
+1. **文件链接直达行号**：`Cmd + Click` 点击 `src/main.rs:42:10` 这类路径时，会在 Cursor、VS Code、Windsurf、Zed、Sublime Text、Xcode 和 JetBrains 系列编辑器中直接跳到对应行列，Vim、Neovim、Helix 会在新标签页中打开，未安装 VS Code 时则调用 Finder 里该类文件的默认编辑器定位到行。
+2. **Kaku Assistant**：写入或修改文件前会先展示统一对比差异，`@file` 和 `@git` 可直接附带项目文件或当前 git 变更，对话按工作目录独立保存，多行草稿支持上下方向键移动、撤销以及中文输入法组词而不丢字。
+3. **更稳妥的 `Cmd + Shift + E` 修复**：`Cmd + Shift + E` 对只读命令直接执行，凡是会改文件、构建、安装或持续运行的命令都只粘贴到命令行等你确认，自动报错修复也只发送当前失败命令自己的输出并自动遮蔽常见密钥。
+4. **标签页深度支持编码助手**：标签栏新增识别 Aider、Goose、OpenCode、Crush 与 Amp，长时间工作的助手停下等待你处理时会亮起提醒圆点，`Shift + Enter` 会按助手支持的键盘协议换行，`Cmd + V` 可直接把剪贴板截图贴进助手输入框。
+5. **渲染、输入与 Shell 提速**：大量输出滚动时敲击键盘也能即时回显，WebGPU 渲染文字更清晰并匹配屏幕刷新率与字号缩放触控板滚动，Zsh 与 Fish 提示符减少子进程开销并为 Fish 补齐智能 Tab 与目录同步，低分辨率外接主屏冷启动也会直接使用合适字号。
+6. **macOS 27.3 自动更新修复**：重启更新会在退出当前应用前先完成新包替换与 shell 集成刷新，不再被 macOS 后台任务管理中途打断并反复回到旧版本。
+7. **远程网页终端与命令行**：`kaku remote` 支持通过 IPv6 建立点对点直连并在浏览器中对齐中日韩宽字符，`kaku config`、`kaku ai` 与 `kaku doctor` 也补齐了配置文件校验与自定义安装路径识别。
 
-Special thanks to @qyangcv for their contribution to this release.
+Special thanks to @naivetoby for their contribution to this release.
 
 > https://github.com/tw93/Kaku

@@ -130,3 +130,5 @@
 50	在 zsh 里输入 git 命令不再卡顿，编码助手可以读到命令的退出码
 51	Pick Pure White in kaku config, and saving a setting leaves your other lines alone
 51	在 kaku config 中可选 Pure White 纯白主题，保存设置只改动对应的那一项
+52	Cmd+Clicked file links open at the line in your editor, and Kaku Assistant previews file edits as diffs
+52	Cmd+Click 文件链接会在编辑器中直接跳到对应行，Kaku Assistant 修改文件前会展示对比差异
