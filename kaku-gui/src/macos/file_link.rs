@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Document and media file extensions that should open with the macOS
 /// default app instead of being forced into VS Code. Text and source files
@@ -36,6 +36,205 @@ pub fn open_with_default_app(path: &Path) -> anyhow::Result<bool> {
         .arg(path)
         .status()?;
     Ok(status.success())
+}
+
+/// How an editor's command line takes a line and column. A plain
+/// `path:line:col` argument works for Zed and Sublime but makes VS Code and
+/// its forks open an empty file named `main.rs:42:10`, and Xcode and the
+/// JetBrains IDEs take separate flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocationStyle {
+    /// `-g path:line:col`: VS Code, Cursor, Windsurf, VSCodium.
+    Goto,
+    /// `path:line:col`: Zed, Sublime Text, Helix, micro.
+    Suffix,
+    /// `--line N path`: Xcode's `xed`.
+    XedLine,
+    /// `--line N --column C path`: IntelliJ IDEA, RustRover, PyCharm and the rest.
+    JetBrains,
+    /// `+N path`: Vim, Neovim, nano, Emacs, Kakoune.
+    PlusLine,
+}
+
+fn program_name(program: &str) -> String {
+    Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(program)
+        .to_ascii_lowercase()
+}
+
+/// The location style for an editor named on a command line, by its program.
+pub fn location_style(program: &str) -> Option<LocationStyle> {
+    let name = program_name(program);
+    Some(match name.as_str() {
+        "code" | "code-insiders" | "cursor" | "windsurf" | "codium" | "vscodium" => {
+            LocationStyle::Goto
+        }
+        "zed" | "zeditor" | "subl" | "hx" | "helix" | "micro" => LocationStyle::Suffix,
+        "xed" => LocationStyle::XedLine,
+        "idea" | "rustrover" | "pycharm" | "webstorm" | "goland" | "clion" | "phpstorm"
+        | "rubymine" | "datagrip" | "rider" => LocationStyle::JetBrains,
+        "vim" | "nvim" | "vi" | "nano" | "emacs" | "kak" | "mvim" => LocationStyle::PlusLine,
+        _ => return None,
+    })
+}
+
+/// Editors that need a terminal: launched from the GUI with no TTY they
+/// would wait on input forever, so Kaku opens them in a new tab instead.
+pub fn is_terminal_editor(program: &str, args: &[String]) -> bool {
+    match program_name(program).as_str() {
+        "vim" | "nvim" | "vi" | "nano" | "kak" | "hx" | "helix" | "micro" => true,
+        // Emacs on a Mac is often the GUI build; only `-nw` asks for a terminal.
+        "emacs" => args
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "-nw" | "--no-window-system" | "-t")),
+        _ => false,
+    }
+}
+
+/// True when the user already wrote the editor's own location flag, so their
+/// command is used exactly as written.
+fn has_location_flag(style: LocationStyle, args: &[String]) -> bool {
+    let flags: &[&str] = match style {
+        LocationStyle::Goto => &["-g", "--goto"],
+        LocationStyle::XedLine | LocationStyle::JetBrains => &["--line", "-l"],
+        LocationStyle::Suffix | LocationStyle::PlusLine => return false,
+    };
+    args.iter().any(|arg| flags.contains(&arg.as_str()))
+}
+
+/// The arguments that open `path` at `line` and `col` in `program`, after the
+/// user's own `args`. Unknown editors and commands that already carry a
+/// location flag get `path[:line[:col]]` appended, as before.
+pub fn editor_args(
+    program: &str,
+    args: &[String],
+    path: &Path,
+    line: Option<usize>,
+    col: Option<usize>,
+) -> Vec<String> {
+    let path_text = path.to_string_lossy().into_owned();
+    let suffixed = || {
+        let mut location = path_text.clone();
+        if let Some(line) = line {
+            location.push_str(&format!(":{line}"));
+            if let Some(col) = col {
+                location.push_str(&format!(":{col}"));
+            }
+        }
+        location
+    };
+    let mut out = args.to_vec();
+    let style = location_style(program).filter(|style| !has_location_flag(*style, args));
+    match (style, line) {
+        (Some(LocationStyle::Goto), Some(_)) => {
+            out.push("-g".to_string());
+            out.push(suffixed());
+        }
+        (Some(LocationStyle::XedLine), Some(line)) => {
+            out.extend(["--line".to_string(), line.to_string(), path_text]);
+        }
+        (Some(LocationStyle::JetBrains), Some(line)) => {
+            out.extend(["--line".to_string(), line.to_string()]);
+            if let Some(col) = col {
+                out.extend(["--column".to_string(), col.to_string()]);
+            }
+            out.push(path_text);
+        }
+        (Some(LocationStyle::PlusLine), Some(line)) => {
+            let name = program_name(program);
+            match (name.as_str(), col) {
+                ("nano" | "kak" | "emacs", Some(col)) => {
+                    let sep = if name == "nano" { ',' } else { ':' };
+                    out.push(format!("+{line}{sep}{col}"));
+                }
+                ("vim" | "nvim" | "vi" | "mvim", Some(col)) => {
+                    out.push(format!("+call cursor({line},{col})"));
+                }
+                _ => out.push(format!("+{line}")),
+            }
+            out.push(path_text);
+        }
+        (Some(_), None) => out.push(path_text),
+        (None, _) => out.push(suffixed()),
+        (Some(LocationStyle::Suffix), Some(_)) => out.push(suffixed()),
+    }
+    out
+}
+
+/// The command line tool inside an editor's app bundle, for the editors whose
+/// bundle ships one. The tool has to exist: a name match alone proves nothing.
+pub fn editor_in_app_bundle(app: &Path) -> Option<PathBuf> {
+    let name = app.file_stem()?.to_str()?;
+    let relative: String = match name {
+        "Visual Studio Code" => "Contents/Resources/app/bin/code".into(),
+        "Visual Studio Code - Insiders" => "Contents/Resources/app/bin/code-insiders".into(),
+        "Cursor" => "Contents/Resources/app/bin/cursor".into(),
+        "Windsurf" => "Contents/Resources/app/bin/windsurf".into(),
+        "VSCodium" => "Contents/Resources/app/bin/codium".into(),
+        "Zed" | "Zed Preview" => "Contents/MacOS/cli".into(),
+        "Sublime Text" => "Contents/SharedSupport/bin/subl".into(),
+        "Xcode" | "Xcode-beta" => "Contents/Developer/usr/bin/xed".into(),
+        _ => {
+            const JETBRAINS: &[(&str, &str)] = &[
+                ("IntelliJ IDEA", "idea"),
+                ("RustRover", "rustrover"),
+                ("PyCharm", "pycharm"),
+                ("WebStorm", "webstorm"),
+                ("GoLand", "goland"),
+                ("CLion", "clion"),
+                ("PhpStorm", "phpstorm"),
+                ("RubyMine", "rubymine"),
+                ("Rider", "rider"),
+            ];
+            let (_, exe) = JETBRAINS.iter().find(|(app, _)| name.starts_with(app))?;
+            format!("Contents/MacOS/{exe}")
+        }
+    };
+    let tool = app.join(relative);
+    tool.is_file().then_some(tool)
+}
+
+/// The program a command line tool path stands for, so `Contents/MacOS/cli`
+/// inside Zed is read as `zed` and `xed` keeps its own style.
+pub fn bundle_tool_program(app: &Path, tool: &Path) -> String {
+    match app.file_stem().and_then(|name| name.to_str()) {
+        Some("Zed" | "Zed Preview") => "zed".to_string(),
+        _ => tool.to_string_lossy().into_owned(),
+    }
+}
+
+/// The app macOS opens `path` with by default, as set in Finder's Get Info.
+#[cfg(target_os = "macos")]
+pub fn default_app_for(path: &Path) -> Option<PathBuf> {
+    use cocoa::base::{id, nil};
+    use cocoa::foundation::{NSAutoreleasePool, NSString};
+    use objc::*;
+    let path = path.to_str()?;
+    unsafe {
+        let pool = NSAutoreleasePool::new(nil);
+        let result = (|| {
+            let workspace: id = msg_send![class!(NSWorkspace), sharedWorkspace];
+            let text = NSString::alloc(nil).init_str(path).autorelease();
+            let url: id = msg_send![class!(NSURL), fileURLWithPath: text];
+            if url == nil {
+                return None;
+            }
+            let app: id = msg_send![workspace, URLForApplicationToOpenURL: url];
+            if app == nil {
+                return None;
+            }
+            let app_path: id = msg_send![app, path];
+            if app_path == nil {
+                return None;
+            }
+            let bytes = std::ffi::CStr::from_ptr(app_path.UTF8String());
+            Some(PathBuf::from(bytes.to_string_lossy().into_owned()))
+        })();
+        pool.drain();
+        result
+    }
 }
 
 #[cfg(test)]

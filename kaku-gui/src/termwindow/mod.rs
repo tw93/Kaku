@@ -5831,6 +5831,7 @@ impl TermWindow {
                 explicit_file_link: bool,
                 file_link_editor: Option<String>,
             ) -> anyhow::Result<()> {
+                let gui_window = window.window.clone();
                 let default_click = match lua {
                     Some(lua) => {
                         let args = lua.pack_multi((window, pane, link.clone()))?;
@@ -5853,6 +5854,24 @@ impl TermWindow {
                                 target.col,
                                 explicit_file_link,
                             );
+                            if let Some(argv) = file_link_editor
+                                .as_deref()
+                                .filter(|_| target.path.is_file())
+                                .and_then(|raw| TermWindow::terminal_editor_command(raw, &target))
+                            {
+                                let cwd = target.path.parent().map(Path::to_path_buf);
+                                gui_window.notify(TermWindowNotif::Apply(Box::new(move |tw| {
+                                    tw.spawn_command(
+                                        &SpawnCommand {
+                                            args: Some(argv),
+                                            cwd,
+                                            ..Default::default()
+                                        },
+                                        SpawnWhere::NewTab,
+                                    );
+                                })));
+                                return Ok(());
+                            }
                             #[cfg(target_os = "macos")]
                             let use_default_app = target.path.is_file()
                                 && crate::macos::file_link::should_open_with_default_app(
@@ -6157,6 +6176,13 @@ impl TermWindow {
             return Ok(());
         }
 
+        // Without VS Code the default app used to open the file at its first
+        // line; the editor set for the file in Finder can take the location.
+        #[cfg(target_os = "macos")]
+        if target.path.is_file() && Self::try_open_in_default_editor(target)? {
+            return Ok(());
+        }
+
         if Self::try_open_in_configured_editor(&target.path)? {
             return Ok(());
         }
@@ -6222,10 +6248,78 @@ impl TermWindow {
     fn try_open_configured_editor(raw: &str, target: &FileLinkTarget) -> anyhow::Result<()> {
         let (program, args) =
             Self::parse_editor_command(raw.trim()).context("parse config.file_link_editor")?;
-        let location = Self::file_link_location(target);
+        let args = crate::macos::file_link::editor_args(
+            &program,
+            &args,
+            &target.path,
+            target.line,
+            target.col,
+        );
 
-        Self::run_editor_path_command(&program, &args, Path::new(&location))
+        Self::run_editor_command(&program, &args)
             .with_context(|| format!("launch config.file_link_editor `{program}`"))
+    }
+
+    /// The command line that opens `target` in a terminal editor set as
+    /// `file_link_editor`, run in a new tab since the editor needs a TTY.
+    fn terminal_editor_command(raw: &str, target: &FileLinkTarget) -> Option<Vec<String>> {
+        let (program, args) = Self::parse_editor_command(raw.trim()).ok()?;
+        if !crate::macos::file_link::is_terminal_editor(&program, &args) {
+            return None;
+        }
+        let mut argv = vec![program.clone()];
+        argv.extend(crate::macos::file_link::editor_args(
+            &program,
+            &args,
+            &target.path,
+            target.line,
+            target.col,
+        ));
+        // Through the login shell, like a new tab: a Kaku started from the
+        // Dock has launchd's PATH, which has no /opt/homebrew/bin.
+        Some(crate::frontend::login_shell_args(
+            shlex::try_join(argv.iter().map(String::as_str)).ok()?,
+        ))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn try_open_in_default_editor(target: &FileLinkTarget) -> anyhow::Result<bool> {
+        if target.line.is_none() {
+            return Ok(false);
+        }
+        let Some(app) = crate::macos::file_link::default_app_for(&target.path) else {
+            return Ok(false);
+        };
+        let Some(tool) = crate::macos::file_link::editor_in_app_bundle(&app) else {
+            return Ok(false);
+        };
+        let program = crate::macos::file_link::bundle_tool_program(&app, &tool);
+        let args = crate::macos::file_link::editor_args(
+            &program,
+            &[],
+            &target.path,
+            target.line,
+            target.col,
+        );
+        // A JetBrains launcher becomes the IDE itself when none is running,
+        // so waiting on it would hold this thread until the IDE quits.
+        let launched = if crate::macos::file_link::location_style(&program)
+            == Some(crate::macos::file_link::LocationStyle::JetBrains)
+        {
+            let mut open_args = vec!["-na".to_string(), app.to_string_lossy().into_owned()];
+            open_args.push("--args".to_string());
+            open_args.extend(args);
+            Self::run_command("/usr/bin/open", &open_args)
+        } else {
+            Self::run_command(&tool.to_string_lossy(), &args)
+        };
+        match launched {
+            Ok(()) => Ok(true),
+            Err(err) => {
+                log::warn!("{} could not open {:?}: {err}", tool.display(), target.path);
+                Ok(false)
+            }
+        }
     }
 
     fn editor_program_candidates(program: &str) -> Vec<String> {
@@ -6263,10 +6357,10 @@ impl TermWindow {
         candidates
     }
 
-    fn run_editor_path_command(program: &str, args: &[String], path: &Path) -> std::io::Result<()> {
+    fn run_editor_command(program: &str, args: &[String]) -> std::io::Result<()> {
         let mut not_found = None;
         for candidate in Self::editor_program_candidates(program) {
-            match Self::run_path_command(&candidate, args, path) {
+            match Self::run_command(&candidate, args) {
                 Ok(()) => return Ok(()),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     not_found = Some(error);
@@ -6280,19 +6374,6 @@ impl TermWindow {
                 format!("editor executable `{program}` was not found"),
             )
         }))
-    }
-
-    fn file_link_location(target: &FileLinkTarget) -> String {
-        let mut location = target.path.display().to_string();
-        if let Some(line) = target.line {
-            location.push(':');
-            location.push_str(&line.to_string());
-            if let Some(col) = target.col {
-                location.push(':');
-                location.push_str(&col.to_string());
-            }
-        }
-        location
     }
 
     fn try_open_in_configured_editor(path: &Path) -> anyhow::Result<bool> {
@@ -6313,6 +6394,10 @@ impl TermWindow {
         let raw = raw.to_string_lossy();
         let (program, args) =
             Self::parse_editor_command(raw.trim()).with_context(|| format!("parse ${var}"))?;
+        // Started from the GUI a terminal editor has no TTY and never exits.
+        if crate::macos::file_link::is_terminal_editor(&program, &args) {
+            return Ok(false);
+        }
 
         Self::run_path_command(&program, &args, path)
             .with_context(|| format!("launch ${var} editor `{program}`"))?;
@@ -6366,9 +6451,14 @@ impl TermWindow {
     }
 
     fn run_path_command(program: &str, args: &[String], path: &Path) -> std::io::Result<()> {
+        let mut args = args.to_vec();
+        args.push(path.to_string_lossy().into_owned());
+        Self::run_command(program, &args)
+    }
+
+    fn run_command(program: &str, args: &[String]) -> std::io::Result<()> {
         let status = Command::new(program)
             .args(args)
-            .arg(path)
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
@@ -7710,24 +7800,113 @@ assert(overrides.window_padding.top == 0 and overrides.hide_tab_bar_if_only_one_
         );
     }
 
+    /// `file_link_editor = "cursor"` opened an empty file named
+    /// `demo.rs:12:3`, and Xcode or the JetBrains IDEs ignored the location:
+    /// each editor gets the location in the form its command line takes.
     #[test]
-    fn configured_editor_location_preserves_line_and_column() {
+    fn each_editor_gets_the_location_in_its_own_form() {
+        use crate::macos::file_link::editor_args;
+        let path = std::path::Path::new("/tmp/demo.rs");
+        let args = |raw: &str, line, col| {
+            let (program, args) = TermWindow::parse_editor_command(raw).unwrap();
+            editor_args(&program, &args, path, line, col)
+        };
+        let s = |v: &[&str]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            args("cursor", Some(12), Some(3)),
+            s(&["-g", "/tmp/demo.rs:12:3"])
+        );
+        assert_eq!(
+            args("code -n", Some(12), None),
+            s(&["-n", "-g", "/tmp/demo.rs:12"])
+        );
+        // A location flag the user wrote is kept as written.
+        assert_eq!(
+            args("cursor --goto", Some(12), Some(3)),
+            s(&["--goto", "/tmp/demo.rs:12:3"])
+        );
+        assert_eq!(args("zed", Some(12), Some(3)), s(&["/tmp/demo.rs:12:3"]));
+        assert_eq!(
+            args("xed", Some(12), Some(3)),
+            s(&["--line", "12", "/tmp/demo.rs"])
+        );
+        assert_eq!(
+            args(
+                "/Applications/RustRover.app/Contents/MacOS/rustrover",
+                Some(12),
+                Some(3)
+            ),
+            s(&["--line", "12", "--column", "3", "/tmp/demo.rs"])
+        );
+        assert_eq!(
+            args("nvim", Some(12), Some(3)),
+            s(&["+call cursor(12,3)", "/tmp/demo.rs"])
+        );
+        assert_eq!(
+            args("nano", Some(12), Some(3)),
+            s(&["+12,3", "/tmp/demo.rs"])
+        );
+        assert_eq!(args("hx", Some(12), Some(3)), s(&["/tmp/demo.rs:12:3"]));
+        // Without a line every editor gets the bare path.
+        for raw in ["cursor", "xed", "nvim", "zed", "my-editor"] {
+            assert_eq!(args(raw, None, Some(3)), s(&["/tmp/demo.rs"]), "{}", raw);
+        }
+        assert_eq!(
+            args("my-editor --wait", Some(12), Some(3)),
+            s(&["--wait", "/tmp/demo.rs:12:3"])
+        );
+    }
+
+    /// A terminal editor started from the GUI had no TTY and never returned;
+    /// it now opens in a new tab, and GUI editors keep the direct launch.
+    #[test]
+    fn terminal_editors_open_in_a_tab() {
         let target = FileLinkTarget {
             path: PathBuf::from("/tmp/demo.rs"),
             line: Some(12),
-            col: Some(3),
+            col: None,
         };
-        assert_eq!(TermWindow::file_link_location(&target), "/tmp/demo.rs:12:3");
+        // Started through the login shell, so a Homebrew nvim is found.
+        let argv = TermWindow::terminal_editor_command("nvim -p", &target).unwrap();
+        assert_eq!(argv.last().unwrap(), "nvim -p +12 /tmp/demo.rs");
+        assert!(argv[1..argv.len() - 1]
+            .iter()
+            .any(|arg| arg == "-lic" || arg == "-c"));
+        let spaced = FileLinkTarget {
+            path: PathBuf::from("/tmp/my notes.md"),
+            line: None,
+            col: None,
+        };
+        let argv = TermWindow::terminal_editor_command("hx", &spaced).unwrap();
+        assert_eq!(argv.last().unwrap(), "hx '/tmp/my notes.md'");
+        assert_eq!(TermWindow::terminal_editor_command("zed", &target), None);
+        // A GUI Emacs keeps the direct launch; `emacs -nw` needs a terminal.
+        assert_eq!(TermWindow::terminal_editor_command("emacs", &target), None);
+        assert!(TermWindow::terminal_editor_command("emacs -nw", &target).is_some());
+        assert!(crate::macos::file_link::is_terminal_editor(
+            "/opt/homebrew/bin/hx",
+            &[]
+        ));
+        assert!(!crate::macos::file_link::is_terminal_editor("cursor", &[]));
     }
 
     #[test]
-    fn configured_editor_location_uses_plain_path_without_line() {
-        let target = FileLinkTarget {
-            path: PathBuf::from("/tmp/demo.rs"),
-            line: None,
-            col: Some(3),
-        };
-        assert_eq!(TermWindow::file_link_location(&target), "/tmp/demo.rs");
+    fn an_app_bundle_names_its_tool_only_when_it_ships_one() {
+        use crate::macos::file_link::{bundle_tool_program, editor_in_app_bundle};
+        let dir = tempfile::tempdir().unwrap();
+        let zed = dir.path().join("Zed.app");
+        std::fs::create_dir_all(zed.join("Contents/MacOS")).unwrap();
+        assert_eq!(editor_in_app_bundle(&zed), None);
+        std::fs::write(zed.join("Contents/MacOS/cli"), "").unwrap();
+        let tool = editor_in_app_bundle(&zed).unwrap();
+        assert_eq!(bundle_tool_program(&zed, &tool), "zed");
+        let idea = dir.path().join("IntelliJ IDEA Ultimate.app");
+        std::fs::create_dir_all(idea.join("Contents/MacOS")).unwrap();
+        std::fs::write(idea.join("Contents/MacOS/idea"), "").unwrap();
+        assert!(editor_in_app_bundle(&idea)
+            .unwrap()
+            .ends_with("Contents/MacOS/idea"));
+        assert_eq!(editor_in_app_bundle(&dir.path().join("Preview.app")), None);
     }
 
     fn dims(physical_top: StableRowIndex, scrollback_top: StableRowIndex) -> RenderableDimensions {

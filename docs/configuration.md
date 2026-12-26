@@ -184,14 +184,14 @@ config.scrollback_lines = 10000  -- default
 
 **File link editor**
 
-Set an editor command for local file links printed in the terminal. Kaku appends the resolved `path`, or `path:line:column` when the link includes a location. Shell-style quoting is supported for command arguments:
+Set an editor command for local file links printed in the terminal, such as `src/main.rs:42:10`. Kaku passes the line and column the way each editor expects: `-g path:line:column` for VS Code, Cursor, Windsurf and VSCodium, `path:line:column` for Zed, Sublime Text and Helix, `--line` for Xcode's `xed` and the JetBrains IDEs, and `+line` for Vim, Neovim and nano. Terminal editors open in a new tab. Other commands get `path:line:column` appended, and a location flag you write yourself is kept as written. Shell-style quoting is supported for command arguments:
 
 ```lua
-config.file_link_editor = "zed"
--- config.file_link_editor = "cursor --goto"
+config.file_link_editor = "cursor"
+-- config.file_link_editor = "nvim"
 ```
 
-This setting takes priority over Kaku's automatic VS Code detection. When it is unset, Kaku keeps the existing VS Code and `$VISUAL` / `$EDITOR` fallback behavior. Directory links always open in Finder, whether or not this setting is set.
+This setting takes priority over Kaku's automatic VS Code detection. When it is unset, Kaku opens links with a line in VS Code when it is installed, otherwise in the app Finder opens that file type with, at the line when that app is one of the editors above, then falls back to `$VISUAL` / `$EDITOR`. Directory links always open in Finder, whether or not this setting is set.
 
 **Copy on select**
 

@@ -283,7 +283,7 @@ pub(crate) fn kaku_cli_program_for_spawn() -> String {
 /// Run `script` in the user's login shell, so a program started from the GUI
 /// finds the PATH, proxy and tool settings their own tabs have. `-l -i` matches
 /// the default Kaku tab, whose argv0 is `-zsh`.
-fn login_shell_args(script: String) -> Vec<String> {
+pub(crate) fn login_shell_args(script: String) -> Vec<String> {
     shell_args(
         std::env::var("SHELL").unwrap_or_else(|_| "sh".to_string()),
         script,
