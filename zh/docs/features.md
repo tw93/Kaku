@@ -38,7 +38,7 @@ Simple Model 和 Deep Model 不同时，按 `Shift + Tab` 在两者之间切换�
 
 输入框上方有 History、Context 和 Model，分别用来翻看保存的对话、附带终端上下文和切换模型。输入框为空时按 Tab 会在这些按钮和代码块操作之间移动焦点，按 Enter 执行当前选中的那个。回答过程中按 Esc 或 Stop 会停下并保留已经收到的内容，输入框里有草稿时按 Enter 会打断并直接发出。往上翻时阅读位置不会被新内容顶走，点 Latest 回到最新的回答。
 
-代码块都有 Copy，生成完成的单行 shell 代码块还有 Insert，会把命令粘贴回原来的 shell 但不执行。工具权限请求会打开一个可以滚动的确认页，列出完整的目标和参数，Enter 允许，Esc 拒绝，输入框里已经写了下一条消息时 Enter 不会放行，要按 Ctrl + Y 才允许。
+代码块都有 Copy，生成完成的单行 shell 代码块还有 Insert，会把命令粘贴回原来的 shell 但不执行。输入 `@file` 或 `@git` 可以直接附带项目文件或当前 git 变更，对话也会按工作目录独立保存。工具权限请求会打开一个可以滚动的确认页，列出完整的目标和参数（修改文件时直接展示统一对比差异），Enter 允许，Esc 拒绝，输入框里已经写了下一条消息时 Enter 不会放行，要按 Ctrl + Y 才允许。
 
 在 shell 里用 `k` 或 `kaku chat`，接着用的是同一份对话记录：
 
@@ -51,7 +51,7 @@ shell 里的版本比面板简单，只输出纯文本，支持 `/new`、`/resum
 
 **命令失败修复**
 
-命令以非零状态退出时，Kaku Assistant 会将失败命令、退出码、工作目录和当前 git 分支发送给模型，并在终端行内给出修复建议。按 `Cmd + Shift + E` 会直接运行这条修复命令，像 `rm -rf`、`git reset --hard` 这类高危命令只会填进命令行，确认后再自己回车。
+命令以非零状态退出时，Kaku Assistant 会将失败命令、退出码、工作目录、当前 git 分支以及这条命令自己的输出（自动遮蔽常见密钥和 token）发送给模型，并在终端行内给出修复建议。按 `Cmd + Shift + E` 应用建议：只读命令会直接运行，凡是会改文件、构建、安装或持续运行的命令都只填进命令行，等你确认后再回车。
 
 只有在能给出具体且安全的修复命令时它才会提示：`Ctrl+C` 或信号退出、help 参数、单独输入命令看用法、本地脚本、正常返回 1 的查询对比命令（`grep`、`rg`、`diff`、`test`、`which`）、构建测试检查（`cargo test`、`pytest`、`npm test`、`tsc`）、常规 git 流程（`pull`、`merge`、`rebase`、`commit`）、交互式或远程会话（`ssh`、`vim`、`man`、`fzf`），以及前台不是 shell 的进程，都不会触发。
 
@@ -103,7 +103,7 @@ Kaku 带了一份极简的 AppleScript 字典，所以能在 Script Editor 和�
 ```applescript
 tell application "Kaku"
   get name        -- "Kaku"
-  get version     -- e.g. "0.34.0"
+  get version     -- e.g. "0.35.0"
   get frontmost   -- true / false
   quit            -- optional `saving ask|yes|no`
 end tell

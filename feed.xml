@@ -5,8 +5,31 @@
 <link>https://kaku.fun/changelog</link>
 <description>Stable Kaku releases. Nightly builds are not included.</description>
 <language>en</language>
-<lastBuildDate>Fri, 25 Dec 2026 10:28:01 +0000</lastBuildDate>
+<lastBuildDate>Sat, 26 Dec 2026 10:07:06 +0000</lastBuildDate>
 <atom:link href="https://kaku.fun/feed.xml" rel="self" type="application/rss+xml"/>
+<item>
+<title>V0.35.0 Focus</title>
+<link>https://kaku.fun/changelog#v0.35.0</link>
+<guid isPermaLink="true">https://kaku.fun/changelog#v0.35.0</guid>
+<pubDate>Sat, 26 Dec 2026 10:07:06 +0000</pubDate>
+<description><![CDATA[<h2>Changelog</h2><ol>
+<li><b>Open File Links at the Line</b>: <code>Cmd + Click</code> on a path such as <code>src/main.rs:42:10</code> opens at that line and column in Cursor, VS Code, Windsurf, Zed, Sublime Text, Xcode, and JetBrains IDEs, opens Vim, Neovim, and Helix in a new tab, and falls back to the file's default Finder editor when VS Code is not installed.</li>
+<li><b>Kaku Assistant</b>: File writes and patches show a unified diff before you approve them, <code>@file</code> and <code>@git</code> attach project files or current git changes, conversations stay scoped to each working directory, and multi-line drafts support Up and Down movement, undo, and Chinese input methods without losing text.</li>
+<li><b>Safer <code>Cmd + Shift + E</code> Fixes</b>: <code>Cmd + Shift + E</code> runs read-only commands right away and pastes anything that edits files, builds, installs, or keeps running for you to review first, while automatic error fixes send only the failed command's own output with keys and tokens masked.</li>
+<li><b>Coding Agents in Tabs</b>: Tabs recognize Aider, Goose, OpenCode, Crush, and Amp alongside existing agents, show an attention dot when a long-running agent stops printing and waits for you, pass <code>Shift + Enter</code> through the agent's keyboard protocol, and let <code>Cmd + V</code> paste screenshots into an agent prompt.</li>
+<li><b>Faster Rendering, Input, and Shells</b>: Keystrokes appear right away while output streams, WebGPU draws sharper text with display-matched frame pacing and font-scaled trackpad scrolling, Zsh and Fish prompts avoid extra subprocesses while bringing Smart Tab and working-directory tracking to Fish, and lower-resolution external displays start at the right font size.</li>
+<li><b>Reliable Updates on macOS 27.3</b>: Restart to Update finishes replacing Kaku and refreshing shell integration before quitting the running app, so macOS Background Task Management can no longer interrupt the update and reopen the old version.</li>
+<li><b>Remote Web Terminal and CLI</b>: <code>kaku remote</code> connects over IPv6 direct WebRTC paths as well as IPv4 and aligns wide CJK characters in the browser, while <code>kaku config</code>, <code>kaku ai</code>, and <code>kaku doctor</code> validate configuration files and custom install locations cleanly.</li>
+</ol><h2>更新日志</h2><ol>
+<li><b>文件链接直达行号</b>：<code>Cmd + Click</code> 点击 <code>src/main.rs:42:10</code> 这类路径时，会在 Cursor、VS Code、Windsurf、Zed、Sublime Text、Xcode 和 JetBrains 系列编辑器中直接跳到对应行列，Vim、Neovim、Helix 会在新标签页中打开，未安装 VS Code 时则调用 Finder 里该类文件的默认编辑器定位到行。</li>
+<li><b>Kaku Assistant</b>：写入或修改文件前会先展示统一对比差异，<code>@file</code> 和 <code>@git</code> 可直接附带项目文件或当前 git 变更，对话按工作目录独立保存，多行草稿支持上下方向键移动、撤销以及中文输入法组词而不丢字。</li>
+<li><b>更稳妥的 <code>Cmd + Shift + E</code> 修复</b>：<code>Cmd + Shift + E</code> 对只读命令直接执行，凡是会改文件、构建、安装或持续运行的命令都只粘贴到命令行等你确认，自动报错修复也只发送当前失败命令自己的输出并自动遮蔽常见密钥。</li>
+<li><b>标签页深度支持编码助手</b>：标签栏新增识别 Aider、Goose、OpenCode、Crush 与 Amp，长时间工作的助手停下等待你处理时会亮起提醒圆点，<code>Shift + Enter</code> 会按助手支持的键盘协议换行，<code>Cmd + V</code> 可直接把剪贴板截图贴进助手输入框。</li>
+<li><b>渲染、输入与 Shell 提速</b>：大量输出滚动时敲击键盘也能即时回显，WebGPU 渲染文字更清晰并匹配屏幕刷新率与字号缩放触控板滚动，Zsh 与 Fish 提示符减少子进程开销并为 Fish 补齐智能 Tab 与目录同步，低分辨率外接主屏冷启动也会直接使用合适字号。</li>
+<li><b>macOS 27.3 自动更新修复</b>：重启更新会在退出当前应用前先完成新包替换与 shell 集成刷新，不再被 macOS 后台任务管理中途打断并反复回到旧版本。</li>
+<li><b>远程网页终端与命令行</b>：<code>kaku remote</code> 支持通过 IPv6 建立点对点直连并在浏览器中对齐中日韩宽字符，<code>kaku config</code>、<code>kaku ai</code> 与 <code>kaku doctor</code> 也补齐了配置文件校验与自定义安装路径识别。</li>
+</ol><p>Special thanks to @naivetoby for their contribution to this release.</p>]]></description>
+</item>
 <item>
 <title>V0.34.0 Daylight</title>
 <link>https://kaku.fun/changelog#v0.34.0</link>

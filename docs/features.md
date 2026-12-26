@@ -38,7 +38,7 @@ When the Simple Model and Deep Model differ, `Shift + Tab` switches between them
 
 History, Context and Model sit above the input for browsing saved conversations, attaching terminal context and switching models. With an empty input, Tab moves focus to these controls and to code actions, and Enter runs the focused one. During a reply, Esc or Stop ends it and keeps what has arrived, and Enter with a draft interrupts and sends it. Scrolling up keeps your place while text keeps coming, and Latest jumps back.
 
-Code blocks offer Copy. Finished single-line shell blocks also offer Insert, which pastes the command into the shell you came from without running it. A tool permission request opens a scrollable review of the full target and parameters, where Enter allows and Esc denies. If your next message is already typed, Enter leaves the request open and Ctrl + Y allows it.
+Code blocks offer Copy. Finished single-line shell blocks also offer Insert, which pastes the command into the shell you came from without running it. Type `@file` or `@git` to attach project files or current git changes, and conversations stay scoped to each working directory. A tool permission request opens a scrollable review of the full target and parameters (with a unified diff for file edits), where Enter allows and Esc denies. If your next message is already typed, Enter leaves the request open and Ctrl + Y allows it.
 
 In a shell, `k` and `kaku chat` pick up the same conversations:
 
@@ -51,7 +51,7 @@ The shell version is simpler than the panel. It streams plain text and supports 
 
 **Error recovery**
 
-When a command exits with a non-zero status, Kaku Assistant sends the command, exit code, working directory, and git branch to the model and shows a suggested fix inline. Press `Cmd + Shift + E` to run it. Dangerous commands such as `rm -rf` or `git reset --hard` are only pasted, so you review them before pressing Return.
+When a command exits with a non-zero status, Kaku Assistant sends the command, exit code, working directory, git branch, and only that command's own output (with common keys and tokens masked) to the model and shows a suggested fix inline. Press `Cmd + Shift + E` to apply it: read-only fixes run right away, while anything that changes files, builds, installs, or keeps running is pasted for you to review before pressing Return.
 
 It stays quiet unless it has a concrete, safe command to suggest: it skips `Ctrl+C` or signal exits, help flags, bare CLI usage calls, local shell scripts, exit-1 queries (`grep`, `rg`, `diff`, `test`, `which`), build/test/lint runs (`cargo test`, `pytest`, `npm test`, `tsc`), expected git workflow states (`pull`, `merge`, `rebase`, `commit`), interactive or remote sessions (`ssh`, `vim`, `man`, `fzf`), and non-shell foreground processes.
 
@@ -103,7 +103,7 @@ Kaku ships a minimal AppleScript dictionary, so it shows up in Script Editor and
 ```applescript
 tell application "Kaku"
   get name        -- "Kaku"
-  get version     -- e.g. "0.34.0"
+  get version     -- e.g. "0.35.0"
   get frontmost   -- true / false
   quit            -- optional `saving ask|yes|no`
 end tell

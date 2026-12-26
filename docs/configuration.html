@@ -230,8 +230,8 @@ config.selection_wheel_scroll_behavior = <span class="tok-s">"Ignore"</span></co
           <pre><code class="language-lua">config.send_composed_key_when_left_alt_is_pressed = <span class="tok-b">false</span>  <span class="tok-c">-- default: left = Meta</span>
 config.send_composed_key_when_right_alt_is_pressed = <span class="tok-b">true</span>  <span class="tok-c">-- default: right = Compose</span></code></pre>
           <p><strong>Kitty keyboard protocol</strong></p>
-          <p>To enable full key event reporting for Neovim and Herdr (fixing Escape, forward Delete, and swapped keys):</p>
-          <pre><code class="language-lua">config.enable_kitty_keyboard = <span class="tok-b">true</span></code></pre>
+          <p>On by default so Neovim, Helix, and coding agents receive full key event reporting (including Escape, forward Delete, and protocol-aware <code>Shift + Enter</code>). To turn it off:</p>
+          <pre><code class="language-lua">config.enable_kitty_keyboard = <span class="tok-b">false</span></code></pre>
           <p><strong>Close confirmation</strong></p>
           <p>Kaku can ask before closing a window, tab, or pane that still has work running. Each option takes <code>NeverPrompt</code>, <code>SmartPrompt</code>, or <code>AlwaysPrompt</code>, and the bundled config sets all three to <code>SmartPrompt</code>:</p>
           <pre><code class="language-lua">config.window_close_confirmation = <span class="tok-s">"SmartPrompt"</span>  <span class="tok-c">-- bundled default</span>

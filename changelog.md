@@ -2,6 +2,22 @@
 
 Stable Kaku releases, newest first. Nightly builds stay on GitHub. Subscribe with [RSS](https://kaku.fun/feed.xml).
 
+## V0.35.0 Focus 2026-12-26
+
+1. **Open File Links at the Line**: `Cmd + Click` on a path such as `src/main.rs:42:10` opens at that line and column in Cursor, VS Code, Windsurf, Zed, Sublime Text, Xcode, and JetBrains IDEs, opens Vim, Neovim, and Helix in a new tab, and falls back to the file's default Finder editor when VS Code is not installed.
+2. **Kaku Assistant**: File writes and patches show a unified diff before you approve them, `@file` and `@git` attach project files or current git changes, conversations stay scoped to each working directory, and multi-line drafts support Up and Down movement, undo, and Chinese input methods without losing text.
+3. **Safer `Cmd + Shift + E` Fixes**: `Cmd + Shift + E` runs read-only commands right away and pastes anything that edits files, builds, installs, or keeps running for you to review first, while automatic error fixes send only the failed command's own output with keys and tokens masked.
+4. **Coding Agents in Tabs**: Tabs recognize Aider, Goose, OpenCode, Crush, and Amp alongside existing agents, show an attention dot when a long-running agent stops printing and waits for you, pass `Shift + Enter` through the agent's keyboard protocol, and let `Cmd + V` paste screenshots into an agent prompt.
+5. **Faster Rendering, Input, and Shells**: Keystrokes appear right away while output streams, WebGPU draws sharper text with display-matched frame pacing and font-scaled trackpad scrolling, Zsh and Fish prompts avoid extra subprocesses while bringing Smart Tab and working-directory tracking to Fish, and lower-resolution external displays start at the right font size.
+6. **Reliable Updates on macOS 27.3**: Restart to Update finishes replacing Kaku and refreshing shell integration before quitting the running app, so macOS Background Task Management can no longer interrupt the update and reopen the old version.
+7. **Remote Web Terminal and CLI**: `kaku remote` connects over IPv6 direct WebRTC paths as well as IPv4 and aligns wide CJK characters in the browser, while `kaku config`, `kaku ai`, and `kaku doctor` validate configuration files and custom install locations cleanly.
+
+[GitHub](https://github.com/tw93/Kaku/releases/tag/V0.35.0) · [DMG](https://github.com/tw93/Kaku/releases/download/V0.35.0/Kaku.dmg)
+
+Special thanks to @naivetoby for their contribution to this release.
+
+---
+
 ## V0.34.0 Daylight 2026-12-25
 
 1. **Pure White Theme**: `Pure White` joins the built-in themes in `kaku config`, a plain white background with the light palette.

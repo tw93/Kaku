@@ -37,7 +37,7 @@ Why Claude Code and Codex stay silent in most other terminals, and which setting
 
 ```lua
 config.file_link_editor = "zed"
--- config.file_link_editor = "cursor --goto"
+-- config.file_link_editor = "cursor"
 ```
 
 How other terminals handle multi-line prompts, notifications and clickable paths for Claude Code is compared in [the best terminal for Claude Code](https://kaku.fun/blog/best-terminal-for-claude-code).

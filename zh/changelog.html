@@ -21,8 +21,8 @@
   <link rel="alternate" type="text/markdown" href="https://kaku.fun/zh/changelog.md">
   <link rel="alternate" hreflang="en" href="https://kaku.fun/changelog">
   <link rel="alternate" hreflang="x-default" href="https://kaku.fun/changelog">
-  <link rel="preload" as="font" type="font/woff2" href="/fonts/kaku-serif-sc-regular.woff2?v=9bd9d25439ba" crossorigin fetchpriority="high">
-  <link rel="preload" as="font" type="font/woff2" href="/fonts/kaku-serif-sc-semibold.woff2?v=efa832c8bc41" crossorigin fetchpriority="high">
+  <link rel="preload" as="font" type="font/woff2" href="/fonts/kaku-serif-sc-regular.woff2?v=4750adbff94b" crossorigin fetchpriority="high">
+  <link rel="preload" as="font" type="font/woff2" href="/fonts/kaku-serif-sc-semibold.woff2?v=670a9cf0f3e3" crossorigin fetchpriority="high">
   <link rel="stylesheet" href="/styles.css">
   <script type="application/ld+json">
 {
@@ -82,6 +82,19 @@
   <nav class="site-nav" aria-label="主导航"><div class="wide nav-inner"><a class="brand" href="/zh"><strong>Kaku</strong></a><div class="nav-links"><a href="/zh/docs">文档</a><a href="/zh/compare">对比</a><a href="/zh/changelog" aria-current="page">更新日志</a><a href="/zh/blog">博客</a></div><div class="nav-actions"><details class="lang-switch"><summary class="lang-trigger" aria-label="切换语言"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.6 3.8 9s-1.3 6.4-3.8 9c-2.5-2.6-3.8-5.6-3.8-9S9.5 5.6 12 3z"/></svg><span class="lang-current-code" aria-hidden="true">中</span><span class="lang-current-name">简体中文</span></summary><div class="lang-menu"><a class="lang-option" aria-current="page" href="/zh/changelog" hreflang="zh-CN">简体中文</a><a class="lang-option" href="/changelog" hreflang="en">English</a></div></details><script src="/navigation.js" defer></script><a class="nav-icon" href="https://github.com/tw93/Kaku" target="_blank" rel="noopener noreferrer" aria-label="GitHub"><svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0016 8c0-4.42-3.58-8-8-8z"/></svg></a><a class="nav-icon" href="https://x.com/HiTw93" target="_blank" rel="noopener noreferrer" aria-label="X"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/></svg></a></div></div></nav>
   <main id="main-content"><header class="page-hero"><div class="wide"><h1>更新日志</h1><p>Kaku 正式版更新，从新到旧。Nightly 仍在 GitHub，可以用 <a href="/feed.xml">RSS</a> 订阅。</p></div></header>
 <section class="section"><div class="wide"><div class="release-doc">
+<h2 id="v0.35.0">V0.35.0 Focus <span class="release-date">2026-12-26</span></h2>
+<ol>
+<li><b>文件链接直达行号</b>：<code>Cmd + Click</code> 点击 <code>src/main.rs:42:10</code> 这类路径时，会在 Cursor、VS Code、Windsurf、Zed、Sublime Text、Xcode 和 JetBrains 系列编辑器中直接跳到对应行列，Vim、Neovim、Helix 会在新标签页中打开，未安装 VS Code 时则调用 Finder 里该类文件的默认编辑器定位到行。</li>
+<li><b>Kaku Assistant</b>：写入或修改文件前会先展示统一对比差异，<code>@file</code> 和 <code>@git</code> 可直接附带项目文件或当前 git 变更，对话按工作目录独立保存，多行草稿支持上下方向键移动、撤销以及中文输入法组词而不丢字。</li>
+<li><b>更稳妥的 <code>Cmd + Shift + E</code> 修复</b>：<code>Cmd + Shift + E</code> 对只读命令直接执行，凡是会改文件、构建、安装或持续运行的命令都只粘贴到命令行等你确认，自动报错修复也只发送当前失败命令自己的输出并自动遮蔽常见密钥。</li>
+<li><b>标签页深度支持编码助手</b>：标签栏新增识别 Aider、Goose、OpenCode、Crush 与 Amp，长时间工作的助手停下等待你处理时会亮起提醒圆点，<code>Shift + Enter</code> 会按助手支持的键盘协议换行，<code>Cmd + V</code> 可直接把剪贴板截图贴进助手输入框。</li>
+<li><b>渲染、输入与 Shell 提速</b>：大量输出滚动时敲击键盘也能即时回显，WebGPU 渲染文字更清晰并匹配屏幕刷新率与字号缩放触控板滚动，Zsh 与 Fish 提示符减少子进程开销并为 Fish 补齐智能 Tab 与目录同步，低分辨率外接主屏冷启动也会直接使用合适字号。</li>
+<li><b>macOS 27.3 自动更新修复</b>：重启更新会在退出当前应用前先完成新包替换与 shell 集成刷新，不再被 macOS 后台任务管理中途打断并反复回到旧版本。</li>
+<li><b>远程网页终端与命令行</b>：<code>kaku remote</code> 支持通过 IPv6 建立点对点直连并在浏览器中对齐中日韩宽字符，<code>kaku config</code>、<code>kaku ai</code> 与 <code>kaku doctor</code> 也补齐了配置文件校验与自定义安装路径识别。</li>
+</ol>
+<p class="release-more"><a href="https://github.com/tw93/Kaku/releases/tag/V0.35.0">GitHub</a> · <a href="https://github.com/tw93/Kaku/releases/download/V0.35.0/Kaku.dmg">DMG</a></p>
+<p class="release-more">Special thanks to @naivetoby for their contribution to this release.</p>
+<hr>
 <h2 id="v0.34.0">V0.34.0 Daylight <span class="release-date">2026-12-25</span></h2>
 <ol>
 <li><b>Pure White 主题</b>：<code>kaku config</code> 的内置主题里新增 <code>Pure White</code>，纯白背景配浅色色板。</li>

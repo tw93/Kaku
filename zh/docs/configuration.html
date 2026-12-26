@@ -22,8 +22,8 @@
   <link rel="alternate" hreflang="zh-CN" href="https://kaku.fun/zh/docs/configuration">
   <link rel="alternate" hreflang="zh-Hans" href="https://kaku.fun/zh/docs/configuration">
   <link rel="alternate" hreflang="x-default" href="https://kaku.fun/docs/configuration">
-  <link rel="preload" as="font" type="font/woff2" href="/fonts/kaku-serif-sc-regular.woff2?v=9bd9d25439ba" crossorigin fetchpriority="high">
-  <link rel="preload" as="font" type="font/woff2" href="/fonts/kaku-serif-sc-semibold.woff2?v=efa832c8bc41" crossorigin fetchpriority="high">
+  <link rel="preload" as="font" type="font/woff2" href="/fonts/kaku-serif-sc-regular.woff2?v=4750adbff94b" crossorigin fetchpriority="high">
+  <link rel="preload" as="font" type="font/woff2" href="/fonts/kaku-serif-sc-semibold.woff2?v=670a9cf0f3e3" crossorigin fetchpriority="high">
   <link rel="stylesheet" href="/styles.css">
   <script type="application/ld+json">
   {
@@ -232,8 +232,8 @@ config.selection_wheel_scroll_behavior = <span class="tok-s">"Ignore"</span></co
           <pre><code class="language-lua">config.send_composed_key_when_left_alt_is_pressed = <span class="tok-b">false</span>  <span class="tok-c">-- default: left = Meta</span>
 config.send_composed_key_when_right_alt_is_pressed = <span class="tok-b">true</span>  <span class="tok-c">-- default: right = Compose</span></code></pre>
           <p><strong>Kitty 键盘协议</strong></p>
-          <p>开启后，Neovim 和 Herdr 里的 Esc 与向前删除键可正常识别，交换 Backspace 与 Delete 的设置也会生效：</p>
-          <pre><code class="language-lua">config.enable_kitty_keyboard = <span class="tok-b">true</span></code></pre>
+          <p>默认开启，Neovim、Helix 和编码助手可直接收到完整按键事件（包括 Esc、向前删除键以及遵循协议的 <code>Shift + Enter</code>）。如需关闭：</p>
+          <pre><code class="language-lua">config.enable_kitty_keyboard = <span class="tok-b">false</span></code></pre>
           <p><strong>关闭确认</strong></p>
           <p>在关闭仍有任务运行的窗口、标签或分屏时，Kaku 支持弹窗确认。每项均可配置为 <code>NeverPrompt</code>、<code>SmartPrompt</code> 或 <code>AlwaysPrompt</code>，内置默认均为 <code>SmartPrompt</code>：</p>
           <pre><code class="language-lua">config.window_close_confirmation = <span class="tok-s">"SmartPrompt"</span>  <span class="tok-c">-- bundled default</span>

@@ -257,10 +257,10 @@ config.send_composed_key_when_right_alt_is_pressed = true  -- default: right = C
 
 **Kitty 键盘协议**
 
-开启后，Neovim 和 Herdr 里的 Esc 与向前删除键可正常识别，交换 Backspace 与 Delete 的设置也会生效：
+默认开启，Neovim、Helix 和编码助手可直接收到完整按键事件（包括 Esc、向前删除键以及遵循协议的 `Shift + Enter`）。如需关闭：
 
 ```lua
-config.enable_kitty_keyboard = true
+config.enable_kitty_keyboard = false
 ```
 
 **关闭确认**

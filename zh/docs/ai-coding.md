@@ -37,7 +37,7 @@ notification_method = "osc9"
 
 ```lua
 config.file_link_editor = "zed"
--- config.file_link_editor = "cursor --goto"
+-- config.file_link_editor = "cursor"
 ```
 
 别的终端在 Claude Code 里换行、通知和点开路径做得怎么样，[Claude Code 用什么终端最好](https://kaku.fun/zh/blog/best-terminal-for-claude-code)那篇做了对比。
