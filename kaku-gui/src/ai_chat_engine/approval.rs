@@ -47,17 +47,49 @@ pub fn approval_summary_in_cwd(
             s("command"),
             directory_note(args, cwd, start_cwd)
         )),
-        "fs_write" => Some(format!(
-            "write file: {}\n\nContent:\n{}",
-            target("path"),
-            approval_text(&args["content"])
-        )),
-        "fs_patch" => Some(format!(
-            "patch file: {}\n\nBefore:\n{}\n\nAfter:\n{}",
-            target("path"),
-            approval_text(&args["old_text"]),
-            approval_text(&args["new_text"])
-        )),
+        "fs_write" => {
+            let raw_path = args["path"].as_str().unwrap_or("");
+            let content = approval_text(&args["content"]);
+            let existing = if !raw_path.is_empty() {
+                paths::resolve(raw_path, cwd).ok().and_then(|p| {
+                    let meta = std::fs::metadata(&p).ok()?;
+                    if meta.is_file() && meta.len() <= 256 * 1024 {
+                        std::fs::read_to_string(&p).ok()
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+            if let Some(before_raw) = existing {
+                let before = before_raw
+                    .split('\n')
+                    .map(sanitize_for_prompt)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                Some(format!(
+                    "write file: {}\n\nDiff:\n{}",
+                    target("path"),
+                    unified_diff_preview(&before, &content)
+                ))
+            } else {
+                Some(format!(
+                    "write file: {}\n\nContent:\n{}",
+                    target("path"),
+                    content
+                ))
+            }
+        }
+        "fs_patch" => {
+            let before = approval_text(&args["old_text"]);
+            let after = approval_text(&args["new_text"]);
+            Some(format!(
+                "patch file: {}\n\nDiff:\n{}",
+                target("path"),
+                unified_diff_preview(&before, &after)
+            ))
+        }
         "fs_mkdir" => Some(format!("mkdir: {}", target("path"))),
         "fs_delete" => Some(format!("delete: {}", target("path"))),
         "http_request" => http_request_approval_summary(args),
@@ -88,6 +120,162 @@ fn approval_text(value: &serde_json::Value) -> String {
         .map(sanitize_for_prompt)
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Compact line-level unified diff for file write / patch approvals.
+/// Both inputs are already control-escaped by `approval_text` / `sanitize_for_prompt`.
+fn unified_diff_preview(before: &str, after: &str) -> String {
+    const MAX_LCS_LINES: usize = 300;
+    const CONTEXT: usize = 2;
+
+    let a: Vec<&str> = before.split('\n').collect();
+    let b: Vec<&str> = after.split('\n').collect();
+
+    if a == b {
+        return "(no changes)".to_string();
+    }
+
+    if a.len() > MAX_LCS_LINES || b.len() > MAX_LCS_LINES {
+        let mut out = String::new();
+        out.push_str(&format!("@@ -1,{} +1,{} @@\n", a.len(), b.len()));
+        for line in a.iter().take(60) {
+            out.push('-');
+            out.push_str(line);
+            out.push('\n');
+        }
+        if a.len() > 60 {
+            out.push_str(&format!("... ({} more removed lines)\n", a.len() - 60));
+        }
+        for line in b.iter().take(60) {
+            out.push('+');
+            out.push_str(line);
+            out.push('\n');
+        }
+        if b.len() > 60 {
+            out.push_str(&format!("... ({} more added lines)\n", b.len() - 60));
+        }
+        return out.trim_end_matches('\n').to_string();
+    }
+
+    let n = a.len();
+    let m = b.len();
+    let mut dp = vec![vec![0u16; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if a[i] == b[j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Op<'a> {
+        Same(&'a str),
+        Del(&'a str),
+        Add(&'a str),
+    }
+    let mut ops = Vec::with_capacity(n + m);
+    let (mut i, mut j) = (0, 0);
+    while i < n && j < m {
+        if a[i] == b[j] {
+            ops.push(Op::Same(a[i]));
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            ops.push(Op::Del(a[i]));
+            i += 1;
+        } else {
+            ops.push(Op::Add(b[j]));
+            j += 1;
+        }
+    }
+    while i < n {
+        ops.push(Op::Del(a[i]));
+        i += 1;
+    }
+    while j < m {
+        ops.push(Op::Add(b[j]));
+        j += 1;
+    }
+
+    let changed: Vec<usize> = ops
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, op)| (!matches!(op, Op::Same(_))).then_some(idx))
+        .collect();
+    if changed.is_empty() {
+        return "(no changes)".to_string();
+    }
+
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for idx in changed {
+        let start = idx.saturating_sub(CONTEXT);
+        let end = (idx + CONTEXT + 1).min(ops.len());
+        if let Some(last) = ranges.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        ranges.push((start, end));
+    }
+
+    let mut out = String::new();
+    for (r_idx, (start, end)) in ranges.iter().enumerate() {
+        if r_idx > 0 {
+            out.push('\n');
+        }
+        let mut old_line = 1usize;
+        let mut new_line = 1usize;
+        for op in &ops[..*start] {
+            match op {
+                Op::Same(_) => {
+                    old_line += 1;
+                    new_line += 1;
+                }
+                Op::Del(_) => old_line += 1,
+                Op::Add(_) => new_line += 1,
+            }
+        }
+        let mut old_count = 0usize;
+        let mut new_count = 0usize;
+        for op in &ops[*start..*end] {
+            match op {
+                Op::Same(_) => {
+                    old_count += 1;
+                    new_count += 1;
+                }
+                Op::Del(_) => old_count += 1,
+                Op::Add(_) => new_count += 1,
+            }
+        }
+        out.push_str(&format!(
+            "@@ -{},{} +{},{} @@\n",
+            old_line, old_count, new_line, new_count
+        ));
+        for op in &ops[*start..*end] {
+            match op {
+                Op::Same(s) => {
+                    out.push(' ');
+                    out.push_str(s);
+                    out.push('\n');
+                }
+                Op::Del(s) => {
+                    out.push('-');
+                    out.push_str(s);
+                    out.push('\n');
+                }
+                Op::Add(s) => {
+                    out.push('+');
+                    out.push_str(s);
+                    out.push('\n');
+                }
+            }
+        }
+    }
+    out.trim_end_matches('\n').to_string()
 }
 
 /// Escape controls without shortening the target under review.
@@ -2059,7 +2247,7 @@ mod tests {
     fn file_previews_keep_real_line_breaks() {
         let write = approval_summary(
             "fs_write",
-            &serde_json::json!({"path":"test.txt","content":"first\nsecond\n"}),
+            &serde_json::json!({"path":"nonexistent_preview_test.txt","content":"first\nsecond\n"}),
         )
         .unwrap();
         assert!(write.contains("Content:\nfirst\nsecond\n"));
@@ -2068,6 +2256,26 @@ mod tests {
             &serde_json::json!({"path":"test.txt","old_text":"old\nline","new_text":"new\nline"}),
         )
         .unwrap();
-        assert!(patch.contains("Before:\nold\nline\n\nAfter:\nnew\nline"));
+        assert!(patch.contains("Diff:\n@@ -1,2 +1,2 @@\n-old\n+new\n line"));
+    }
+
+    #[test]
+    fn fs_write_shows_unified_diff_when_overwriting_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("demo.rs");
+        std::fs::write(&file, "fn main() {\n    println!(\"old\");\n}\n").unwrap();
+        let summary = approval_summary_in_cwd(
+            "fs_write",
+            &serde_json::json!({
+                "path": "demo.rs",
+                "content": "fn main() {\n    println!(\"new\");\n}\n"
+            }),
+            dir.path().to_str().unwrap(),
+            dir.path().to_str().unwrap(),
+        )
+        .unwrap();
+        assert!(summary.contains("Diff:\n@@"));
+        assert!(summary.contains("-    println!(\"old\");"));
+        assert!(summary.contains("+    println!(\"new\");"));
     }
 }

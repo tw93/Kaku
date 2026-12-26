@@ -11,6 +11,8 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 const PROXY_ENV_VARS: &[&str] = &[
     "https_proxy",
@@ -21,6 +23,44 @@ const PROXY_ENV_VARS: &[&str] = &[
     "all_proxy",
 ];
 
+const SCUTIL_CACHE_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Clone)]
+struct ScutilProxySnapshot {
+    fetched_at: Instant,
+    proxy: Option<String>,
+    exceptions: Vec<String>,
+}
+
+fn scutil_proxy_snapshot() -> ScutilProxySnapshot {
+    static CACHE: OnceLock<Mutex<Option<ScutilProxySnapshot>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some(snap) = guard.as_ref() {
+            if snap.fetched_at.elapsed() < SCUTIL_CACHE_TTL {
+                return snap.clone();
+            }
+        }
+    }
+
+    let (proxy, exceptions) = match Command::new("/usr/sbin/scutil").arg("--proxy").output() {
+        Ok(out) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            (parse_scutil_proxy(&text), parse_scutil_exceptions(&text))
+        }
+        _ => (None, Vec::new()),
+    };
+    let snap = ScutilProxySnapshot {
+        fetched_at: Instant::now(),
+        proxy,
+        exceptions,
+    };
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(snap.clone());
+    }
+    snap
+}
+
 /// Detect the system proxy.
 ///
 /// Returns `None` when any proxy env var is already set (curl picks it up
@@ -29,17 +69,7 @@ pub fn detect_system_proxy() -> Option<String> {
     if PROXY_ENV_VARS.iter().any(|v| std::env::var(v).is_ok()) {
         return None;
     }
-
-    let out = Command::new("/usr/sbin/scutil")
-        .arg("--proxy")
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-
-    let text = String::from_utf8_lossy(&out.stdout);
-    parse_scutil_proxy(&text)
+    scutil_proxy_snapshot().proxy
 }
 
 /// Parse `scutil --proxy` output and return the preferred proxy URL
@@ -100,11 +130,7 @@ fn is_valid_host(s: &str) -> bool {
 /// (partial CIDR masks like `169.254/16` are expanded to `169.254.0.0/16`).
 /// Returns an empty vec on non-macOS or when no exceptions are configured.
 pub fn system_proxy_exceptions() -> Vec<String> {
-    let out = match Command::new("/usr/sbin/scutil").arg("--proxy").output() {
-        Ok(o) if o.status.success() => o,
-        _ => return Vec::new(),
-    };
-    parse_scutil_exceptions(&String::from_utf8_lossy(&out.stdout))
+    scutil_proxy_snapshot().exceptions
 }
 
 /// Parse the `ExceptionsList` array out of `scutil --proxy` output and

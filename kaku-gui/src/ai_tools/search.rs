@@ -554,6 +554,38 @@ fn symbol_rg_args(
     args
 }
 
+/// Resolve the `rg` binary including common macOS Homebrew / Cargo locations
+/// so Dock-launched Kaku (which inherits launchd's minimal PATH) finds `rg`.
+fn resolve_rg_binary() -> Option<&'static std::path::Path> {
+    static RG_BIN: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    RG_BIN
+        .get_or_init(|| {
+            let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+            if let Ok(path_env) = std::env::var("PATH") {
+                for dir in std::env::split_paths(&path_env) {
+                    candidates.push(dir.join("rg"));
+                }
+            }
+            for extra in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
+                candidates.push(std::path::PathBuf::from(extra).join("rg"));
+            }
+            if let Ok(home) = std::env::var("HOME") {
+                candidates.push(std::path::PathBuf::from(&home).join(".cargo/bin/rg"));
+                candidates.push(std::path::PathBuf::from(&home).join(".local/bin/rg"));
+            }
+            candidates.into_iter().find(|candidate| {
+                candidate.is_file()
+                    && std::process::Command::new(candidate)
+                        .arg("--version")
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                        .is_ok_and(|s| s.success())
+            })
+        })
+        .as_deref()
+}
+
 pub(super) fn exec_symbol_search(
     query: &str,
     kind: &str,
@@ -598,16 +630,7 @@ pub(super) fn exec_symbol_search(
     };
     let combined = patterns.join("|");
 
-    static HAS_RG: OnceLock<bool> = OnceLock::new();
-    let rg = *HAS_RG.get_or_init(|| {
-        std::process::Command::new("rg")
-            .arg("--version")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok()
-    });
-    if !rg {
+    let Some(rg_bin) = resolve_rg_binary() else {
         let mut fallback = fallback_regex_search(
             &combined,
             &resolved_path,
@@ -645,9 +668,9 @@ pub(super) fn exec_symbol_search(
             ));
         }
         return Ok(out);
-    }
+    };
 
-    let mut cmd = std::process::Command::new("rg");
+    let mut cmd = std::process::Command::new(rg_bin);
     cmd.args(symbol_rg_args(
         &combined,
         &abs_path,
@@ -741,20 +764,11 @@ pub(super) fn exec_grep_search(
     cwd: &str,
     cancel: &Arc<AtomicBool>,
 ) -> Result<String> {
-    static HAS_RG: OnceLock<bool> = OnceLock::new();
-    let rg = *HAS_RG.get_or_init(|| {
-        std::process::Command::new("rg")
-            .arg("--version")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok()
-    });
     let resolved_path = super::paths::resolve_checked_path(search_path, cwd)?;
     let sensitive_globs = super::paths::sensitive_search_globs(&resolved_path);
     let abs_path = resolved_path.to_string_lossy().into_owned();
 
-    if !rg {
+    let Some(rg_bin) = resolve_rg_binary() else {
         let fallback = fallback_regex_search(
             pattern,
             &resolved_path,
@@ -790,9 +804,9 @@ pub(super) fn exec_grep_search(
             ));
         }
         return Ok(out);
-    }
+    };
 
-    let mut cmd = std::process::Command::new("rg");
+    let mut cmd = std::process::Command::new(rg_bin);
     cmd.args(grep_rg_args(
         pattern,
         &abs_path,

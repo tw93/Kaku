@@ -625,6 +625,23 @@ pub fn run_agent(
                 }
             }
 
+            if tc.name == "fs_patch" {
+                if let Err(error) = crate::ai_tools::validate_fs_patch(&args, &cwd) {
+                    let err = error.to_string();
+                    let _ = tx.send(StreamMsg::ToolFailed { error: err.clone() });
+                    record_tool_result(
+                        &mut messages,
+                        &mut responses_state,
+                        responses_mode,
+                        round,
+                        tc.id.clone(),
+                        tc.name.clone(),
+                        format!("Error: {}", err),
+                    );
+                    continue;
+                }
+            }
+
             let args_preview = args
                 .get("query")
                 .or_else(|| args.get("path"))

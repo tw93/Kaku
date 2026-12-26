@@ -307,6 +307,11 @@ pub(crate) const ATTACHMENT_CWD: AttachmentOption = AttachmentOption {
     label: "@cwd",
     description: "folder summary",
 };
+pub(crate) const ATTACHMENT_GIT: AttachmentOption = AttachmentOption {
+    kind: "git",
+    label: "@git",
+    description: "git status & diff",
+};
 pub(crate) const ATTACHMENT_TAB: AttachmentOption = AttachmentOption {
     kind: "tab",
     label: "@tab",

@@ -88,6 +88,7 @@ fn model_cache_key(base_url: &str, auth_type: &str) -> String {
 pub(super) fn attachment_option_by_label(label: &str) -> Option<AttachmentOption> {
     match label {
         "@cwd" => Some(ATTACHMENT_CWD),
+        "@git" => Some(ATTACHMENT_GIT),
         "@tab" => Some(ATTACHMENT_TAB),
         "@selection" => Some(ATTACHMENT_SELECTION),
         _ => None,
@@ -155,6 +156,7 @@ pub(super) fn resolve_input_attachments(
 ) -> Result<(String, Vec<MessageAttachment>), String> {
     let mut cleaned = String::with_capacity(text.len());
     let mut requested: Vec<AttachmentOption> = Vec::new();
+    let mut file_mentions: Vec<(String, PathBuf)> = Vec::new();
     let mut rest = text;
 
     // Cut only the attachment tokens: the rest may be pasted code or logs whose
@@ -177,12 +179,24 @@ pub(super) fn resolve_input_attachments(
             } else if cleaned.ends_with(' ') {
                 cleaned.pop();
             }
+        } else if let Some((label, resolved)) = resolve_file_mention(token, context) {
+            if !file_mentions
+                .iter()
+                .any(|(_, existing)| existing == &resolved)
+            {
+                file_mentions.push((label, resolved));
+            }
+            if let Some(after) = rest.strip_prefix(' ') {
+                rest = after;
+            } else if cleaned.ends_with(' ') {
+                cleaned.pop();
+            }
         } else {
             cleaned.push_str(token);
         }
     }
 
-    if requested.is_empty() {
+    if requested.is_empty() && file_mentions.is_empty() {
         return Ok((text.to_string(), Vec::new()));
     }
     let cleaned = trim_message(&cleaned).to_string();
@@ -194,8 +208,130 @@ pub(super) fn resolve_input_attachments(
     for option in requested {
         attachments.push(build_attachment(option, context)?);
     }
+    for (label, path) in file_mentions {
+        attachments.push(build_file_attachment(&label, &path)?);
+    }
 
     Ok((cleaned, attachments))
+}
+
+/// Resolve an `@path/to/file` mention against the local pane `cwd`, enforcing
+/// the same sensitive-path and cwd-containment checks as `fs_read`. Unknown
+/// tokens (like `@alice`) return `None` so they stay literal text.
+fn resolve_file_mention(token: &str, context: &TerminalContext) -> Option<(String, PathBuf)> {
+    if context.remote_host.is_some() {
+        return None;
+    }
+    let raw = token.strip_prefix('@')?;
+    if raw.is_empty() || raw.contains('@') {
+        return None;
+    }
+    let cwd = context.cwd.trim();
+    if cwd.is_empty() {
+        return None;
+    }
+    let resolved = crate::ai_tools::resolve_checked_path(raw, cwd).ok()?;
+    if !resolved.is_file() || crate::ai_tools::requires_read_approval(&resolved) {
+        return None;
+    }
+    Some((token.to_string(), resolved))
+}
+
+fn build_file_attachment(label: &str, path: &Path) -> Result<MessageAttachment, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("`{label}` failed to read `{}`: {e}", path.display()))?;
+    let mut numbered = String::with_capacity(raw.len().min(16 * 1024));
+    for (idx, line) in raw.lines().enumerate() {
+        numbered.push_str(&format!("{} | {}\n", idx + 1, line));
+        if numbered.len() > 16 * 1024 {
+            break;
+        }
+    }
+    let payload = truncate_attachment_text(&format!(
+        "File attachment `{}` ({}).\nTreat this as read-only context.\n\n{}",
+        label,
+        path.display(),
+        numbered
+    ));
+    Ok(MessageAttachment::new("file", label, payload))
+}
+
+fn build_git_attachment(context: &TerminalContext) -> Result<MessageAttachment, String> {
+    let cwd = context.cwd.trim();
+    if let Some(host) = &context.remote_host {
+        return Err(format!(
+            "`@git` is unavailable because `{}` is on the remote host `{}`.",
+            cwd, host
+        ));
+    }
+    if cwd.is_empty() {
+        return Err(
+            "`@git` is unavailable because the pane working directory is unknown.".to_string(),
+        );
+    }
+    let path = PathBuf::from(cwd);
+    if !path.is_dir() {
+        return Err(format!(
+            "`@git` is unavailable because `{}` is not a readable directory.",
+            cwd
+        ));
+    }
+    let status = git_status_summary(&path).ok_or_else(|| {
+        format!(
+            "`@git` is unavailable because `{}` is not a git repository.",
+            cwd
+        )
+    })?;
+    let diff_stat = Command::new("git")
+        .args(["diff", "--stat"])
+        .current_dir(&path)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let diff_body = Command::new("git")
+        .args(["diff", "--no-color"])
+        .current_dir(&path)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let staged_diff = Command::new("git")
+        .args(["diff", "--cached", "--no-color"])
+        .current_dir(&path)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+
+    let mut payload = format!(
+        "Git context for {}.\nTreat this as read-only context.\n\nStatus:\n{}\n",
+        path.display(),
+        status.trim_end()
+    );
+    if !diff_stat.trim().is_empty() {
+        payload.push_str("\nDiff stat:\n");
+        payload.push_str(diff_stat.trim_end());
+        payload.push('\n');
+    }
+    if !staged_diff.trim().is_empty() {
+        payload.push_str("\nStaged diff:\n");
+        payload.push_str(staged_diff.trim_end());
+        payload.push('\n');
+    }
+    if !diff_body.trim().is_empty() {
+        payload.push_str("\nUnstaged diff:\n");
+        payload.push_str(diff_body.trim_end());
+        payload.push('\n');
+    }
+    Ok(MessageAttachment::new(
+        ATTACHMENT_GIT.kind,
+        ATTACHMENT_GIT.label,
+        truncate_attachment_text(&payload),
+    ))
 }
 
 fn build_attachment(
@@ -204,6 +340,7 @@ fn build_attachment(
 ) -> Result<MessageAttachment, String> {
     match option.kind {
         "cwd" => build_cwd_attachment(context),
+        "git" => build_git_attachment(context),
         "tab" => build_snapshot_attachment(
             option.kind,
             option.label,
@@ -1048,7 +1185,7 @@ impl App {
     }
 
     pub(crate) fn available_attachment_options(&self) -> Vec<AttachmentOption> {
-        let mut options = vec![ATTACHMENT_CWD, ATTACHMENT_TAB];
+        let mut options = vec![ATTACHMENT_CWD, ATTACHMENT_GIT, ATTACHMENT_TAB];
         if !self.context.selected_text.trim().is_empty() {
             options.push(ATTACHMENT_SELECTION);
         }

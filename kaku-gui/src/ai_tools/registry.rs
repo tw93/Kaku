@@ -64,13 +64,13 @@ pub fn all_tools(config: &AssistantConfig) -> Vec<ToolDef> {
         },
         ToolDef {
             name: "fs_patch",
-            description: Cow::Borrowed("Replace the first occurrence of `old_text` with `new_text` in a file. \
-                          Fails if old_text is not found."),
+            description: Cow::Borrowed("Replace a unique occurrence of `old_text` with `new_text` in a file. \
+                          Fails if old_text is not found or matches more than once (include surrounding context)."),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "path":     { "type": "string" },
-                    "old_text": { "type": "string", "description": "Exact text to find" },
+                    "old_text": { "type": "string", "description": "Exact unique text to find" },
                     "new_text": { "type": "string", "description": "Replacement text" }
                 },
                 "required": ["path", "old_text", "new_text"]
@@ -101,7 +101,7 @@ pub fn all_tools(config: &AssistantConfig) -> Vec<ToolDef> {
         ToolDef {
             name: "shell_exec",
             description: Cow::Borrowed(
-                "Run an arbitrary shell command via bash and return stdout + stderr. \
+                "Run an arbitrary shell command in the user's login shell and return stdout + stderr. \
                  Use for building, testing, grepping, git, npm, cargo, etc. \
                  Output is capped; for commands that produce large output or run \
                  indefinitely, use shell_bg + shell_poll instead.",
@@ -111,7 +111,7 @@ pub fn all_tools(config: &AssistantConfig) -> Vec<ToolDef> {
                 "properties": {
                     "command": {
                         "type": "string",
-                        "description": "Shell command to execute (passed to bash -c)"
+                        "description": "Shell command to execute in the user's login shell"
                     },
                     "cwd": {
                         "type": "string",

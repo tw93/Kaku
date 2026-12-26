@@ -181,7 +181,7 @@ impl AiClient {
     pub fn new(config: AssistantConfig) -> Self {
         Self {
             config,
-            client: shared_http_client().clone(),
+            client: shared_http_client(),
             codex_discovered_model: Arc::new(OnceLock::new()),
             max_request_attempts: 3,
         }

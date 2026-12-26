@@ -79,6 +79,8 @@ pub(super) fn run_fetch_script(
 
 /// Fetch a URL as Markdown. Primary: defuddle.md. Fallback: r.jina.ai.
 pub(super) fn fetch_markdown_default(url: &str) -> Result<String> {
+    let validated = validate_external_http_url(url)?;
+    let url = validated.url.as_str();
     let client = web_client();
     if let Ok(resp) = client.get(format!("https://defuddle.md/{}", url)).send() {
         if resp.status().is_success() {
@@ -340,6 +342,8 @@ fn ipv6_is_public(address: Ipv6Addr) -> bool {
 /// Read a URL and return clean extracted text.
 /// Uses provider-native readers where available, falls back to generic fetchers.
 pub(super) fn exec_read_url(url: &str, provider: &str, api_key: &str) -> Result<String> {
+    let validated = validate_external_http_url(url)?;
+    let url = validated.url.as_str();
     match provider {
         "pipellm" => {
             let domains = ["https://api.pipellm.ai", "https://api.pipellm.com"];

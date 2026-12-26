@@ -300,7 +300,7 @@ pub(crate) fn is_credential_named_source_file(name: &str) -> bool {
 /// path guard, but reading them must be visible to the user. Check both the
 /// requested path and its canonical target so a harmless-looking symlink
 /// cannot turn an approved-path decision into a different read at execution.
-pub(crate) fn requires_read_approval(path: &Path) -> bool {
+pub fn requires_read_approval(path: &Path) -> bool {
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     [path, canonical.as_path()].iter().any(|candidate| {
         candidate
@@ -444,7 +444,7 @@ pub(crate) fn reject_relative_cwd_escape(raw_path: &str, resolved: &Path, cwd: &
 /// `reject_if_sensitive` before `reject_relative_cwd_escape`. Collapsing
 /// identical copies here keeps the guard sequence from drifting between call
 /// sites.
-pub(crate) fn resolve_checked_path(raw_path: &str, cwd: &str) -> Result<PathBuf> {
+pub fn resolve_checked_path(raw_path: &str, cwd: &str) -> Result<PathBuf> {
     let path = resolve(raw_path, cwd)?;
     reject_if_sensitive(&path)?;
     reject_relative_cwd_escape(raw_path, &path, cwd)?;

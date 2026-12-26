@@ -921,12 +921,39 @@ fn render_approval(term: &mut TermWizTerminal, app: &App) -> termwiz::Result<()>
         let height = app.rows - 4;
         let start = app.approval_scroll.min(lines.len().saturating_sub(height));
         for (i, line) in lines.iter().skip(start).take(height).enumerate() {
+            let line_attr = if line.starts_with("@@ ")
+                || line.starts_with("--- ")
+                || line.starts_with("+++ ")
+            {
+                pal.make_attrs(
+                    ColorAttribute::TrueColorWithDefaultFallback(SrgbaTuple(
+                        0.561, 0.631, 0.749, 1.0,
+                    )),
+                    pal.bg_attr(),
+                )
+            } else if line.starts_with('+') && !line.starts_with("++") {
+                pal.make_attrs(
+                    ColorAttribute::TrueColorWithDefaultFallback(SrgbaTuple(
+                        0.451, 0.761, 0.561, 1.0,
+                    )),
+                    pal.bg_attr(),
+                )
+            } else if line.starts_with('-') && !line.starts_with("--") {
+                pal.make_attrs(
+                    ColorAttribute::TrueColorWithDefaultFallback(SrgbaTuple(
+                        0.878, 0.424, 0.459, 1.0,
+                    )),
+                    pal.bg_attr(),
+                )
+            } else {
+                pal.plain_cell()
+            };
             push_picker_row(
                 &mut changes,
                 i + 2,
                 inner_w,
                 pal,
-                vec![(pal.plain_cell(), format!("  {}", line))],
+                vec![(line_attr, format!("  {}", line))],
             );
         }
         let label = control_spans(&app.controls(), app.cols)

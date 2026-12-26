@@ -12,6 +12,63 @@ use super::paths::resolve_checked_arg;
 /// the cap exists to refuse multi-hundred-MB build artifacts, logs, datasets, or
 /// checked-in binaries before `read_to_string` allocates their full contents.
 const MAX_PATCH_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// Ceiling for full-file `fs_read` before handing off to `truncate_and_spill`,
+/// so large files actually spill their real body to disk instead of being
+/// pre-truncated at `cap + 512`.
+const MAX_READ_SPILL_BYTES: usize = 2 * 1024 * 1024;
+
+/// Write `bytes` atomically while preserving existing symlink targets and
+/// file permissions. A failed write leaves the original target untouched.
+fn write_through_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let target = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        }
+        _ => path.to_path_buf(),
+    };
+    let existing_perms = std::fs::metadata(&target).ok().map(|m| m.permissions());
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent).with_context(|| format!("mkdir {}", parent.display()))?;
+
+    let tmp_name = format!(
+        ".{}.kaku.{}.{}.tmp",
+        target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file"),
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let tmp_path = parent.join(tmp_name);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_data()?;
+        if let Some(perms) = existing_perms {
+            let _ = std::fs::set_permissions(&tmp_path, perms);
+        }
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| format!("write {}", target.display()));
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, &target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| format!("rename {}", target.display()));
+    }
+    Ok(())
+}
 
 /// Reject a patch target whose on-disk size exceeds `limit` bytes, before any
 /// read allocates the full file. Returns the file length when within budget.
@@ -52,8 +109,7 @@ pub(super) fn exec_fs_read(args: &serde_json::Value, cwd: &str, cap: usize) -> R
             if line_num > end {
                 break;
             }
-            out.push_str(&line);
-            out.push('\n');
+            out.push_str(&format!("{line_num} | {line}\n"));
             if out.len() >= cap {
                 out.push_str(&format!(
                     "[truncated: output exceeded {} bytes at line {}]",
@@ -75,8 +131,9 @@ pub(super) fn exec_fs_read(args: &serde_json::Value, cwd: &str, cap: usize) -> R
             Ok(out)
         }
     } else {
-        let mut buf = Vec::with_capacity(cap + 512);
-        file.take((cap + 512) as u64)
+        let read_limit = cap.max(MAX_READ_SPILL_BYTES);
+        let mut buf = Vec::with_capacity(read_limit.min(64 * 1024));
+        file.take(read_limit as u64)
             .read_to_end(&mut buf)
             .with_context(|| format!("read {}", path.display()))?;
         Ok(String::from_utf8_lossy(&buf).into_owned())
@@ -104,10 +161,7 @@ pub(super) fn exec_fs_list(args: &serde_json::Value, cwd: &str) -> Result<String
 pub(super) fn exec_fs_write(args: &serde_json::Value, cwd: &str) -> Result<String> {
     let path = resolve_checked_arg(args, cwd)?;
     let content = args["content"].as_str().context("missing content")?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&path, content).with_context(|| format!("write {}", path.display()))?;
+    write_through_atomic(&path, content.as_bytes())?;
     Ok(format!(
         "Written {} bytes to {}",
         content.len(),
@@ -115,18 +169,57 @@ pub(super) fn exec_fs_write(args: &serde_json::Value, cwd: &str) -> Result<Strin
     ))
 }
 
+/// Pre-validate `fs_patch` arguments before prompting the user for approval:
+/// reject missing/empty `old_text`, nonexistent/oversized files, zero matches,
+/// or ambiguous multi-occurrence matches so the model can self-correct without
+/// interrupting the user.
+pub fn validate_fs_patch(args: &serde_json::Value, cwd: &str) -> Result<()> {
+    let path = resolve_checked_arg(args, cwd)?;
+    let old_text = args["old_text"].as_str().context("missing old_text")?;
+    if old_text.is_empty() {
+        anyhow::bail!("old_text must not be empty");
+    }
+    let _new_text = args["new_text"].as_str().context("missing new_text")?;
+    ensure_patchable_size(&path, MAX_PATCH_FILE_BYTES)?;
+    let original =
+        std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let count = original.matches(old_text).count();
+    if count == 0 {
+        anyhow::bail!("old_text not found in {}", path.display());
+    }
+    if count > 1 {
+        anyhow::bail!(
+            "old_text matched {} occurrences in {}; include more surrounding context so the match is unique",
+            count,
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn exec_fs_patch(args: &serde_json::Value, cwd: &str) -> Result<String> {
     let path = resolve_checked_arg(args, cwd)?;
     let old_text = args["old_text"].as_str().context("missing old_text")?;
+    if old_text.is_empty() {
+        anyhow::bail!("old_text must not be empty");
+    }
     let new_text = args["new_text"].as_str().context("missing new_text")?;
     ensure_patchable_size(&path, MAX_PATCH_FILE_BYTES)?;
     let original =
         std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-    if !original.contains(old_text) {
+    let count = original.matches(old_text).count();
+    if count == 0 {
         anyhow::bail!("old_text not found in {}", path.display());
     }
+    if count > 1 {
+        anyhow::bail!(
+            "old_text matched {} occurrences in {}; include more surrounding context so the match is unique",
+            count,
+            path.display()
+        );
+    }
     let patched = original.replacen(old_text, new_text, 1);
-    std::fs::write(&path, &patched).with_context(|| format!("write {}", path.display()))?;
+    write_through_atomic(&path, patched.as_bytes())?;
     Ok(format!(
         "Patched {} (replaced 1 occurrence)",
         path.display()
@@ -181,18 +274,49 @@ mod tests {
     }
 
     #[test]
-    fn fs_patch_replaces_first_occurrence_for_normal_file() {
+    fn fs_patch_replaces_unique_occurrence_and_rejects_ambiguous() {
         let path = tmp_path("patch_ok");
         std::fs::write(&path, "hello world\nhello again\n").unwrap();
-        let args = serde_json::json!({
+
+        // Ambiguous match must be rejected before modifying the file.
+        let ambiguous = serde_json::json!({
             "path": path.to_string_lossy(),
             "old_text": "hello",
             "new_text": "hi",
         });
-        let out = exec_fs_patch(&args, "/").unwrap();
+        let err = exec_fs_patch(&ambiguous, "/").unwrap_err();
+        assert!(err.to_string().contains("matched 2 occurrences"));
+
+        // Unique match succeeds cleanly.
+        let unique = serde_json::json!({
+            "path": path.to_string_lossy(),
+            "old_text": "hello world",
+            "new_text": "hi world",
+        });
+        let out = exec_fs_patch(&unique, "/").unwrap();
         assert!(out.contains("replaced 1 occurrence"));
         let patched = std::fs::read_to_string(&path).unwrap();
         assert_eq!(patched, "hi world\nhello again\n");
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn fs_write_preserves_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.txt");
+        let link = dir.path().join("link.txt");
+        std::fs::write(&target, "before").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let args = serde_json::json!({
+            "path": link.to_string_lossy(),
+            "content": "after",
+        });
+        exec_fs_write(&args, dir.path().to_str().unwrap()).unwrap();
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "after");
     }
 }

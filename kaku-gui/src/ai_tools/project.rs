@@ -172,6 +172,9 @@ pub(super) fn exec_project_summary(path: &Path) -> Result<String> {
 }
 
 pub(super) fn exec_file_tree(root: &Path, max_depth: usize) -> Result<String> {
+    use ignore::WalkBuilder;
+    use std::collections::BTreeMap;
+
     const SKIP_DIRS: &[&str] = &[
         ".git",
         "node_modules",
@@ -191,71 +194,91 @@ pub(super) fn exec_file_tree(root: &Path, max_depth: usize) -> Result<String> {
     ];
     const MAX_ENTRIES: usize = 500;
 
-    let mut out = String::new();
-    let mut count = 0usize;
+    #[derive(Default)]
+    struct TreeNode {
+        dirs: BTreeMap<String, TreeNode>,
+        files: Vec<String>,
+    }
 
-    fn walk(
-        dir: &Path,
-        prefix: &str,
-        depth: usize,
-        max_depth: usize,
-        skip: &[&str],
-        out: &mut String,
-        count: &mut usize,
-    ) {
-        if depth > max_depth || *count >= MAX_ENTRIES {
-            return;
-        }
-        let mut entries: Vec<(String, bool)> = match std::fs::read_dir(dir) {
-            Ok(rd) => rd
-                .filter_map(|e| e.ok())
-                .map(|e| {
-                    let name = e.file_name().to_string_lossy().into_owned();
-                    let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
-                    (name, is_dir)
-                })
-                .filter(|(name, _)| !name.starts_with('.') || name == ".github")
-                .collect(),
-            Err(_) => return,
-        };
-        entries.sort_by(|a, b| match (a.1, b.1) {
-            (true, false) => std::cmp::Ordering::Less,
-            (false, true) => std::cmp::Ordering::Greater,
-            _ => a.0.cmp(&b.0),
+    let mut tree = TreeNode::default();
+    let mut collected = 0usize;
+    let mut truncated = false;
+
+    let mut walker = WalkBuilder::new(root);
+    walker
+        .max_depth(Some(max_depth))
+        .follow_links(false)
+        .hidden(true)
+        .filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            let name = entry.file_name().to_string_lossy();
+            if name.starts_with('.') && name != ".github" {
+                return false;
+            }
+            if entry.file_type().is_some_and(|t| t.is_dir()) && SKIP_DIRS.contains(&name.as_ref()) {
+                return false;
+            }
+            let lower = name.to_ascii_lowercase();
+            if lower.contains("credentials") || lower.contains("secret") {
+                return false;
+            }
+            super::paths::reject_if_sensitive(entry.path()).is_ok()
         });
 
-        for (name, is_dir) in &entries {
-            if *count >= MAX_ENTRIES {
-                out.push_str(&format!("{}... (truncated)\n", prefix));
-                return;
-            }
-            *count += 1;
-            if *is_dir {
-                out.push_str(&format!("{}{}/\n", prefix, name));
-                if !skip.contains(&name.as_str()) {
-                    walk(
-                        &dir.join(name),
-                        &format!("{}  ", prefix),
-                        depth + 1,
-                        max_depth,
-                        skip,
-                        out,
-                        count,
-                    );
-                }
-            } else {
-                out.push_str(&format!("{}{}\n", prefix, name));
-            }
+    for entry in walker.build().flatten() {
+        if entry.depth() == 0 {
+            continue;
+        }
+        let Ok(rel) = entry.path().strip_prefix(root) else {
+            continue;
+        };
+        let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
+        let components: Vec<String> = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        if components.is_empty() {
+            continue;
+        }
+        if collected >= MAX_ENTRIES {
+            truncated = true;
+            break;
+        }
+        collected += 1;
+
+        let mut cursor = &mut tree;
+        for dir_part in &components[..components.len() - 1] {
+            cursor = cursor.dirs.entry(dir_part.clone()).or_default();
+        }
+        let last = components.last().unwrap().clone();
+        if is_dir {
+            cursor.dirs.entry(last).or_default();
+        } else {
+            cursor.files.push(last);
         }
     }
 
+    fn render_tree(node: &mut TreeNode, prefix: &str, out: &mut String) {
+        for (dir_name, child) in &mut node.dirs {
+            out.push_str(&format!("{}{}/\n", prefix, dir_name));
+            render_tree(child, &format!("{}  ", prefix), out);
+        }
+        node.files.sort();
+        for file_name in &node.files {
+            out.push_str(&format!("{}{}\n", prefix, file_name));
+        }
+    }
+
+    let mut out = String::new();
     let root_name = root
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| root.to_string_lossy().into_owned());
     out.push_str(&format!("{}/\n", root_name));
-    walk(root, "  ", 1, max_depth, SKIP_DIRS, &mut out, &mut count);
-    if count >= MAX_ENTRIES {
+    render_tree(&mut tree, "  ", &mut out);
+    if truncated {
         out.push_str(&format!("[truncated at {} entries]\n", MAX_ENTRIES));
     }
     Ok(out)

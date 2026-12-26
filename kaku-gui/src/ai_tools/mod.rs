@@ -33,6 +33,8 @@ mod web;
 
 // ─── Public re-exports ────────────────────────────────────────────────────────
 
+pub use fs::validate_fs_patch;
+pub use paths::{requires_read_approval, resolve_checked_path};
 pub use registry::{all_tools, to_api_schema};
 pub use soul::{cleanup_spill_files, memory_file_path, onboarding_flag_path};
 

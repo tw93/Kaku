@@ -132,12 +132,28 @@ fn build_no_proxy_list() -> Vec<String> {
     entries
 }
 
-/// Process-level HTTP client shared across all overlay sessions.
+type CachedSharedClient = Option<(Option<String>, reqwest::blocking::Client)>;
+
+/// Process-level HTTP client shared across overlay sessions.
 ///
-/// TLS stack is initialized once; subsequent `AiClient::new` calls are free.
-pub(super) fn shared_http_client() -> &'static reqwest::blocking::Client {
-    static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| build_client_with_proxy(std::time::Duration::from_secs(600)))
+/// Reuses the pooled TLS stack while refreshing automatically when the macOS
+/// system proxy changes (detected via `config::proxy`'s 30s TTL cache).
+pub(super) fn shared_http_client() -> reqwest::blocking::Client {
+    static CACHE: OnceLock<std::sync::Mutex<CachedSharedClient>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    let current_proxy = config::proxy::detect_system_proxy();
+    if let Ok(guard) = cache.lock() {
+        if let Some((ref cached_proxy, ref client)) = *guard {
+            if *cached_proxy == current_proxy {
+                return client.clone();
+            }
+        }
+    }
+    let client = build_client_with_proxy(std::time::Duration::from_secs(600));
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((current_proxy, client.clone()));
+    }
+    client
 }
 
 pub(super) fn read_response_body_capped(
