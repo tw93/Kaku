@@ -3101,6 +3101,10 @@ impl TerminalState {
             .unwrap_or(self.keyboard_encoding)
     }
 
+    pub fn modify_other_keys(&self) -> Option<i64> {
+        self.modify_other_keys
+    }
+
     pub fn get_last_command_status(&self) -> Option<i32> {
         self.last_command_status
     }

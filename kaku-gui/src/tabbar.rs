@@ -720,10 +720,98 @@ fn is_shell_name(name: &str) -> bool {
     )
 }
 
+fn canonical_agent_name(token: &str) -> Option<&'static str> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    let base = normalized_process_basename(trimmed);
+    let stem = base
+        .strip_suffix(".mjs")
+        .or_else(|| base.strip_suffix(".cjs"))
+        .or_else(|| base.strip_suffix(".js"))
+        .or_else(|| base.strip_suffix(".ts"))
+        .or_else(|| base.strip_suffix(".py"))
+        .unwrap_or(&base);
+    match stem {
+        "claude" | "claude-code" => return Some("claude"),
+        "codex" => return Some("codex"),
+        "gemini" | "gemini-cli" => return Some("gemini"),
+        "opencode" => return Some("opencode"),
+        "aider" | "aider-chat" => return Some("aider"),
+        "kimi" => return Some("kimi"),
+        "pi" => return Some("pi"),
+        "agy" | "antigravity" => return Some("agy"),
+        _ => {}
+    }
+    if lowered.contains("/claude-code/") || lowered.contains("/claude/versions/") {
+        return Some("claude");
+    }
+    if lowered.contains("/gemini-cli/") {
+        return Some("gemini");
+    }
+    if lowered.contains("/opencode/") {
+        return Some("opencode");
+    }
+    if lowered.contains("/@openai/codex/") || lowered.contains("/codex/") {
+        return Some("codex");
+    }
+    if lowered.contains("/aider") {
+        return Some("aider");
+    }
+    None
+}
+
+fn is_script_interpreter(command: &str) -> bool {
+    matches!(
+        command,
+        "node" | "nodejs" | "bun" | "deno" | "python" | "python3" | "npx" | "pnpx" | "bunx" | "uvx"
+    ) || command
+        .strip_prefix("python3.")
+        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Unwrap interpreter / runner invocations (`node .../claude`, `python3 -m aider`,
+/// `npx @google/gemini-cli`) so Coding Agent CLIs launched via a runtime are
+/// recognized identically to native binaries.
+fn unwrap_interpreter_agent(command: &str, argv: &[String]) -> Option<&'static str> {
+    if !is_script_interpreter(command) {
+        return None;
+    }
+    let mut skip_next = false;
+    for arg in argv.iter().skip(1) {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if arg == "-m" && command.starts_with("python") {
+            // `python3 -m aider` passes the module name right after `-m`.
+            continue;
+        }
+        if matches!(
+            arg.as_str(),
+            "-r" | "--require" | "--import" | "--loader" | "--conditions" | "-C" | "-e" | "-c"
+        ) {
+            skip_next = true;
+            continue;
+        }
+        if arg.starts_with('-') || arg.contains('=') {
+            continue;
+        }
+        return canonical_agent_name(arg);
+    }
+    None
+}
+
 fn process_title_from_argv(argv: &[String]) -> Option<String> {
     let command = argv
         .first()
         .and_then(|arg| process_title_from_program(arg))?;
+
+    if let Some(agent) = unwrap_interpreter_agent(&command, argv) {
+        return Some(agent.to_string());
+    }
 
     if matches!(command.as_str(), "npm" | "pnpm" | "yarn" | "bun") {
         // A foreground process that rewrites its title leaves KERN_PROCARGS2
@@ -803,6 +891,9 @@ pub(crate) fn foreground_agent_cli(pane: &dyn mux::pane::Pane) -> Option<&'stati
     match title.split_whitespace().next()? {
         "claude" => Some("claude"),
         "codex" => Some("codex"),
+        "gemini" => Some("gemini"),
+        "opencode" => Some("opencode"),
+        "aider" => Some("aider"),
         "kimi" => Some("kimi"),
         "pi" => Some("pi"),
         "agy" => Some("agy"),
@@ -2181,5 +2272,42 @@ return {{ use_fancy_tab_bar = false, show_new_tab_button_in_tab_bar = false,
             Some(UIItemType::CloseTab(1))
         );
         Ok(())
+    }
+
+    #[test]
+    fn process_title_unwraps_interpreter_launched_agents() {
+        let argv = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            process_title_from_argv(&argv(&[
+                "/opt/homebrew/bin/node",
+                "--no-warnings",
+                "/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/cli.js"
+            ])),
+            Some("claude".to_string())
+        );
+        assert_eq!(
+            process_title_from_argv(&argv(&[
+                "node",
+                "/usr/local/lib/node_modules/@google/gemini-cli/dist/index.js"
+            ])),
+            Some("gemini".to_string())
+        );
+        assert_eq!(
+            process_title_from_argv(&argv(&["python3.12", "-m", "aider", "--model", "sonnet"])),
+            Some("aider".to_string())
+        );
+        assert_eq!(
+            process_title_from_argv(&argv(&["bun", "/Users/tw93/.bun/bin/opencode"])),
+            Some("opencode".to_string())
+        );
+        assert_eq!(
+            process_title_from_argv(&argv(&["npx", "-y", "@google/gemini-cli"])),
+            Some("gemini".to_string())
+        );
+        // Non-agent scripts stay labeled as their runtime.
+        assert_eq!(
+            process_title_from_argv(&argv(&["node", "server.js"])),
+            Some("node".to_string())
+        );
     }
 }

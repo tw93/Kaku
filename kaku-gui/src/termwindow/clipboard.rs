@@ -207,15 +207,22 @@ impl TermWindow {
                                 myself.paste_image_over_ssh(&target_pane, ssh, image.clone());
                                 return;
                             }
-                            // Clipboard holds an image, not text.  Instead of
-                            // pasting the temp-file path (which confuses TUI
-                            // apps), forward a Ctrl+V byte so the TUI app can
-                            // read the system clipboard image itself, using the same
-                            // path that a real Ctrl+V keypress takes.
-                            let result = target_pane.writer().write_all(b"\x16");
+                            // Clipboard holds an image, not text. Forward Ctrl+V
+                            // to Claude Code and Codex so they read the native
+                            // clipboard image pill directly; paste the quoted
+                            // temp image path for shells and other Agent CLIs
+                            // (Gemini, OpenCode, Aider) that expect a file path.
+                            let agent = crate::tabbar::foreground_agent_cli(target_pane.as_ref());
+                            let result = if local_image_paste_uses_ctrl_v(agent) {
+                                target_pane.writer().write_all(b"\x16").map_err(Into::into)
+                            } else {
+                                let clip =
+                                    format_dropped_paths(vec![image.clone()], quote_dropped_files);
+                                target_pane.send_paste(&clip)
+                            };
                             if let Err(err) = myself.finish_terminal_input(&target_pane, result) {
                                 log::warn!(
-                                    "failed to send ctrl-v for image paste to pane {pane_id}: {err:#}"
+                                    "failed to paste clipboard image into pane {pane_id}: {err:#}"
                                 );
                             }
                             return;
@@ -355,6 +362,10 @@ enum SshPasteOutcome {
     },
 }
 
+fn local_image_paste_uses_ctrl_v(agent: Option<&str>) -> bool {
+    matches!(agent, Some("claude" | "codex"))
+}
+
 fn data_to_paste_string(
     data: ClipboardData,
     quote_dropped_files: config::DroppedFileQuoting,
@@ -441,7 +452,7 @@ fn strip_common_leading_whitespace(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::is_ai_progress_toast;
+    use super::{is_ai_progress_toast, local_image_paste_uses_ctrl_v};
 
     #[test]
     fn only_ai_progress_toasts_are_clearable() {
@@ -449,5 +460,15 @@ mod tests {
         assert!(is_ai_progress_toast("Kaku generating command"));
         assert!(!is_ai_progress_toast("Kaku Assistant is not configured"));
         assert!(!is_ai_progress_toast("Copied"));
+    }
+
+    #[test]
+    fn image_paste_routes_ctrl_v_only_to_native_clipboard_agents() {
+        assert!(local_image_paste_uses_ctrl_v(Some("claude")));
+        assert!(local_image_paste_uses_ctrl_v(Some("codex")));
+        assert!(!local_image_paste_uses_ctrl_v(Some("gemini")));
+        assert!(!local_image_paste_uses_ctrl_v(Some("opencode")));
+        assert!(!local_image_paste_uses_ctrl_v(Some("aider")));
+        assert!(!local_image_paste_uses_ctrl_v(None));
     }
 }

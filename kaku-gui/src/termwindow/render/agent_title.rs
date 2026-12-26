@@ -47,6 +47,9 @@ fn agent_label(program: &str) -> &'static str {
     match program {
         "claude" => "Claude Code",
         "codex" => "Codex",
+        "gemini" => "Gemini",
+        "opencode" => "OpenCode",
+        "aider" => "Aider",
         "kimi" => "Kimi",
         "pi" => "pi",
         "agy" => "Antigravity",

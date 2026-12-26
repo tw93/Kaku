@@ -1796,6 +1796,9 @@ local function should_skip_ai_fix_for_failed_command(failed_command, exit_code)
       lazygit = true,
       claude = true,
       codex = true,
+      gemini = true,
+      opencode = true,
+      aider = true,
       kimi = true,
       pi = true,
       agy = true,
@@ -5600,15 +5603,12 @@ config.keys = (function() return {
   },
 
   -- Command Input
-  -- Cmd+Enter / Shift+Enter: newline without execute
+  -- Cmd+Enter: newline without execute. Shift+Enter is handled protocol-awarely
+  -- in Kaku (Kitty CSI u / modifyOtherKeys when negotiated by the active TUI,
+  -- newline fallback otherwise).
   {
     key = 'Enter',
     mods = 'CMD',
-    action = wezterm.action.SendString('\n'),
-  },
-  {
-    key = 'Enter',
-    mods = 'SHIFT',
     action = wezterm.action.SendString('\n'),
   },
 
@@ -5669,6 +5669,7 @@ config.mouse_bindings = {
 
 -- ===== Rendering & Performance =====
 config.enable_scroll_bar = false
+config.enable_kitty_keyboard = true
 config.front_end = 'WebGpu'
 config.webgpu_power_preference = 'LowPower'
 config.animation_fps = 60

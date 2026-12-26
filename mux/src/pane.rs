@@ -364,6 +364,10 @@ pub trait Pane: Downcast + Send + Sync {
         KeyboardEncoding::Xterm
     }
 
+    fn modify_other_keys(&self) -> Option<i64> {
+        None
+    }
+
     fn get_encoding(&self) -> PaneEncoding {
         PaneEncoding::Utf8
     }

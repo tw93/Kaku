@@ -253,6 +253,14 @@ impl Pane for LocalPane {
         }
     }
 
+    fn modify_other_keys(&self) -> Option<i64> {
+        if self.tmux_domain.lock().is_some() {
+            None
+        } else {
+            self.terminal.lock().modify_other_keys()
+        }
+    }
+
     fn get_encoding(&self) -> PaneEncoding {
         PaneEncoding::from_u8(self.encoding.load(Ordering::Relaxed))
     }

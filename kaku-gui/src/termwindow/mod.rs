@@ -861,6 +861,30 @@ pub struct PaneState {
     pub mouse_terminal_coords: Option<(ClickPosition, StableRowIndex)>,
     /// The pane's visible seqno when its output last repainted the window.
     last_output_visible_seqno: Option<SequenceNo>,
+    /// Start of the current continuous output burst while an Agent CLI runs
+    /// in an unfocused pane, used for zero-hook completion attention.
+    agent_burst_start: Option<Instant>,
+    /// Monotonic generation for debouncing Agent quiescence timers.
+    agent_quiescence_gen: u64,
+}
+
+const AGENT_QUIESCENCE_MIN_BURST: Duration = Duration::from_secs(8);
+const AGENT_QUIESCENCE_SILENCE: Duration = Duration::from_millis(3500);
+
+fn agent_quiescence_qualifies(
+    burst_start: Option<Instant>,
+    now: Instant,
+    min_burst: Duration,
+) -> bool {
+    burst_start.is_some_and(|start| now.saturating_duration_since(start) >= min_burst)
+}
+
+fn shift_enter_uses_newline_fallback(
+    encoding: termwiz::input::KeyboardEncoding,
+    modify_other_keys: Option<i64>,
+) -> bool {
+    matches!(encoding, termwiz::input::KeyboardEncoding::Xterm)
+        && modify_other_keys.unwrap_or(0) < 2
 }
 
 /// The tab and pane index to jump to: the first pane that wants
@@ -3135,8 +3159,118 @@ impl TermWindow {
         true
     }
 
+    fn track_agent_output_quiescence(&mut self, pane_id: PaneId) {
+        let active_pane_id = self.get_active_pane_or_overlay().map(|p| p.pane_id());
+        let window_has_focus = self.focused.is_some();
+        let is_watched = window_has_focus && active_pane_id == Some(pane_id);
+        if is_watched {
+            let mut state = self.pane_state(pane_id);
+            state.agent_burst_start = None;
+            state.agent_quiescence_gen = state.agent_quiescence_gen.wrapping_add(1);
+            return;
+        }
+
+        let Some(pane) = Mux::get().get_pane(pane_id) else {
+            return;
+        };
+        let Some(agent_program) = crate::tabbar::foreground_agent_cli(pane.as_ref()) else {
+            return;
+        };
+
+        let now = Instant::now();
+        let (gen, window) = {
+            let mut state = self.pane_state(pane_id);
+            if state.has_unread_notification {
+                return;
+            }
+            state.agent_burst_start.get_or_insert(now);
+            state.agent_quiescence_gen = state.agent_quiescence_gen.wrapping_add(1);
+            let Some(window) = self.window.clone() else {
+                return;
+            };
+            (state.agent_quiescence_gen, window)
+        };
+
+        let agent_label = match agent_program {
+            "claude" => "Claude Code",
+            "codex" => "Codex",
+            "gemini" => "Gemini",
+            "opencode" => "OpenCode",
+            "aider" => "Aider",
+            "kimi" => "Kimi",
+            "pi" => "pi",
+            "agy" => "Antigravity",
+            _ => "Agent",
+        };
+        promise::spawn::spawn(async move {
+            smol::Timer::after(AGENT_QUIESCENCE_SILENCE).await;
+            window.notify(TermWindowNotif::Apply(Box::new(move |tw| {
+                let active_id = tw.get_active_pane_or_overlay().map(|p| p.pane_id());
+                let focused = tw.focused.is_some();
+                let is_inactive = active_id != Some(pane_id);
+                if focused && !is_inactive {
+                    let mut state = tw.pane_state(pane_id);
+                    state.agent_burst_start = None;
+                    return;
+                }
+                let should_notify = {
+                    let mut state = tw.pane_state(pane_id);
+                    if state.agent_quiescence_gen != gen || state.has_unread_notification {
+                        false
+                    } else if agent_quiescence_qualifies(
+                        state.agent_burst_start,
+                        Instant::now(),
+                        AGENT_QUIESCENCE_MIN_BURST,
+                    ) {
+                        state.agent_burst_start = None;
+                        state.has_unread_notification = true;
+                        true
+                    } else {
+                        state.agent_burst_start = None;
+                        false
+                    }
+                };
+                if !should_notify {
+                    return;
+                }
+                // Confirm the agent is still running before surfacing attention.
+                let still_agent = Mux::get()
+                    .get_pane(pane_id)
+                    .is_some_and(|p| crate::tabbar::foreground_agent_cli(p.as_ref()).is_some());
+                if !still_agent {
+                    tw.pane_state(pane_id).has_unread_notification = false;
+                    return;
+                }
+                let in_active_tab = Mux::get()
+                    .get_active_tab_for_window(tw.mux_window_id)
+                    .is_some_and(|tab| tab.contains_pane(pane_id));
+                if should_show_toast(
+                    tw.config.notification_handling,
+                    focused,
+                    in_active_tab,
+                    is_inactive,
+                ) {
+                    ToastNotification {
+                        title: agent_label.to_string(),
+                        message: "Waiting for input".to_string(),
+                        url: None,
+                        timeout: Some(Duration::from_secs(5)),
+                        pane_id: Some(pane_id.as_usize()),
+                    }
+                    .show();
+                }
+                tw.update_title();
+                if let Some(ref win) = tw.window {
+                    win.invalidate();
+                }
+            })));
+        })
+        .detach();
+    }
+
     fn mux_pane_output_event(&mut self, pane_id: PaneId) {
         metrics::histogram!("mux.pane_output_event.rate").record(1.);
+        self.track_agent_output_quiescence(pane_id);
         if self.is_pane_visible(pane_id) {
             if let Some(ref win) = self.window {
                 // Coalesce rapid output events: only invalidate once per 8ms
@@ -7076,6 +7210,17 @@ impl TermWindow {
             pane.writer()
                 .write_all(encoded.as_bytes())
                 .context("sending encoded terminal input")
+        } else if is_down
+            && key == ::termwiz::input::KeyCode::Char('\r')
+            && modifiers == Modifiers::SHIFT
+            && shift_enter_uses_newline_fallback(
+                pane.get_keyboard_encoding(),
+                pane.modify_other_keys(),
+            )
+        {
+            pane.writer()
+                .write_all(b"\n")
+                .context("sending shift-enter newline")
         } else if is_down {
             pane.key_down(key.clone(), modifiers)
         } else {
@@ -8224,5 +8369,49 @@ assert(overrides.window_padding.top == 0 and overrides.hide_tab_bar_if_only_one_
         let body = source.split("pub fn apply_scale_change(").nth(1).unwrap();
         let guard = body.split("change_scaling(").next().unwrap();
         assert!(guard.contains("key == self.render_metrics_key"));
+    }
+
+    #[test]
+    fn shift_enter_fallback_defers_to_kitty_and_modify_other_keys() {
+        use termwiz::escape::csi::KittyKeyboardFlags;
+        use termwiz::input::KeyboardEncoding;
+        assert!(super::shift_enter_uses_newline_fallback(
+            KeyboardEncoding::Xterm,
+            None
+        ));
+        assert!(super::shift_enter_uses_newline_fallback(
+            KeyboardEncoding::Xterm,
+            Some(1)
+        ));
+        assert!(!super::shift_enter_uses_newline_fallback(
+            KeyboardEncoding::Xterm,
+            Some(2)
+        ));
+        assert!(!super::shift_enter_uses_newline_fallback(
+            KeyboardEncoding::CsiU,
+            None
+        ));
+        assert!(!super::shift_enter_uses_newline_fallback(
+            KeyboardEncoding::Kitty(KittyKeyboardFlags::DISAMBIGUATE_ESCAPE_CODES),
+            None
+        ));
+    }
+
+    #[test]
+    fn agent_quiescence_requires_sustained_burst() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let min = Duration::from_secs(8);
+        assert!(!super::agent_quiescence_qualifies(None, start, min));
+        assert!(!super::agent_quiescence_qualifies(
+            Some(start),
+            start + Duration::from_secs(7),
+            min
+        ));
+        assert!(super::agent_quiescence_qualifies(
+            Some(start),
+            start + Duration::from_secs(8),
+            min
+        ));
     }
 }
