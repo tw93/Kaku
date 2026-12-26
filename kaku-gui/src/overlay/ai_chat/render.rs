@@ -464,6 +464,11 @@ fn render_chat(term: &mut TermWizTerminal, app: &App) -> termwiz::Result<()> {
     if app.pending_approval.is_some() {
         return render_approval(term, app);
     }
+    let changes = build_chat_changes(app);
+    term.render(&changes)
+}
+
+pub(super) fn build_chat_changes(app: &App) -> Vec<Change> {
     let cols = app.cols;
     let rows = app.rows;
     let inner_w = cols.saturating_sub(2); // inside left and right borders
@@ -635,8 +640,11 @@ fn render_chat(term: &mut TermWizTerminal, app: &App) -> termwiz::Result<()> {
     // always takes a single row.
     let input_top = app.input_text_top();
 
-    // Compute cursor state now; apply AFTER bottom border so it's the final position.
-    let cursor_state: Option<(usize, usize)> = {
+    // Compute input caret coordinates now; apply AFTER bottom border so the
+    // terminal's physical cursor always stays anchored on the composer row
+    // (even when visually hidden during streaming), keeping macOS IME preedit
+    // and candidate windows at the input box rather than the bottom-right corner.
+    let (caret_pos, caret_visible): (Option<(usize, usize)>, bool) = {
         // Show a pulsing spinner instead of `>` while streaming so the user
         // sees the response is still in progress.
         let prompt = app.current_input_prompt();
@@ -679,12 +687,7 @@ fn render_chat(term: &mut TermWizTerminal, app: &App) -> termwiz::Result<()> {
             changes.push(Change::Text("│".to_string()));
         }
 
-        // Hide the input cursor during streaming until the user deliberately
-        // clicks the input row. Keeps visual focus on the AI response and
-        // avoids a blinking cursor next to the spinner that reads as noise.
-        if app.is_streaming && app.input.is_empty() && !app.input_clicked_this_stream {
-            None
-        } else if layout.cursor_row >= scroll && layout.cursor_row < scroll + input_visible_h {
+        let pos = if layout.cursor_row >= scroll && layout.cursor_row < scroll + input_visible_h {
             // +1 for the left border column; cap at the last content column so
             // the caret never lands on top of the right border glyph if the
             // phantom-row guard ever misses.
@@ -693,7 +696,13 @@ fn render_chat(term: &mut TermWizTerminal, app: &App) -> termwiz::Result<()> {
             Some((col, row))
         } else {
             None
-        }
+        };
+        // Hide the input cursor during streaming until the user deliberately
+        // clicks or types into the input row. Keeps visual focus on the AI
+        // response while preserving physical cursor coordinates for IME.
+        let visible = pos.is_some()
+            && !(app.is_streaming && app.input.is_empty() && !app.input_clicked_this_stream);
+        (pos, visible)
     };
 
     // 6. Bottom border.
@@ -721,25 +730,25 @@ fn render_chat(term: &mut TermWizTerminal, app: &App) -> termwiz::Result<()> {
     );
 
     // Restore cursor to input position AFTER drawing all decorations, so the
-    // terminal's physical cursor lands on the input row, not the bottom border.
-    match cursor_state {
-        Some((cx, cy)) => {
-            changes.push(Change::CursorPosition {
-                x: Position::Absolute(cx),
-                y: Position::Absolute(cy),
-            });
-            changes.push(Change::CursorShape(CursorShape::BlinkingBar));
-            changes.push(Change::CursorVisibility(CursorVisibility::Visible));
-        }
-        None => {
-            changes.push(Change::CursorVisibility(CursorVisibility::Hidden));
-        }
+    // terminal's physical cursor (and IME candidate window) lands on the input
+    // row, never on the bottom border.
+    if let Some((cx, cy)) = caret_pos {
+        changes.push(Change::CursorPosition {
+            x: Position::Absolute(cx),
+            y: Position::Absolute(cy),
+        });
+    }
+    if caret_visible {
+        changes.push(Change::CursorShape(CursorShape::BlinkingBar));
+        changes.push(Change::CursorVisibility(CursorVisibility::Visible));
+    } else {
+        changes.push(Change::CursorVisibility(CursorVisibility::Hidden));
     }
 
     // End atomic frame: flush all buffered terminal actions at once.
     changes.push(Change::Text("\x1b[?2026l".to_string()));
 
-    term.render(&changes)
+    changes
 }
 
 fn render_picker(
@@ -959,6 +968,12 @@ fn render_approval(term: &mut TermWizTerminal, app: &App) -> termwiz::Result<()>
             ),
             app.cols,
         );
+        // Keep IME cursor anchor off the bottom-right border corner if the user
+        // begins composing Pinyin while the approval view is open.
+        changes.push(Change::CursorPosition {
+            x: Position::Absolute(3.min(app.cols.saturating_sub(2))),
+            y: Position::Absolute(app.rows - 2),
+        });
     }
     changes.push(Change::Text("\x1b[?2026l".into()));
     term.render(&changes)

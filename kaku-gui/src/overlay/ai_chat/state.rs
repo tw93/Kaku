@@ -1553,7 +1553,7 @@ impl App {
     }
 
     pub(crate) fn paste_input(&mut self, text: &str) {
-        if self.pending_approval.is_some() || !matches!(self.mode, AppMode::Chat) {
+        if !matches!(self.mode, AppMode::Chat) {
             return;
         }
         let normalized: String = text

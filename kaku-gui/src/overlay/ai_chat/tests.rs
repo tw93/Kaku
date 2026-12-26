@@ -1239,16 +1239,26 @@ mod interaction_tests {
     }
 
     #[test]
-    fn permission_details_scroll_to_end_and_paste_cannot_change_draft() {
+    fn permission_details_scroll_to_end_and_ime_paste_populates_draft() {
         let mut app = app();
         app.cols = 32;
         app.rows = 8;
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let text = format!("delete: /tmp/{}END.txt", "目录/".repeat(80));
         app.pending_approval = Some((text.clone(), tx));
-        app.input = "draft".into();
-        app.paste_input("unwanted");
-        assert_eq!(app.input, "draft");
+        // Multi-character Chinese IME commits arrive as InputEvent::Paste via
+        // ForwardWriter. Keeping them in the draft prevents the following Enter
+        // from accidentally approving a command the user has not read yet.
+        app.paste_input("你好");
+        assert_eq!(app.input, "你好");
+        super::super::input::handle_key(
+            &termwiz::input::KeyEvent {
+                key: termwiz::input::KeyCode::Enter,
+                modifiers: termwiz::input::Modifiers::NONE,
+            },
+            &mut app,
+        );
+        assert!(rx.try_recv().is_err());
         let lines = app.approval_lines();
         assert_eq!(lines.concat(), text);
         super::super::input::handle_key(
@@ -1260,9 +1270,124 @@ mod interaction_tests {
         );
         assert_eq!(app.approval_scroll + app.rows - 4, lines.len());
         assert!(lines.last().unwrap().ends_with("END.txt"));
+        // Clearing the unintended draft with Cmd+Backspace re-enables Enter, or Deny cancels.
+        super::super::input::handle_key(
+            &termwiz::input::KeyEvent {
+                key: termwiz::input::KeyCode::Backspace,
+                modifiers: termwiz::input::Modifiers::SUPER,
+            },
+            &mut app,
+        );
+        assert!(app.input.is_empty());
         app.activate_control(ChatControl::Deny);
         assert!(!rx.recv().unwrap());
         assert!(app.pending_approval.is_none());
+    }
+
+    #[test]
+    fn streaming_hidden_cursor_stays_anchored_to_composer_for_ime() {
+        let mut app = app();
+        app.cols = 80;
+        app.rows = 24;
+        app.is_streaming = true;
+        app.input.clear();
+        app.input_clicked_this_stream = false;
+        app.rebuild_display_cache();
+
+        let changes = super::super::render::build_chat_changes(&app);
+        let last_pos = changes.iter().rev().find_map(|c| match c {
+            Change::CursorPosition {
+                x: Position::Absolute(cx),
+                y: Position::Absolute(cy),
+            } => Some((*cx, *cy)),
+            _ => None,
+        });
+        let last_vis = changes.iter().rev().find_map(|c| match c {
+            Change::CursorVisibility(v) => Some(*v),
+            _ => None,
+        });
+        // Even while visually hidden during streaming, the physical cursor must
+        // sit on the input row after the 4-col spinner prompt (col 1 + 4 = 5),
+        // never on the bottom border row (rows - 1 = 23).
+        assert_eq!(last_pos, Some((5, app.input_text_top())));
+        assert_eq!(last_vis, Some(CursorVisibility::Hidden));
+    }
+
+    #[test]
+    fn multiline_composer_vertical_arrows_and_mouse_click_position_cursor() {
+        use termwiz::input::{KeyCode, KeyEvent, Modifiers, MouseButtons, MouseEvent};
+        let mut app = app();
+        app.cols = 80;
+        app.rows = 24;
+        app.messages.push(Message::text(
+            Role::Assistant,
+            "line\n".repeat(40),
+            true,
+            false,
+        ));
+        app.rebuild_display_cache();
+
+        // Row 0: "  > 你好ab" (cols 4..10), Row 1: "世界cd" (cols 0..6)
+        app.input = "你好ab\n世界cd".into();
+        app.input_cursor = app.input.chars().count(); // end of row 1 (col 6, char 9)
+
+        // UpArrow moves vertically inside the multi-line composer without scrolling messages.
+        super::super::input::handle_key(
+            &KeyEvent {
+                key: KeyCode::UpArrow,
+                modifiers: Modifiers::NONE,
+            },
+            &mut app,
+        );
+        assert_eq!(app.scroll_offset, 0);
+        // Visual col 6 on row 0 ("  > 你好ab": col 4='你', col 6='好') lands on '好' (char 1).
+        assert_eq!(app.input_cursor, 1);
+
+        // UpArrow again at top row 0 falls through to scroll message history.
+        super::super::input::handle_key(
+            &KeyEvent {
+                key: KeyCode::UpArrow,
+                modifiers: Modifiers::NONE,
+            },
+            &mut app,
+        );
+        assert_eq!(app.scroll_offset, 3);
+
+        // DownArrow from row 0 moves back to row 1 before scrolling message history down.
+        super::super::input::handle_key(
+            &KeyEvent {
+                key: KeyCode::DownArrow,
+                modifiers: Modifiers::NONE,
+            },
+            &mut app,
+        );
+        assert_eq!(app.scroll_offset, 3);
+        assert!(app.input_cursor >= 5); // landed on row 1 ("世界cd")
+
+        // Mouse click on row 1 col 3 (terminal x = 1 + 2 = 3, after '世') places cursor at '界' (char 6).
+        let row1_y = (app.input_text_top() + 1) as u16;
+        for buttons in [MouseButtons::LEFT, MouseButtons::NONE] {
+            super::super::input::handle_mouse(
+                &MouseEvent {
+                    x: 3,
+                    y: row1_y,
+                    mouse_buttons: buttons,
+                    modifiers: Modifiers::NONE,
+                },
+                &mut app,
+            );
+        }
+        assert_eq!(app.input_cursor, 6);
+
+        // Ctrl+K kills from '界' to end of row 1, leaving "你好ab\n世".
+        super::super::input::handle_key(
+            &KeyEvent {
+                key: KeyCode::Char('k'),
+                modifiers: Modifiers::CTRL,
+            },
+            &mut app,
+        );
+        assert_eq!(app.input, "你好ab\n世");
     }
 
     #[test]

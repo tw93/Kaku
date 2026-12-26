@@ -1,7 +1,10 @@
 use std::time::Instant;
 use termwiz::input::{KeyCode, KeyEvent, Modifiers, MouseButtons, MouseEvent};
 
-use super::layout::{byte_pos_at_visual_col, char_to_byte_pos, next_word_pos, prev_word_pos};
+use super::layout::{
+    byte_pos_at_visual_col, char_to_byte_pos, cursor_at_visual_pos, layout_input, next_word_pos,
+    prev_word_pos,
+};
 use super::markdown::segments_to_plain;
 use super::render::format_tool_suffix;
 use super::state::App;
@@ -47,10 +50,37 @@ pub(super) fn handle_key(key: &KeyEvent, app: &mut App) -> Action {
                 app.input.insert(at, *c);
                 app.input_cursor += 1;
             }
+            (KeyCode::Backspace, Modifiers::SUPER)
+            | (KeyCode::Char('u' | 'U'), Modifiers::CTRL) => {
+                app.snapshot_input_for_undo();
+                app.input.clear();
+                app.input_cursor = 0;
+            }
+            (KeyCode::Backspace, Modifiers::ALT) | (KeyCode::Char('w' | 'W'), Modifiers::CTRL)
+                if app.input_cursor > 0 =>
+            {
+                app.snapshot_input_for_undo();
+                let target = prev_word_pos(&app.input, app.input_cursor);
+                let from_byte = char_to_byte_pos(&app.input, target);
+                let to_byte = char_to_byte_pos(&app.input, app.input_cursor);
+                app.input.drain(from_byte..to_byte);
+                app.input_cursor = target;
+            }
+            (KeyCode::Char('z' | 'Z'), Modifiers::SUPER) => {
+                app.undo_input();
+            }
             (KeyCode::Backspace, Modifiers::NONE) if app.input_cursor > 0 => {
                 app.input_cursor -= 1;
                 let at = char_to_byte_pos(&app.input, app.input_cursor);
                 app.input.remove(at);
+            }
+            (KeyCode::LeftArrow, Modifiers::NONE) if app.input_cursor > 0 => {
+                app.input_cursor -= 1;
+            }
+            (KeyCode::RightArrow, Modifiers::NONE)
+                if app.input_cursor < app.input.chars().count() =>
+            {
+                app.input_cursor += 1;
             }
             _ => {}
         }
@@ -116,7 +146,7 @@ pub(super) fn handle_key(key: &KeyEvent, app: &mut App) -> Action {
 
     match (&key.key, key.modifiers) {
         // Escape / Ctrl+C: if streaming, first press cancels; second press exits.
-        (KeyCode::Escape, _) | (KeyCode::Char('C'), Modifiers::CTRL) => {
+        (KeyCode::Escape, _) | (KeyCode::Char('c' | 'C'), Modifiers::CTRL) => {
             if app.is_streaming || !app.grapheme_queue.is_empty() {
                 app.cancel_stream();
                 Action::Continue
@@ -185,8 +215,8 @@ pub(super) fn handle_key(key: &KeyEvent, app: &mut App) -> Action {
             Action::Continue
         }
 
-        // Option+Backspace: delete the previous word (macOS-native shortcut).
-        (KeyCode::Backspace, Modifiers::ALT) => {
+        // Option+Backspace / Ctrl+W: delete the previous word.
+        (KeyCode::Backspace, Modifiers::ALT) | (KeyCode::Char('w' | 'W'), Modifiers::CTRL) => {
             if app.input_cursor > 0 {
                 app.snapshot_input_for_undo();
                 let target = prev_word_pos(&app.input, app.input_cursor);
@@ -194,6 +224,18 @@ pub(super) fn handle_key(key: &KeyEvent, app: &mut App) -> Action {
                 let to_byte = char_to_byte_pos(&app.input, app.input_cursor);
                 app.input.drain(from_byte..to_byte);
                 app.input_cursor = target;
+                app.attachment_picker_index = 0;
+            }
+            Action::Continue
+        }
+
+        // Forward Delete
+        (KeyCode::Delete, _) => {
+            let len = app.input.chars().count();
+            if app.input_cursor < len {
+                let byte_pos = char_to_byte_pos(&app.input, app.input_cursor);
+                let next_pos = char_to_byte_pos(&app.input, app.input_cursor + 1);
+                app.input.drain(byte_pos..next_pos);
                 app.attachment_picker_index = 0;
             }
             Action::Continue
@@ -212,7 +254,7 @@ pub(super) fn handle_key(key: &KeyEvent, app: &mut App) -> Action {
         }
 
         // Clear line
-        (KeyCode::Char('U'), Modifiers::CTRL) => {
+        (KeyCode::Char('u' | 'U'), Modifiers::CTRL) => {
             app.snapshot_input_for_undo();
             app.input.clear();
             app.input_cursor = 0;
@@ -220,8 +262,29 @@ pub(super) fn handle_key(key: &KeyEvent, app: &mut App) -> Action {
             Action::Continue
         }
 
+        // Kill from cursor to end of current line (readline Ctrl+K).
+        (KeyCode::Char('k' | 'K'), Modifiers::CTRL) => {
+            let byte_pos = char_to_byte_pos(&app.input, app.input_cursor);
+            if byte_pos < app.input.len() {
+                app.snapshot_input_for_undo();
+                let line_end = app.input[byte_pos..]
+                    .find('\n')
+                    .map(|rel| {
+                        if rel == 0 {
+                            byte_pos + 1
+                        } else {
+                            byte_pos + rel
+                        }
+                    })
+                    .unwrap_or(app.input.len());
+                app.input.drain(byte_pos..line_end);
+                app.attachment_picker_index = 0;
+            }
+            Action::Continue
+        }
+
         // Toggle thinking/reasoning content visibility (Ctrl+O, matching Claude Code).
-        (KeyCode::Char('O'), Modifiers::CTRL) => {
+        (KeyCode::Char('o' | 'O'), Modifiers::CTRL) => {
             app.show_thinking = !app.show_thinking;
             app.display_lines_dirty = true;
             Action::Continue
@@ -234,12 +297,12 @@ pub(super) fn handle_key(key: &KeyEvent, app: &mut App) -> Action {
         }
 
         // Jump to start/end of line (readline standard)
-        (KeyCode::Char('A'), Modifiers::CTRL) => {
+        (KeyCode::Char('a' | 'A'), Modifiers::CTRL) => {
             app.input_cursor = 0;
             app.attachment_picker_index = 0;
             Action::Continue
         }
-        (KeyCode::Char('E'), Modifiers::CTRL) => {
+        (KeyCode::Char('e' | 'E'), Modifiers::CTRL) => {
             app.input_cursor = app.input.chars().count();
             app.attachment_picker_index = 0;
             Action::Continue
@@ -278,6 +341,26 @@ pub(super) fn handle_key(key: &KeyEvent, app: &mut App) -> Action {
             app.move_attachment_picker(1);
             Action::Continue
         }
+        (KeyCode::UpArrow, Modifiers::NONE) => {
+            let prompt = app.current_input_prompt();
+            let width = app.input_wrap_width();
+            let layout = layout_input(&prompt, &app.input, app.input_cursor, width);
+            if layout.rows.len() > 1 && layout.cursor_row > 0 {
+                app.input_cursor = cursor_at_visual_pos(
+                    &prompt,
+                    &app.input,
+                    width,
+                    layout.cursor_row - 1,
+                    layout.cursor_col,
+                );
+                app.attachment_picker_index = 0;
+            } else {
+                let total = app.display_lines().len();
+                let max_offset = total.saturating_sub(app.msg_area_height());
+                app.scroll_offset = app.scroll_offset.saturating_add(3).min(max_offset);
+            }
+            Action::Continue
+        }
         (KeyCode::UpArrow, _) | (KeyCode::PageUp, _) => {
             let total = app.display_lines().len();
             let max_offset = total.saturating_sub(app.msg_area_height());
@@ -287,6 +370,24 @@ pub(super) fn handle_key(key: &KeyEvent, app: &mut App) -> Action {
                 3
             };
             app.scroll_offset = app.scroll_offset.saturating_add(amount).min(max_offset);
+            Action::Continue
+        }
+        (KeyCode::DownArrow, Modifiers::NONE) => {
+            let prompt = app.current_input_prompt();
+            let width = app.input_wrap_width();
+            let layout = layout_input(&prompt, &app.input, app.input_cursor, width);
+            if layout.rows.len() > 1 && layout.cursor_row + 1 < layout.rows.len() {
+                app.input_cursor = cursor_at_visual_pos(
+                    &prompt,
+                    &app.input,
+                    width,
+                    layout.cursor_row + 1,
+                    layout.cursor_col,
+                );
+                app.attachment_picker_index = 0;
+            } else {
+                app.scroll_offset = app.scroll_offset.saturating_sub(3);
+            }
             Action::Continue
         }
         (KeyCode::DownArrow, _) | (KeyCode::PageDown, _) => {
@@ -528,10 +629,42 @@ pub(super) fn handle_mouse(event: &MouseEvent, app: &mut App) {
             } else {
                 None
             };
-            // A click anywhere on the input box during streaming reveals
-            // the cursor so the user can stage the next message.
-            if my >= input_top && my < bot_row && app.is_streaming {
-                app.input_clicked_this_stream = true;
+            // A click anywhere on the input box places the caret at the clicked
+            // visual cell (and during streaming reveals the cursor so the user
+            // can stage the next message).
+            if my >= input_top && my < bot_row {
+                if app.is_streaming {
+                    app.input_clicked_this_stream = true;
+                }
+                let input_text_top = app.input_text_top();
+                let input_visible_h = app.input_visible_rows();
+                let prompt = app.current_input_prompt();
+                let width = app.input_wrap_width();
+                let layout = layout_input(&prompt, &app.input, app.input_cursor, width);
+                let total_rows = layout.rows.len();
+                let scroll = if total_rows > input_visible_h {
+                    layout
+                        .cursor_row
+                        .saturating_sub(input_visible_h.saturating_sub(1))
+                        .min(total_rows - input_visible_h)
+                } else {
+                    0
+                };
+                let rel_row = if my < input_text_top {
+                    0
+                } else if my >= input_text_top + input_visible_h {
+                    input_visible_h.saturating_sub(1)
+                } else {
+                    my - input_text_top
+                };
+                app.input_cursor = cursor_at_visual_pos(
+                    &prompt,
+                    &app.input,
+                    width,
+                    scroll + rel_row,
+                    mx.saturating_sub(1),
+                );
+                app.attachment_picker_index = 0;
             }
         }
         (true, true) => {

@@ -154,6 +154,95 @@ pub(super) fn layout_input(
     }
 }
 
+/// Map a 0-indexed `(target_row, target_col)` in the wrapped `prompt + input`
+/// grid back to a character index in `input` (`0..=input.chars().count()`).
+/// Shares the exact wrapping rules of [`layout_input`] so vertical cursor
+/// navigation and mouse click placement agree with rendered cells on tabs,
+/// soft-wraps, hard `\n` breaks, and wide CJK/emoji graphemes.
+pub(super) fn cursor_at_visual_pos(
+    prompt: &str,
+    input: &str,
+    width: usize,
+    target_row: usize,
+    target_col: usize,
+) -> usize {
+    if width == 0 {
+        return input.chars().count();
+    }
+
+    let mut cur_row = 0usize;
+    let mut cur_col = 0usize;
+    let mut cur_empty = true;
+
+    let advance = |source: &str,
+                   cur_row: &mut usize,
+                   cur_col: &mut usize,
+                   cur_empty: &mut bool|
+     -> (usize, usize) {
+        let g = if source == "\t" { "    " } else { source };
+        let is_hard_break = g == "\n";
+        let gw = if is_hard_break {
+            0
+        } else {
+            unicode_column_width(g, None)
+        };
+        let need_wrap = !is_hard_break && *cur_col + gw > width && !*cur_empty;
+        let stop = if need_wrap {
+            (*cur_row + 1, 0)
+        } else {
+            (*cur_row, *cur_col)
+        };
+        if need_wrap {
+            *cur_row += 1;
+            *cur_col = 0;
+            *cur_empty = true;
+        }
+        if is_hard_break {
+            *cur_row += 1;
+            *cur_col = 0;
+            *cur_empty = true;
+        } else {
+            *cur_col += gw;
+            *cur_empty = false;
+        }
+        stop
+    };
+
+    for source in prompt.graphemes(true) {
+        let _ = advance(source, &mut cur_row, &mut cur_col, &mut cur_empty);
+    }
+
+    let mut stops: Vec<(usize, usize, usize)> = Vec::new();
+    let mut char_idx = 0usize;
+    for source in input.graphemes(true) {
+        let (stop_row, stop_col) = advance(source, &mut cur_row, &mut cur_col, &mut cur_empty);
+        stops.push((stop_row, stop_col, char_idx));
+        char_idx += source.chars().count();
+    }
+    let end_stop = if cur_col >= width {
+        (cur_row + 1, 0)
+    } else {
+        (cur_row, cur_col)
+    };
+    stops.push((end_stop.0, end_stop.1, char_idx));
+
+    let max_row = stops.last().map(|s| s.0).unwrap_or(0);
+    let clamped_row = target_row.min(max_row);
+    let mut first_on_row = None;
+    let mut best_on_row = None;
+    for &(r, c, idx) in &stops {
+        if r == clamped_row {
+            if first_on_row.is_none() {
+                first_on_row = Some(idx);
+            }
+            if c <= target_col {
+                best_on_row = Some(idx);
+            }
+        }
+    }
+    best_on_row.or(first_on_row).unwrap_or(char_idx)
+}
+
 /// Find the byte offset in `s` that corresponds to visual column `col`.
 /// Accounts for wide characters (CJK = 2 cols). Returns `s.len()` if `col`
 /// exceeds the string's visual width.
