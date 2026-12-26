@@ -3142,11 +3142,15 @@ impl TermWindow {
                 // Coalesce rapid output events: only invalidate once per 8ms
                 // (well above the 16ms render interval at 60fps) to avoid
                 // waking the runloop more often than the display can consume.
+                // Bypass coalescing right after interactive input so key echo
+                // paints on the very next frame.
                 let now = Instant::now();
-                let should_invalidate = self
-                    .last_pane_output_invalidate
-                    .map(|t| now.duration_since(t) >= Duration::from_millis(8))
-                    .unwrap_or(true);
+                let interactive_echo = mux::interactive_input_is_recent(Duration::from_millis(25));
+                let should_invalidate = interactive_echo
+                    || self
+                        .last_pane_output_invalidate
+                        .map(|t| now.duration_since(t) >= Duration::from_millis(8))
+                        .unwrap_or(true);
                 if should_invalidate {
                     self.last_pane_output_invalidate = Some(now);
                     self.pending_output_invalidate = false;

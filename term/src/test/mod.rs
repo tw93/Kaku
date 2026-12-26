@@ -2762,3 +2762,51 @@ fn last_command_output_follows_the_marks_kaku_zsh_really_sends() {
         Some(Some(vec!["tick".to_string()]))
     );
 }
+
+#[test]
+fn decrqm_synchronized_output_tracks_live_state() {
+    use std::sync::mpsc;
+
+    struct ChanWriter(mpsc::Sender<Vec<u8>>);
+    impl Write for ChanWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let _ = self.0.send(buf.to_vec());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let (tx, rx) = mpsc::channel();
+    let mut term = TestTerm::new_with_writer(4, 20, 0, Box::new(ChanWriter(tx)));
+    let read_reply = |rx: &mpsc::Receiver<Vec<u8>>| -> String {
+        let mut out = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if let Ok(chunk) = rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                out.extend_from_slice(&chunk);
+                if out.ends_with(b"$y") {
+                    break;
+                }
+            }
+        }
+        String::from_utf8(out).unwrap()
+    };
+
+    // Initially reset -> status 2.
+    term.print("\x1b[?2026$p");
+    assert_eq!(read_reply(&rx), "\x1b[?2026;2$y");
+
+    // Set ?2026h -> status 1.
+    term.print("\x1b[?2026h\x1b[?2026$p");
+    assert_eq!(read_reply(&rx), "\x1b[?2026;1$y");
+
+    // Reset ?2026l -> status 2.
+    term.print("\x1b[?2026l\x1b[?2026$p");
+    assert_eq!(read_reply(&rx), "\x1b[?2026;2$y");
+
+    // Soft reset (DECSTR) clears synchronized output mode -> status 2.
+    term.print("\x1b[?2026h\x1b[!p\x1b[?2026$p");
+    assert_eq!(read_reply(&rx), "\x1b[?2026;2$y");
+}

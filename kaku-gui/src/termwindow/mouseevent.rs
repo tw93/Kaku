@@ -479,20 +479,72 @@ fn manual_drag_window_top_left(start: &MouseEvent, event: &MouseEvent) -> ::wind
 struct OptionClickRowInfo {
     wrapped: bool,
     cells: Vec<(usize, usize)>,
+    first_input_col: Option<usize>,
+    last_input_end_col: Option<usize>,
 }
 
 /// Arrow sequence for a cursor move that is provably confined to one shell
 /// editing line. Hard-newline rows are ambiguous scrollback: emitting Up/Down
 /// there can mutate shell history rather than position the active prompt.
+/// When OSC 133;B `SemanticType::Input` marks are present on the wrapped line,
+/// clamp clicks to `[first_input, max(last_nonblank_input_end, cursor)]` so
+/// clicking the prompt or trailing whitespace never overshoots.
 fn option_click_cursor_bytes(
     rows: &[OptionClickRowInfo],
     cursor_row: usize,
     cursor_col: usize,
-    target_row: usize,
-    target_col: usize,
+    mut target_row: usize,
+    mut target_col: usize,
     application_cursor_keys: bool,
 ) -> Vec<u8> {
     if rows.is_empty() || cursor_row >= rows.len() || target_row >= rows.len() {
+        return Vec::new();
+    }
+
+    let (raw_from, raw_to) = if (cursor_row, cursor_col) <= (target_row, target_col) {
+        ((cursor_row, cursor_col), (target_row, target_col))
+    } else {
+        ((target_row, target_col), (cursor_row, cursor_col))
+    };
+    let same_row = raw_from.0 == raw_to.0;
+    let soft_wrapped_chain = rows[raw_from.0..raw_to.0].iter().all(|row| row.wrapped);
+    if !same_row && !soft_wrapped_chain {
+        return Vec::new();
+    }
+
+    // Clamp target within the semantic Input zone when OSC 133;B marks exist.
+    let mut chain_start = cursor_row;
+    while chain_start > 0 && rows[chain_start - 1].wrapped {
+        chain_start -= 1;
+    }
+    let mut chain_end = cursor_row;
+    while chain_end + 1 < rows.len() && rows[chain_end].wrapped {
+        chain_end += 1;
+    }
+    let min_input = rows[chain_start..=chain_end]
+        .iter()
+        .enumerate()
+        .find_map(|(offset, row)| row.first_input_col.map(|col| (chain_start + offset, col)));
+    if let Some(min_pos) = min_input {
+        let min_pos = min_pos.min((cursor_row, cursor_col));
+        let max_input = rows[chain_start..=chain_end]
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(offset, row)| {
+                row.last_input_end_col
+                    .map(|col| (chain_start + offset, col))
+            });
+        let max_pos = match max_input {
+            Some(end) => end.max((cursor_row, cursor_col)),
+            None => (cursor_row, cursor_col),
+        };
+        let clamped = (target_row, target_col).clamp(min_pos, max_pos);
+        target_row = clamped.0;
+        target_col = clamped.1;
+    }
+
+    if (target_row, target_col) == (cursor_row, cursor_col) {
         return Vec::new();
     }
 
@@ -501,11 +553,6 @@ fn option_click_cursor_bytes(
     } else {
         ((target_row, target_col), (cursor_row, cursor_col))
     };
-    let same_row = from.0 == to.0;
-    let soft_wrapped_chain = rows[from.0..to.0].iter().all(|row| row.wrapped);
-    if !same_row && !soft_wrapped_chain {
-        return Vec::new();
-    }
 
     let mut count = 0usize;
     for (row_index, info) in rows.iter().enumerate().take(to.0 + 1).skip(from.0) {
@@ -2502,6 +2549,16 @@ impl super::TermWindow {
                                     let idx = cell.cell_index();
                                     let width = cell.width();
                                     info.cells.push((idx, width));
+                                    if cell.attrs().semantic_type()
+                                        == wezterm_term::SemanticType::Input
+                                    {
+                                        if info.first_input_col.is_none() {
+                                            info.first_input_col = Some(idx);
+                                        }
+                                        if !cell.str().trim().is_empty() {
+                                            info.last_input_end_col = Some(idx + width);
+                                        }
+                                    }
                                 }
                                 self.rows.push(info);
                             }
@@ -3055,10 +3112,12 @@ mod tests {
             OptionClickRowInfo {
                 wrapped: false,
                 cells: (0..5).map(|column| (column, 1)).collect(),
+                ..Default::default()
             },
             OptionClickRowInfo {
                 wrapped: false,
                 cells: (0..5).map(|column| (column, 1)).collect(),
+                ..Default::default()
             },
         ];
 
@@ -3072,10 +3131,12 @@ mod tests {
             OptionClickRowInfo {
                 wrapped: true,
                 cells: vec![(0, 1), (1, 2), (3, 1)],
+                ..Default::default()
             },
             OptionClickRowInfo {
                 wrapped: false,
                 cells: vec![(0, 1), (1, 1)],
+                ..Default::default()
             },
         ];
 
@@ -3090,6 +3151,7 @@ mod tests {
         let rows = vec![OptionClickRowInfo {
             wrapped: false,
             cells: (0..5).map(|column| (column, 1)).collect(),
+            ..Default::default()
         }];
 
         assert_eq!(
@@ -3100,6 +3162,37 @@ mod tests {
             option_click_cursor_bytes(&rows, 0, 3, 0, 1, true),
             b"\x1bOD\x1bOD".to_vec()
         );
+    }
+
+    #[test]
+    fn option_click_clamps_to_semantic_input_boundaries() {
+        // Prompt occupies cols 0..4, command "echo hi" occupies cols 4..11,
+        // trailing whitespace occupies cols 11..20.
+        let rows = vec![OptionClickRowInfo {
+            wrapped: false,
+            cells: (0..20).map(|column| (column, 1)).collect(),
+            first_input_col: Some(4),
+            last_input_end_col: Some(11),
+        }];
+
+        // Clicking inside the prompt (col 1) from cursor at col 7 stops at col 4.
+        assert_eq!(
+            option_click_cursor_bytes(&rows, 0, 7, 0, 1, false),
+            b"\x1b[D\x1b[D\x1b[D".to_vec()
+        );
+        // Clicking trailing whitespace (col 18) from cursor at col 7 stops at col 11.
+        assert_eq!(
+            option_click_cursor_bytes(&rows, 0, 7, 0, 18, false),
+            b"\x1b[C\x1b[C\x1b[C\x1b[C".to_vec()
+        );
+        // Clicking empty prompt trailing whitespace when cursor is at col 4 with no input sends nothing.
+        let empty_input = vec![OptionClickRowInfo {
+            wrapped: false,
+            cells: (0..20).map(|column| (column, 1)).collect(),
+            first_input_col: Some(4),
+            last_input_end_col: None,
+        }];
+        assert!(option_click_cursor_bytes(&empty_input, 0, 4, 0, 12, false).is_empty());
     }
 
     #[test]

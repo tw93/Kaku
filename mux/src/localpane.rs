@@ -38,6 +38,64 @@ use wezterm_term::{
 };
 
 const PROC_INFO_CACHE_TTL: Duration = Duration::from_millis(300);
+const REGEX_CACHE_CAPACITY: usize = 8;
+
+lazy_static::lazy_static! {
+    static ref SEARCH_REGEX_CACHE: Mutex<Vec<(String, Arc<Regex>)>> = Mutex::new(Vec::new());
+}
+
+fn compile_cached_regex(pattern: &str) -> Result<Arc<Regex>, fancy_regex::Error> {
+    {
+        let mut cache = SEARCH_REGEX_CACHE.lock();
+        if let Some(pos) = cache.iter().position(|(key, _)| key == pattern) {
+            let entry = cache.remove(pos);
+            let re = Arc::clone(&entry.1);
+            cache.push(entry);
+            return Ok(re);
+        }
+    }
+    let compiled = Arc::new(Regex::new(pattern)?);
+    let mut cache = SEARCH_REGEX_CACHE.lock();
+    if let Some(pos) = cache.iter().position(|(key, _)| key == pattern) {
+        cache.remove(pos);
+    } else if cache.len() >= REGEX_CACHE_CAPACITY {
+        cache.remove(0);
+    }
+    cache.push((pattern.to_string(), Arc::clone(&compiled)));
+    Ok(compiled)
+}
+
+/// Zero-allocation case-insensitive ASCII substring search over an ASCII haystack.
+/// Calls `on_match(byte_idx, matched_slice)` for each non-overlapping occurrence.
+fn for_each_ascii_case_insensitive_match<'a>(
+    haystack: &'a str,
+    needle_lower: &[u8],
+    mut on_match: impl FnMut(usize, &'a str),
+) {
+    let nlen = needle_lower.len();
+    if nlen == 0 {
+        return;
+    }
+    let bytes = haystack.as_bytes();
+    if nlen > bytes.len() {
+        return;
+    }
+    let first_lo = needle_lower[0];
+    let first_hi = first_lo.to_ascii_uppercase();
+    let mut i = 0;
+    let limit = bytes.len() - nlen;
+    while i <= limit {
+        let b = bytes[i];
+        if (b == first_lo || b == first_hi)
+            && bytes[i + 1..i + nlen].eq_ignore_ascii_case(&needle_lower[1..])
+        {
+            on_match(i, &haystack[i..i + nlen]);
+            i += nlen;
+        } else {
+            i += 1;
+        }
+    }
+}
 
 #[derive(Debug)]
 enum ProcessState {
@@ -807,25 +865,27 @@ impl Pane for LocalPane {
 
         enum CompiledPattern {
             CaseSensitiveString(String),
-            CaseInSensitiveString(String),
-            Regex(Regex),
+            CaseInSensitiveString { lower: String, is_ascii: bool },
+            Regex(Arc<Regex>),
         }
 
         let pattern = match pattern {
             Pattern::CaseSensitiveString(s) => CompiledPattern::CaseSensitiveString(s),
             Pattern::CaseInSensitiveString(s) => {
-                // normalize the case so we match everything lowercase
-                CompiledPattern::CaseInSensitiveString(s.to_lowercase())
+                let lower = s.to_lowercase();
+                let is_ascii = lower.is_ascii();
+                CompiledPattern::CaseInSensitiveString { lower, is_ascii }
             }
             Pattern::CaseSmartString(s) => {
                 if s.chars().any(|c| c.is_uppercase()) {
                     CompiledPattern::CaseSensitiveString(s)
                 } else {
-                    // normalize the case so we match everything lowercase
-                    CompiledPattern::CaseInSensitiveString(s.to_lowercase())
+                    let lower = s.to_lowercase();
+                    let is_ascii = lower.is_ascii();
+                    CompiledPattern::CaseInSensitiveString { lower, is_ascii }
                 }
             }
-            Pattern::Regex(r) => CompiledPattern::Regex(Regex::new(&r)?),
+            Pattern::Regex(r) => CompiledPattern::Regex(compile_cached_regex(&r)?),
         };
 
         let mut results = vec![];
@@ -858,15 +918,10 @@ impl Pane for LocalPane {
                 return true;
             }
 
-            let haystack = match &pattern {
-                CompiledPattern::CaseInSensitiveString(_) => Cow::Owned(haystack.to_lowercase()),
-                _ => haystack,
-            };
             let mut coords = None;
 
             match &pattern {
-                CompiledPattern::CaseInSensitiveString(s)
-                | CompiledPattern::CaseSensitiveString(s) => {
+                CompiledPattern::CaseSensitiveString(s) => {
                     for (idx, s) in haystack.match_indices(s) {
                         found_match(
                             s,
@@ -877,6 +932,38 @@ impl Pane for LocalPane {
                             &mut coords,
                             &mut results,
                         );
+                    }
+                }
+                CompiledPattern::CaseInSensitiveString { lower, is_ascii } => {
+                    if *is_ascii && haystack.is_ascii() {
+                        for_each_ascii_case_insensitive_match(
+                            &haystack,
+                            lower.as_bytes(),
+                            |idx, matched| {
+                                found_match(
+                                    matched,
+                                    idx,
+                                    lines,
+                                    stable_idx,
+                                    &mut uniq_matches,
+                                    &mut coords,
+                                    &mut results,
+                                );
+                            },
+                        );
+                    } else {
+                        let lowered = haystack.to_lowercase();
+                        for (idx, s) in lowered.match_indices(lower) {
+                            found_match(
+                                s,
+                                idx,
+                                lines,
+                                stable_idx,
+                                &mut uniq_matches,
+                                &mut coords,
+                                &mut results,
+                            );
+                        }
                     }
                 }
                 CompiledPattern::Regex(re) => {
@@ -1842,5 +1929,30 @@ mod tests {
             "exited child must not remain live"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ascii_case_insensitive_search_finds_non_overlapping_matches() {
+        let mut found = Vec::new();
+        for_each_ascii_case_insensitive_match(
+            "Error: foo ERROR bar error",
+            b"error",
+            |idx, slice| found.push((idx, slice.to_string())),
+        );
+        assert_eq!(
+            found,
+            vec![
+                (0, "Error".to_string()),
+                (11, "ERROR".to_string()),
+                (21, "error".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn search_regex_cache_reuses_compiled_arc() {
+        let first = compile_cached_regex(r"error\s+\d+").unwrap();
+        let second = compile_cached_regex(r"error\s+\d+").unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
     }
 }

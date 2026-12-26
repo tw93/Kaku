@@ -5672,7 +5672,7 @@ config.enable_scroll_bar = false
 config.front_end = 'WebGpu'
 config.webgpu_power_preference = 'LowPower'
 config.animation_fps = 60
-config.max_fps = 60
+config.max_fps = 120
 config.status_update_interval = 1000
 
 -- ===== Pane Layout & Focus =====

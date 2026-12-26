@@ -194,27 +194,76 @@ struct PaneContentPayload {
     lines: Vec<wezterm_term::Line>,
 }
 
+/// Captured scrollback lines waiting to be serialized and written to disk.
+struct PendingSidecar {
+    pane_id: PaneId,
+    lines: Vec<wezterm_term::Line>,
+    cols: usize,
+    rows: usize,
+}
+
+/// In-memory snapshot captured on the main thread before background I/O.
+struct CapturedSession {
+    content_dir_name: String,
+    windows: Vec<SavedWindowSnapshot>,
+    pending_sidecars: Vec<PendingSidecar>,
+    snapshot_errors: bool,
+    snapshot_consumed: bool,
+}
+
+fn attach_sidecar_refs(
+    node: &mut SavedPaneNode,
+    refs: &std::collections::HashMap<PaneId, PaneContentRef>,
+) {
+    match node {
+        SavedPaneNode::Empty => {}
+        SavedPaneNode::Split { left, right, .. } => {
+            attach_sidecar_refs(left, refs);
+            attach_sidecar_refs(right, refs);
+        }
+        SavedPaneNode::Leaf(entry) => {
+            if let Some(content_ref) = refs.get(&entry.pane_id) {
+                entry.content_ref = Some(content_ref.clone());
+            }
+        }
+    }
+}
+
 impl SavedPaneNode {
     fn from_live(
         node: PaneNode,
         mux: &Mux,
         content_dir: Option<&std::path::Path>,
+        pending_sidecars: Option<&mut Vec<PendingSidecar>>,
         capture_resume: Option<bool>,
     ) -> anyhow::Result<Self> {
         match node {
             PaneNode::Empty => Ok(Self::Empty),
-            PaneNode::Split { left, right, node } => Ok(Self::collapse_split(
-                Self::from_live(*left, mux, content_dir, capture_resume)?,
-                Self::from_live(*right, mux, content_dir, capture_resume)?,
-                node,
-            )),
+            PaneNode::Split { left, right, node } => {
+                let mut pending = pending_sidecars;
+                let left = Self::from_live(
+                    *left,
+                    mux,
+                    content_dir,
+                    pending.as_deref_mut(),
+                    capture_resume,
+                )?;
+                let right = Self::from_live(*right, mux, content_dir, pending, capture_resume)?;
+                Ok(Self::collapse_split(left, right, node))
+            }
             PaneNode::Leaf(entry) => {
                 let pane_id = entry.pane_id;
                 // A pane can sit in the tab tree while already gone from the
                 // mux (just closed and not pruned yet, or a detached domain).
                 // Failing the whole tree there would silently drop every other
                 // tab in this window from the snapshot, so drop just this leaf.
-                match SavedPaneEntry::from_live(entry, mux, content_dir, capture_resume) {
+                match SavedPaneEntry::from_live(
+                    entry,
+                    mux,
+                    content_dir,
+                    pending_sidecars,
+                    capture_resume,
+                ) {
                     Ok(entry) => Ok(Self::Leaf(entry)),
                     Err(err) => {
                         log::warn!("session snapshot skips pane {pane_id}: {err:#}");
@@ -269,6 +318,7 @@ impl SavedPaneEntry {
         entry: PaneEntry,
         mux: &Mux,
         content_dir: Option<&std::path::Path>,
+        pending_sidecars: Option<&mut Vec<PendingSidecar>>,
         capture_resume: Option<bool>,
     ) -> anyhow::Result<Self> {
         let pane = mux
@@ -282,13 +332,24 @@ impl SavedPaneEntry {
             )
         })?;
 
-        // Best-effort: capture and write the scrollback sidecar. Any
-        // failure (capture returns None, write fails) drops back to
-        // `content_ref: None` so the structural snapshot still saves.
-        let content_ref = content_dir.and_then(|dir| {
-            let (lines, cols, rows) = capture_pane_content(&pane, PANE_CONTENT_CAP_LINES)?;
-            write_pane_sidecar(dir, entry.pane_id, lines, cols, rows)
-        });
+        // Best-effort: capture scrollback lines either for immediate sidecar
+        // write or deferred background serialization.
+        let content_ref = if let Some(pending) = pending_sidecars {
+            if let Some((lines, cols, rows)) = capture_pane_content(&pane, PANE_CONTENT_CAP_LINES) {
+                pending.push(PendingSidecar {
+                    pane_id: entry.pane_id,
+                    lines,
+                    cols,
+                    rows,
+                });
+            }
+            None
+        } else {
+            content_dir.and_then(|dir| {
+                let (lines, cols, rows) = capture_pane_content(&pane, PANE_CONTENT_CAP_LINES)?;
+                write_pane_sidecar(dir, entry.pane_id, lines, cols, rows)
+            })
+        };
 
         let program_resume = capture_resume
             .and_then(|for_shutdown| pane.get_program_resume(for_shutdown))
@@ -777,6 +838,12 @@ const PERIODIC_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(60);
 /// snapshot and its scrollback sidecars remain the only complete copy, so
 /// this process must not replace or delete them on exit.
 static SNAPSHOT_RESTORE_INCOMPLETE: AtomicBool = AtomicBool::new(false);
+static PERIODIC_SAVE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+fn session_write_lock() -> &'static Mutex<()> {
+    static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
 
 fn logically_closed() -> &'static Mutex<HashSet<MuxWindowId>> {
     static SET: std::sync::OnceLock<Mutex<HashSet<MuxWindowId>>> = std::sync::OnceLock::new();
@@ -877,7 +944,10 @@ fn periodic_save_due(owner: bool, current_generation: u64, saved_generation: u64
 }
 
 /// Refresh the session snapshot while running, at most once per interval and
-/// only after a window, tab or pane change. The exit save stays the final word.
+/// only after a window, tab or pane change. Captures pane lines on the main
+/// thread, then offloads bincode encoding, sidecar writes, fsync, and GC to a
+/// background worker thread so the UI never stutters. The exit save stays the
+/// final synchronous word and serializes behind `session_write_lock()`.
 pub fn start_periodic_session_snapshot() {
     spawn(async move {
         let mut saved_generation = SESSION_GENERATION.load(Ordering::Acquire);
@@ -896,8 +966,20 @@ pub fn start_periodic_session_snapshot() {
             {
                 continue;
             }
+            if PERIODIC_SAVE_IN_FLIGHT
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                continue;
+            }
             let started = std::time::Instant::now();
-            match save_session_snapshot() {
+            let captured = capture_session_snapshot(false);
+            let result = match captured {
+                Some(captured) => smol::unblock(move || persist_captured_session(captured)).await,
+                None => Ok(()),
+            };
+            PERIODIC_SAVE_IN_FLIGHT.store(false, Ordering::Release);
+            match result {
                 Ok(()) => {
                     saved_generation = generation;
                     log::debug!("periodic session snapshot saved in {:?}", started.elapsed());
@@ -1013,6 +1095,7 @@ fn retained_active_idx(original_active: usize, retained: &[usize]) -> usize {
 fn build_snapshot_for_window(
     window_id: MuxWindowId,
     content_dir: Option<&std::path::Path>,
+    mut pending_sidecars: Option<&mut Vec<PendingSidecar>>,
     capture_resume: Option<bool>,
 ) -> anyhow::Result<SavedWindowSnapshot> {
     let mux = Mux::get();
@@ -1023,8 +1106,13 @@ fn build_snapshot_for_window(
     let mut tabs = Vec::new();
     let mut retained = Vec::new();
     for (idx, tab) in window.iter().enumerate() {
-        let pane_tree =
-            SavedPaneNode::from_live(tab.codec_pane_tree(), &mux, content_dir, capture_resume)?;
+        let pane_tree = SavedPaneNode::from_live(
+            tab.codec_pane_tree(),
+            &mux,
+            content_dir,
+            pending_sidecars.as_deref_mut(),
+            capture_resume,
+        )?;
         if pane_tree.is_empty() {
             // Every pane in this tab was unresolvable; restoring it would
             // produce a tab with nothing in it.
@@ -1131,7 +1219,7 @@ pub fn save_closed_window_snapshot(window_id: MuxWindowId) -> anyhow::Result<()>
         );
     }
     // Intentionally closing a window discards OSC 7577 resume records per spec.
-    let snapshot = match build_snapshot_for_window(window_id, Some(&content_dir), None) {
+    let snapshot = match build_snapshot_for_window(window_id, Some(&content_dir), None, None) {
         Ok(s) => s,
         Err(e) => {
             // The envelope will never reference this dir; drop its sidecars.
@@ -1188,21 +1276,17 @@ fn snapshot_save_due(checkpoint: bool) -> bool {
     )
 }
 
-pub fn save_session_snapshot() -> anyhow::Result<()> {
-    save_session_snapshot_impl(false)
-}
-
 pub fn save_session_checkpoint() -> anyhow::Result<()> {
     save_session_snapshot_impl(true)
 }
 
-fn save_session_snapshot_impl(checkpoint: bool) -> anyhow::Result<()> {
+fn capture_session_snapshot(checkpoint: bool) -> Option<CapturedSession> {
     if !snapshot_save_due(checkpoint) {
-        return Ok(());
+        return None;
     }
     if should_preserve_existing_session_snapshot() {
         log::warn!("preserving session snapshot after an incomplete startup restore");
-        return Ok(());
+        return None;
     }
 
     let mux = Mux::get();
@@ -1210,21 +1294,14 @@ fn save_session_snapshot_impl(checkpoint: bool) -> anyhow::Result<()> {
     window_ids.sort();
 
     let content_dir_name = new_content_dir_name("session");
-    let content_dir = content_root_dir().join(&content_dir_name);
-    if let Err(e) = config::create_user_owned_dirs(&content_dir) {
-        log::debug!(
-            "scrollback dir {} could not be created: {e:#}",
-            content_dir.display()
-        );
-    }
-
     let mut windows = Vec::new();
+    let mut pending_sidecars = Vec::new();
     let mut snapshot_errors = false;
     for id in window_ids {
         if is_window_logically_closed(id) || is_hotkey_window(id) {
             continue;
         }
-        match build_snapshot_for_window(id, Some(&content_dir), Some(checkpoint)) {
+        match build_snapshot_for_window(id, None, Some(&mut pending_sidecars), Some(checkpoint)) {
             Ok(snap) => windows.push(snap),
             Err(err) => {
                 snapshot_errors = true;
@@ -1233,32 +1310,62 @@ fn save_session_snapshot_impl(checkpoint: bool) -> anyhow::Result<()> {
         }
     }
 
+    Some(CapturedSession {
+        content_dir_name,
+        windows,
+        pending_sidecars,
+        snapshot_errors,
+        snapshot_consumed: SNAPSHOT_CONSUMED.load(Ordering::Acquire),
+    })
+}
+
+fn persist_captured_session(mut captured: CapturedSession) -> anyhow::Result<()> {
+    let _write_guard = session_write_lock().lock();
+
     // Don't overwrite a useful saved session with a session that is entirely
     // trivial (e.g. a single fresh shell prompt the user opened and closed).
-    if windows.is_empty() {
-        let _ = std::fs::remove_dir_all(&content_dir);
-        // No window survived because the user closed every one of them
-        // (logically closed and hidden, or already gone from the mux).
-        // Keeping the previous snapshot would resurrect those tabs with
-        // stale content on the next launch, so drop it. Only a process that
-        // actually consumed the snapshot may do this: a secondary instance
-        // that never restored (e.g. spawned to run one command) must not
-        // destroy the main session, and a capture error is not intentional
-        // closure either.
-        if should_remove_empty_session_file(
-            SNAPSHOT_CONSUMED.load(Ordering::Acquire),
-            snapshot_errors,
-        ) {
+    if captured.windows.is_empty() {
+        if should_remove_empty_session_file(captured.snapshot_consumed, captured.snapshot_errors) {
             let _ = std::fs::remove_file(session_file());
             gc_kept_content_dirs();
         }
         return Ok(());
     }
+
+    let content_dir = content_root_dir().join(&captured.content_dir_name);
+    if !captured.pending_sidecars.is_empty() {
+        if let Err(e) = config::create_user_owned_dirs(&content_dir) {
+            log::debug!(
+                "scrollback dir {} could not be created: {e:#}",
+                content_dir.display()
+            );
+        }
+        let mut refs = std::collections::HashMap::new();
+        for sidecar in captured.pending_sidecars {
+            if let Some(content_ref) = write_pane_sidecar(
+                &content_dir,
+                sidecar.pane_id,
+                sidecar.lines,
+                sidecar.cols,
+                sidecar.rows,
+            ) {
+                refs.insert(sidecar.pane_id, content_ref);
+            }
+        }
+        if !refs.is_empty() {
+            for window in &mut captured.windows {
+                for tab in &mut window.tabs {
+                    attach_sidecar_refs(&mut tab.pane_tree, &refs);
+                }
+            }
+        }
+    }
+
     // Only guard the old file while it has not been consumed: once this
     // process restored it, a trivial live session reflects tabs the user
     // closed after the restore and must replace the snapshot, not lose to it.
-    if windows.len() == 1 && !SNAPSHOT_CONSUMED.load(Ordering::Acquire) {
-        let w = &windows[0];
+    if captured.windows.len() == 1 && !captured.snapshot_consumed {
+        let w = &captured.windows[0];
         let mut leaves = Vec::new();
         if let Some(t) = w.tabs.first() {
             collect_leaf_entries(&t.pane_tree, &mut leaves);
@@ -1274,8 +1381,8 @@ fn save_session_snapshot_impl(checkpoint: bool) -> anyhow::Result<()> {
 
     let session = SavedSession {
         version: SNAPSHOT_VERSION,
-        content_dir: content_dir_name,
-        windows,
+        content_dir: captured.content_dir_name,
+        windows: captured.windows,
     };
     let result = write_json_atomic(&session_file(), &session);
     match &result {
@@ -1287,6 +1394,13 @@ fn save_session_snapshot_impl(checkpoint: bool) -> anyhow::Result<()> {
         }
     }
     result
+}
+
+fn save_session_snapshot_impl(checkpoint: bool) -> anyhow::Result<()> {
+    let Some(captured) = capture_session_snapshot(checkpoint) else {
+        return Ok(());
+    };
+    persist_captured_session(captured)
 }
 
 /// Sweep `session_content/` so only the directories referenced by the
@@ -2579,7 +2693,7 @@ mod tests {
             .split("pub fn save_closed_window_snapshot(")
             .nth(1)
             .unwrap()
-            .split("pub fn save_session_snapshot()")
+            .split("pub fn save_session_checkpoint()")
             .next()
             .unwrap();
         assert!(
@@ -2587,7 +2701,7 @@ mod tests {
                 < closed.find("build_snapshot_for_window").unwrap()
         );
         let session = source
-            .split("pub fn save_session_snapshot()")
+            .split("pub fn save_session_checkpoint()")
             .nth(1)
             .unwrap()
             .split("async fn")

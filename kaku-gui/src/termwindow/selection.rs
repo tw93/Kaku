@@ -182,6 +182,9 @@ impl super::TermWindow {
         E: Into<anyhow::Error>,
     {
         let result = result.map_err(Into::into);
+        if result.is_ok() {
+            mux::note_interactive_input();
+        }
 
         // Per-pane overlays own their input and may share the underlying pane id.
         // Preserve the terminal selection while an overlay handles the event.

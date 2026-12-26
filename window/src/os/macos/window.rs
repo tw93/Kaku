@@ -8585,6 +8585,15 @@ impl WindowView {
     }
 
     fn mouse_common(this: &mut Object, nsevent: id, kind: MouseEventKind) {
+        Self::mouse_common_with_strip_modifiers(this, nsevent, kind, Modifiers::NONE);
+    }
+
+    fn mouse_common_with_strip_modifiers(
+        this: &mut Object,
+        nsevent: id,
+        kind: MouseEventKind,
+        strip_modifiers: Modifiers,
+    ) {
         let view = this as id;
         let coords;
         let mouse_buttons;
@@ -8602,7 +8611,7 @@ impl WindowView {
                 f64::copysign(backing_rect.size.height, point.y),
             );
             mouse_buttons = decode_mouse_buttons(NSEvent::pressedMouseButtons(nsevent));
-            modifiers = key_modifiers(nsevent.modifierFlags());
+            modifiers = key_modifiers(nsevent.modifierFlags()) & !strip_modifiers;
             screen_coords = NSEvent::mouseLocation(nsevent);
             // Capture the true content origin: inferring it in the gui layer
             // as screen_coords - coords mixes the primary screen's scale with
@@ -8724,21 +8733,9 @@ impl WindowView {
         let precise = unsafe { nsevent.hasPreciseScrollingDeltas() } == YES;
         let raw_vert_delta = unsafe { nsevent.scrollingDeltaY() };
         let raw_horz_delta = unsafe { nsevent.scrollingDeltaX() };
-        let scale = if precise {
-            // Devices with precise deltas report number of pixels scrolled.
-            // At this layer we don't know how many pixels comprise a cell
-            // in the terminal widget, and our abstraction doesn't allow being
-            // told what that amount should be, so we come up with a hard
-            // coded factor based on the likely default font size and dpi
-            // to make the scroll speed feel a bit better.
-            15.0
-        } else {
-            // Whereas imprecise deltas report the number of lines scrolled,
-            // so we want to report those lines here wholesale.
-            1.0
-        };
-        let mut vert_delta = raw_vert_delta / scale;
-        let mut horz_delta = raw_horz_delta / scale;
+        let momentum_phase: u64 = unsafe { msg_send![nsevent, momentumPhase] };
+        let mut vert_delta = raw_vert_delta;
+        let mut horz_delta = raw_horz_delta;
         let mut suppress_vert = false;
         let mut suppress_horz = false;
         if precise {
@@ -8758,6 +8755,17 @@ impl WindowView {
                 Ok(inner) => inner,
                 Err(_) => return,
             };
+
+            let scale = if precise {
+                // Scale pixel-precise trackpad deltas against the configured cell
+                // height so scroll cadence stays consistent across font sizes.
+                (inner.config.font_size * inner.config.line_height * 0.85).clamp(12.0, 32.0)
+            } else {
+                // Imprecise mouse wheels already report line counts.
+                1.0
+            };
+            vert_delta /= scale;
+            horz_delta /= scale;
 
             if suppress_horz {
                 inner.hscroll_remainder = 0.;
@@ -8817,7 +8825,14 @@ impl WindowView {
         } else {
             MouseEventKind::HorzWheel(round_away_from_zero(horz_delta))
         };
-        Self::mouse_common(this, nsevent, kind);
+        // Strip Cmd during inertial momentum scrolling so pressing Cmd for a
+        // shortcut right after flicking the trackpad does not trigger Cmd+Wheel zoom.
+        let strip_modifiers = if momentum_phase != 0 {
+            Modifiers::SUPER
+        } else {
+            Modifiers::NONE
+        };
+        Self::mouse_common_with_strip_modifiers(this, nsevent, kind, strip_modifiers);
     }
 
     extern "C" fn right_mouse_down(this: &mut Object, _sel: Sel, nsevent: id) {
@@ -10017,13 +10032,41 @@ impl WindowView {
                 inner.invalidated = false;
                 inner.paint_throttled = true;
                 let window_id = inner.window_id;
-                let max_fps = inner.config.max_fps;
+                let max_fps = inner.config.max_fps.max(1);
                 let events = inner.events.clone();
                 drop(inner);
+                let screen_max_fps: Option<u64> = unsafe {
+                    let ns_window: id = msg_send![view as id, window];
+                    let screen: id = if ns_window != nil {
+                        msg_send![ns_window, screen]
+                    } else {
+                        nil
+                    };
+                    if screen != nil {
+                        let has_max_fps: BOOL =
+                            msg_send![screen, respondsToSelector: sel!(maximumFramesPerSecond)];
+                        if has_max_fps == YES {
+                            let fps: NSInteger = msg_send![screen, maximumFramesPerSecond];
+                            if fps > 0 {
+                                Some(fps as u64)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                let effective_fps = screen_max_fps
+                    .map(|screen_fps| max_fps.min(screen_fps))
+                    .unwrap_or(max_fps)
+                    .max(1);
+                let frame_interval = std::time::Duration::from_micros(1_000_000 / effective_fps);
                 events.dispatch(WindowEvent::NeedRepaint);
                 promise::spawn::spawn(async move {
-                    async_io::Timer::after(std::time::Duration::from_millis(1000 / max_fps as u64))
-                        .await;
+                    async_io::Timer::after(frame_interval).await;
                     Connection::with_window_inner(window_id, move |inner| {
                         if let Some(window_view) = WindowView::get_this(unsafe { &**inner.view }) {
                             let mut state = window_view.inner.borrow_mut();

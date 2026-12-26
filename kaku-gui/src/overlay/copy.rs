@@ -39,7 +39,7 @@ lazy_static::lazy_static! {
 // Limit SAVED_PATTERN entries to avoid unbounded growth when tabs are repeatedly opened/closed.
 const MAX_SAVED_PATTERNS: usize = 64;
 
-const SEARCH_CHUNK_SIZE: StableRowIndex = 1000;
+const SEARCH_CHUNK_SIZE: StableRowIndex = 4000;
 
 pub struct CopyOverlay {
     delegate: Arc<dyn Pane>,
@@ -286,7 +286,7 @@ impl CopyRenderable {
         let pane_id = self.delegate.pane_id();
 
         promise::spawn::spawn(async move {
-            smol::Timer::after(Duration::from_millis(350)).await;
+            smol::Timer::after(Duration::from_millis(24)).await;
             window.notify(TermWindowNotif::Apply(Box::new(move |term_window| {
                 let state = term_window.pane_state(pane_id);
                 if let Some(overlay) = state.overlay.as_ref() {

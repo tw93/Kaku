@@ -186,6 +186,36 @@ const BUFSIZE: usize = 256 * 1024;
 /// see a steady stream of updates.
 const PANE_OUTPUT_NOTIFY_THROTTLE: Duration = Duration::from_millis(8);
 
+/// Window after interactive keyboard input during which small PTY output
+/// bursts bypass coalescing and throttle delays so single-keystroke echo
+/// lands on the very next display frame.
+const INTERACTIVE_ECHO_WINDOW: Duration = Duration::from_millis(25);
+const INTERACTIVE_ECHO_MAX_BYTES: usize = 512;
+
+static INTERACTIVE_CLOCK_ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+static LAST_INTERACTIVE_INPUT_US: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn interactive_clock_us() -> u64 {
+    let origin = INTERACTIVE_CLOCK_ORIGIN.get_or_init(Instant::now);
+    // Offset by 1 so 0 remains the sentinel for "no input observed yet".
+    (origin.elapsed().as_micros() as u64).saturating_add(1)
+}
+
+/// Record that interactive user input was just dispatched to a pane.
+pub fn note_interactive_input() {
+    LAST_INTERACTIVE_INPUT_US.store(interactive_clock_us(), Ordering::Release);
+}
+
+/// Returns true if interactive user input occurred within `window`.
+pub fn interactive_input_is_recent(window: Duration) -> bool {
+    let last = LAST_INTERACTIVE_INPUT_US.load(Ordering::Acquire);
+    if last == 0 {
+        return false;
+    }
+    interactive_clock_us().saturating_sub(last) <= window.as_micros() as u64
+}
+
 /// Per-parse-thread throttle state for `PaneOutput` notifications.
 #[derive(Default)]
 struct PaneOutputNotifyState {
@@ -194,6 +224,14 @@ struct PaneOutputNotifyState {
 }
 
 impl PaneOutputNotifyState {
+    /// Fire a `PaneOutput` notification immediately, bypassing throttle.
+    /// Used on the interactive echo fast-path so typed characters do not
+    /// wait behind the burst throttle window.
+    fn notify_immediate(&mut self, pane_id: PaneId) {
+        self.last_fire = Some(Instant::now());
+        self.pending = false;
+        Mux::notify_from_any_thread(MuxNotification::PaneOutput(pane_id));
+    }
     /// Fire a `PaneOutput` notification immediately if at least
     /// `PANE_OUTPUT_NOTIFY_THROTTLE` has elapsed since the previous fire,
     /// otherwise mark a deferred fire to be flushed later.
@@ -464,6 +502,13 @@ fn parse_buffered_data(
                             synchronized_output.end();
                             flush = true;
                         }
+                        Action::CSI(CSI::Mode(Mode::QueryDecPrivateMode(
+                            DecPrivateMode::Code(DecPrivateModeCode::SynchronizedOutput),
+                        ))) => {
+                            // Flush immediately so TerminalState answers DECRQM 2026
+                            // even while a synchronized frame is open.
+                            flush = true;
+                        }
                         Action::CSI(CSI::Device(dev)) if matches!(**dev, Device::SoftReset) => {
                             synchronized_output.end();
                             flush = true;
@@ -491,11 +536,14 @@ fn parse_buffered_data(
                     }
                 }
                 if !actions.is_empty() && !synchronized_output.active {
+                    let interactive_echo = action_size < INTERACTIVE_ECHO_MAX_BYTES
+                        && interactive_input_is_recent(INTERACTIVE_ECHO_WINDOW);
                     // If we haven't accumulated too much data,
                     // pause for a short while to increase the chances
                     // that we coalesce a full "frame" from an unoptimized
-                    // TUI program
-                    if action_size < buf.len() {
+                    // TUI program. Skip that wait on small interactive echo
+                    // right after a keystroke so typing feels instantaneous.
+                    if !interactive_echo && action_size < buf.len() {
                         let poll_delay = match deadline {
                             None => {
                                 deadline.replace(Instant::now() + delay);
@@ -521,7 +569,11 @@ fn parse_buffered_data(
                     }
 
                     send_actions_to_mux(&pane, pane_id, &dead, std::mem::take(&mut actions));
-                    notify_state.maybe_notify(pane_id);
+                    if interactive_echo {
+                        notify_state.notify_immediate(pane_id);
+                    } else {
+                        notify_state.maybe_notify(pane_id);
+                    }
                     deadline = None;
                     action_size = 0;
                 }
@@ -2029,5 +2081,11 @@ mod tests {
         state.end();
 
         assert!(!state.is_due(start + Duration::from_secs(2), 1000, true));
+    }
+
+    #[test]
+    fn interactive_input_window_tracks_recent_input() {
+        super::note_interactive_input();
+        assert!(super::interactive_input_is_recent(Duration::from_secs(1)));
     }
 }

@@ -335,6 +335,10 @@ pub struct TerminalState {
     /// Reverse video mode
     reverse_video_mode: bool,
 
+    /// Synchronized Output mode (?2026h / ?2026l), mirrored here so DECRQM 2026
+    /// reports the live set/reset state accurately.
+    synchronized_output_mode: bool,
+
     /// https://vt100.net/docs/vt510-rm/DECOM.html
     /// When OriginMode is enabled, cursor is constrained to the
     /// scroll region and its position is relative to the scroll
@@ -635,6 +639,7 @@ impl TerminalState {
             dec_auto_wrap: true,
             reverse_wraparound_mode: false,
             reverse_video_mode: false,
+            synchronized_output_mode: false,
             dec_origin_mode: false,
             insert: false,
             application_cursor_keys: false,
@@ -1619,6 +1624,7 @@ impl TerminalState {
 
                 self.reverse_wraparound_mode = false;
                 self.reverse_video_mode = false;
+                self.synchronized_output_mode = false;
                 self.bidi_enabled.take();
                 self.bidi_hint.take();
 
@@ -1924,19 +1930,19 @@ impl TerminalState {
             Mode::SetDecPrivateMode(DecPrivateMode::Code(
                 DecPrivateModeCode::SynchronizedOutput,
             )) => {
-                // This is handled in wezterm's mux
+                // Buffering is handled in mux, and we mirror the state here so
+                // DECRQM (?2026$p) reports the true active state.
+                self.synchronized_output_mode = true;
             }
             Mode::ResetDecPrivateMode(DecPrivateMode::Code(
                 DecPrivateModeCode::SynchronizedOutput,
             )) => {
-                // This is handled in wezterm's mux
+                self.synchronized_output_mode = false;
             }
             Mode::QueryDecPrivateMode(DecPrivateMode::Code(
                 DecPrivateModeCode::SynchronizedOutput,
             )) => {
-                // This is handled in wezterm's mux; if we get here, then it isn't enabled,
-                // so we always report false
-                self.decqrm_response(mode, true, false);
+                self.decqrm_response(mode, true, self.synchronized_output_mode);
             }
 
             Mode::SetDecPrivateMode(DecPrivateMode::Code(DecPrivateModeCode::SmoothScroll))
