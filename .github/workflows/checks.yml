@@ -201,6 +201,7 @@ jobs:
       - name: Guard guidance budget and source bans
         run: |
           python3 scripts/check_guidance_budget.py
+          python3 scripts/check_guidance_budget.py --self-test
           python3 scripts/check_source_bans.py
           python3 scripts/check_source_bans.py --self-test
 
