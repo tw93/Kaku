@@ -1,6 +1,6 @@
 ---
 name: kaku
-description: Drive Kaku panes from a coding agent running inside Kaku - split a pane for a dev server or tests, type into another pane, read its screen, wait for another agent or command to finish, and hand the user a command that needs their password or login. Use when TERM_PROGRAM is Kaku and WEZTERM_PANE is set. Not for other terminals.
+description: Drives Kaku panes via `kaku cli`: split panes, type into or read another pane, wait for commands, and hand off password/login commands. Use when TERM_PROGRAM is Kaku and WEZTERM_PANE is set. Not for other terminals.
 ---
 
 # Kaku for coding agents
