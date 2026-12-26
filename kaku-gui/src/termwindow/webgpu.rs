@@ -30,7 +30,8 @@ pub struct WebGpuState {
     pub config: RefCell<wgpu::SurfaceConfiguration>,
     pub dimensions: RefCell<Dimensions>,
     pub render_pipeline: wgpu::RenderPipeline,
-    shader_uniform_bind_group_layout: wgpu::BindGroupLayout,
+    uniform_buffer: wgpu::Buffer,
+    pub uniform_bind_group: wgpu::BindGroup,
     pub texture_bind_group_layout: wgpu::BindGroupLayout,
     pub texture_nearest_sampler: wgpu::Sampler,
     pub texture_linear_sampler: wgpu::Sampler,
@@ -72,6 +73,8 @@ pub struct WebGpuTexture {
     width: u32,
     height: u32,
     queue: Arc<wgpu::Queue>,
+    pub linear_bind_group: wgpu::BindGroup,
+    pub nearest_bind_group: wgpu::BindGroup,
 }
 
 impl std::ops::Deref for WebGpuTexture {
@@ -163,11 +166,42 @@ impl WebGpuTexture {
             label: Some("Texture Atlas"),
             view_formats: &view_formats,
         });
+        let texture_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let linear_bind_group = state.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            layout: &state.texture_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&texture_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&state.texture_linear_sampler),
+                },
+            ],
+            label: Some("linear bind group"),
+        });
+        let nearest_bind_group = state.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            layout: &state.texture_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&texture_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&state.texture_nearest_sampler),
+                },
+            ],
+            label: Some("nearest bind group"),
+        });
         Ok(Self {
             texture,
             width,
             height,
             queue: Arc::clone(&state.queue),
+            linear_bind_group,
+            nearest_bind_group,
         })
     }
 }
@@ -500,6 +534,20 @@ impl WebGpuState {
             cache: None,
         });
 
+        let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ShaderUniform Buffer"),
+            contents: bytemuck::cast_slice(&[ShaderUniform::default()]),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            layout: &shader_uniform_bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            }],
+            label: Some("ShaderUniform Bind Group"),
+        });
+
         Ok(Self {
             adapter_info,
             downlevel_caps,
@@ -510,7 +558,8 @@ impl WebGpuState {
             dimensions: RefCell::new(dimensions),
             render_pipeline,
             handle,
-            shader_uniform_bind_group_layout,
+            uniform_buffer,
+            uniform_bind_group,
             texture_bind_group_layout,
             texture_nearest_sampler,
             texture_linear_sampler,
@@ -518,22 +567,9 @@ impl WebGpuState {
         })
     }
 
-    pub fn create_uniform(&self, uniform: ShaderUniform) -> wgpu::BindGroup {
-        let buffer = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("ShaderUniform Buffer"),
-                contents: bytemuck::cast_slice(&[uniform]),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            });
-        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            layout: &self.shader_uniform_bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: buffer.as_entire_binding(),
-            }],
-            label: Some("ShaderUniform Bind Group"),
-        })
+    pub fn update_uniform(&self, uniform: ShaderUniform) {
+        self.queue
+            .write_buffer(&self.uniform_buffer, 0, bytemuck::cast_slice(&[uniform]));
     }
 
     #[allow(unused_mut)]

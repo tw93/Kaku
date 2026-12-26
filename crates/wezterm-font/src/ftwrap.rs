@@ -1202,6 +1202,26 @@ impl Library {
             }
         }
 
+        // Enable FreeType stem darkening for CFF/Type1/CID outlines so small
+        // terminal font sizes preserve stroke weight on macOS Retina displays.
+        {
+            let no_stem_darkening: FT_Bool = 0;
+            for module in [
+                b"cff\0".as_slice(),
+                b"type1\0".as_slice(),
+                b"t1cid\0".as_slice(),
+            ] {
+                unsafe {
+                    FT_Property_Set(
+                        lib.lib,
+                        module.as_ptr() as *const FT_String,
+                        b"no-stem-darkening\0" as *const u8 as *const FT_String,
+                        &no_stem_darkening as *const FT_Bool as *const _,
+                    );
+                }
+            }
+        }
+
         // Due to patent concerns, the freetype library disables the LCD
         // filtering feature by default, and since we always build our
         // own copy of freetype, it is likewise disabled by default for

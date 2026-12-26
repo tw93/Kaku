@@ -252,7 +252,7 @@ impl QuadAllocator for StagingLayer {
 
 pub struct WebGpuVertexBuffer {
     buf: wgpu::Buffer,
-    num_vertices: usize,
+    cpu_vertices: Vec<Vertex>,
     state: Rc<WebGpuState>,
 }
 
@@ -269,10 +269,10 @@ impl WebGpuVertexBuffer {
             buf: state.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("Vertex Buffer"),
                 size: (num_vertices * std::mem::size_of::<Vertex>()) as wgpu::BufferAddress,
-                usage: wgpu::BufferUsages::VERTEX,
-                mapped_at_creation: true,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
             }),
-            num_vertices,
+            cpu_vertices: vec![Vertex::default(); num_vertices],
             state: Rc::clone(state),
         }
     }
@@ -282,11 +282,9 @@ impl WebGpuVertexBuffer {
             return;
         }
 
-        let mut mapping = self.buf.slice(..).get_mapped_range_mut();
-        let mapped: &mut [Vertex] = bytemuck::cast_slice_mut(&mut mapping);
-        let copy_len = vertices.len().min(mapped.len());
+        let copy_len = vertices.len().min(self.cpu_vertices.len());
         if copy_len > 0 {
-            mapped[..copy_len].copy_from_slice(&vertices[..copy_len]);
+            self.cpu_vertices[..copy_len].copy_from_slice(&vertices[..copy_len]);
         }
     }
 
@@ -295,23 +293,24 @@ impl WebGpuVertexBuffer {
             return;
         }
 
-        let mapping = self.buf.slice(..).get_mapped_range();
-        let mapped: &[Vertex] = bytemuck::cast_slice(&mapping);
-        let copy_len = out.len().min(mapped.len());
+        let copy_len = out.len().min(self.cpu_vertices.len());
         if copy_len > 0 {
-            out[..copy_len].copy_from_slice(&mapped[..copy_len]);
+            out[..copy_len].copy_from_slice(&self.cpu_vertices[..copy_len]);
         }
     }
 
-    pub fn recreate(&mut self) -> wgpu::Buffer {
-        let mut new_buf = self.state.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Vertex Buffer"),
-            size: (self.num_vertices * std::mem::size_of::<Vertex>()) as wgpu::BufferAddress,
-            usage: wgpu::BufferUsages::VERTEX,
-            mapped_at_creation: true,
-        });
-        std::mem::swap(&mut new_buf, &mut self.buf);
-        new_buf
+    /// Upload the active prefix of CPU-staged vertices into the persistent GPU
+    /// buffer via `queue.write_buffer` and return a cloned handle for binding.
+    pub fn upload(&self, vertex_count: usize) -> wgpu::Buffer {
+        let upload_len = vertex_count.min(self.cpu_vertices.len());
+        if upload_len > 0 {
+            self.state.queue.write_buffer(
+                &self.buf,
+                0,
+                bytemuck::cast_slice(&self.cpu_vertices[..upload_len]),
+            );
+        }
+        self.buf.clone()
     }
 }
 
@@ -337,6 +336,10 @@ impl WebGpuIndexBuffer {
                     contents: bytemuck::cast_slice(indices),
                 }),
         }
+    }
+
+    pub fn buffer(&self) -> wgpu::Buffer {
+        self.buf.clone()
     }
 }
 

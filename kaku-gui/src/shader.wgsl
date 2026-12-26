@@ -90,35 +90,47 @@ fn vs_main(
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
   var color: vec4<f32>;
-  var linear_tex: vec4<f32> = textureSample(atlas_linear_tex, atlas_linear_sampler, in.tex);
-  var nearest_tex: vec4<f32> = textureSample(atlas_nearest_tex, atlas_nearest_sampler, in.tex);
-
   var hsv = in.hsv;
 
+  // Use textureSampleLevel(..., 0.0) so texture lookups are legal inside
+  // non-uniform branches and solid-color quads skip atlas reads completely.
   if in.has_color == IS_SOLID_COLOR {
     // Solid color block
     color = in.fg_color;
   } else if in.has_color == IS_BG_IMAGE {
     // Window background attachment
     // Apply window_background_image_opacity to the background image
-    color = linear_tex;
+    color = textureSampleLevel(atlas_linear_tex, atlas_linear_sampler, in.tex, 0.0);
     color.a *= in.fg_color.a;
   } else if in.has_color == IS_COLOR_EMOJI {
     // the texture is full color info (eg: color emoji glyph)
-    color = nearest_tex;
+    color = textureSampleLevel(atlas_nearest_tex, atlas_nearest_sampler, in.tex, 0.0);
   } else if in.has_color == IS_GRAY_SCALE {
     // Grayscale poly quad for non-aa text render layers
+    let nearest_tex = textureSampleLevel(atlas_nearest_tex, atlas_nearest_sampler, in.tex, 0.0);
     color = in.fg_color;
     color.a *= nearest_tex.a;
   } else if in.has_color == IS_GLYPH {
-    // the texture is the alpha channel/color mask
-    // and we need to tint with the fg_color
+    // Monochrome glyph coverage alpha tinted with fg_color.
+    // Apply perceptual luminance-aware gamma compensation so dark glyphs on
+    // light backgrounds retain Apple-like stroke density under sRGB linear
+    // blending without thickening light glyphs on dark themes.
+    let nearest_tex = textureSampleLevel(atlas_nearest_tex, atlas_nearest_sampler, in.tex, 0.0);
     color = in.fg_color;
-    color.a = nearest_tex.a;
+    let alpha = nearest_tex.a;
+    if alpha > 0.0 {
+      let luma = dot(color.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+      let gamma = mix(1.0, 0.78, clamp(1.0 - luma, 0.0, 1.0));
+      color.a = pow(alpha, gamma);
+    } else {
+      color.a = 0.0;
+    }
     hsv *= uniforms.foreground_text_hsb;
   }
 
-  color = apply_hsv(color, hsv);
+  if any(hsv != vec3<f32>(1.0, 1.0, 1.0)) {
+    color = apply_hsv(color, hsv);
+  }
 
   return color;
 }
