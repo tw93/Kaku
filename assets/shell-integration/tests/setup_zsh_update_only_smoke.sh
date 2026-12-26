@@ -574,8 +574,12 @@ b64_and_marks="$(
     # OSC 133;B, OSC 7, and WEZTERM_PROG all emit cleanly.
     b_mark="$(_kaku_semantic_line_init)"
     [[ "$b_mark" == $'\''\e]133;B\a'\'' ]] || { print -u2 "missing OSC 133;B"; exit 1; }
-    osc7="$(_kaku_osc7_precmd)"
-    [[ "$osc7" == $'\''\e]7;file://'\''* ]] || { print -u2 "missing OSC 7: $osc7"; exit 1; }
+    HOST="kakuhost" PWD="/Users/test/project" osc7_plain="$(_kaku_osc7_precmd)"
+    [[ "$osc7_plain" == $'\''\e]7;file://kakuhost/Users/test/project\e\\'\'' ]] \
+      || { print -u2 "bad plain OSC 7: $osc7_plain"; exit 1; }
+    HOST="kakuhost" PWD="/tmp/a%b c#d?e" osc7_special="$(_kaku_osc7_precmd)"
+    [[ "$osc7_special" == $'\''\e]7;file://kakuhost/tmp/a%25b%20c%23d%3Fe\e\\'\'' ]] \
+      || { print -u2 "bad encoded OSC 7: $osc7_special"; exit 1; }
     prog="$(_kaku_ai_preexec "pnpm dev")"
     [[ "$prog" == *"SetUserVar=WEZTERM_PROG="* ]] || { print -u2 "missing WEZTERM_PROG: $prog"; exit 1; }
     print -r -- "ok"

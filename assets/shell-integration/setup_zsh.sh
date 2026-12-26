@@ -1623,10 +1623,10 @@ _kaku_semantic_line_init() {
 _kaku_osc7_precmd() {
     (( \${+__p9k_instant_prompt_active} )) && return 0
     if [[ "\${TERM_PROGRAM:-}" == "Kaku" || ( -n "\${TMUX:-}" && -n "\${KAKU_SESSION:-}" ) ]]; then
-        local pwd_enc="\${PWD//%/%%25}"
+        local pwd_enc="\${PWD//\\%/%25}"
         pwd_enc="\${pwd_enc// /%20}"
-        pwd_enc="\${pwd_enc//#/%23}"
-        pwd_enc="\${pwd_enc//\?/%3F}"
+        pwd_enc="\${pwd_enc//\\#/%23}"
+        pwd_enc="\${pwd_enc//\\?/%3F}"
         printf '\033]7;file://%s%s\033\\' "\${HOST:-localhost}" "\$pwd_enc"
     fi
     return 0

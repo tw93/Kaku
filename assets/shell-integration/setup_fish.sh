@@ -940,7 +940,13 @@ end
 
 # === OSC 7: Working directory reporting ===
 function __kaku_osc7 --on-event fish_prompt
-    printf '\033]7;file://%s%s\033\\' (hostname) $PWD
+    set -l host $hostname
+    test -n "$host"; or set host localhost
+    set -l pwd_enc (string replace -a '%' '%25' -- $PWD)
+    set pwd_enc (string replace -a ' ' '%20' -- $pwd_enc)
+    set pwd_enc (string replace -a '#' '%23' -- $pwd_enc)
+    set pwd_enc (string replace -a '?' '%3F' -- $pwd_enc)
+    printf '\033]7;file://%s%s\033\\' $host $pwd_enc
 end
 
 # === OSC 133: Semantic prompt zones ===

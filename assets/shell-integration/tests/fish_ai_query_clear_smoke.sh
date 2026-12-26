@@ -54,9 +54,26 @@ grep -Fq 'if begin; test $_kaku_in_kaku = 1; or set -q KAKU_PROMPT_EVERYWHERE; e
 grep -Fq 'set -l capability_file "$HOME/.config/kaku/ai_inline_capability"' \
   "$kaku_fish" \
   || fail "generated kaku.fish did not read the inline AI capability"
+grep -Fq "string replace -a '%' '%25' -- \$PWD" \
+  "$kaku_fish" \
+  || fail "generated kaku.fish did not percent-encode OSC 7 paths"
 
 if command -v fish >/dev/null 2>&1; then
   fish_bin="$(command -v fish)"
+  special_dir="$tmp_dir/a%b c#d?e"
+  mkdir -p "$special_dir"
+  expected_special_dir="$(cd "$special_dir" && pwd -P)"
+  expected_special_enc="${expected_special_dir//%/%25}"
+  expected_special_enc="${expected_special_enc// /%20}"
+  expected_special_enc="${expected_special_enc//#/%23}"
+  expected_special_enc="${expected_special_enc//\?/%3F}"
+  osc7_special="$(env HOME="$HOME" TERM_PROGRAM=Kaku SPECIAL_DIR="$expected_special_dir" "$fish_bin" --no-config -c '
+    source "$HOME/.config/kaku/fish/kaku.fish" >/dev/null
+    cd "$SPECIAL_DIR"
+    __kaku_osc7
+  ')"
+  [[ "$osc7_special" == $'\e]7;file://'*$expected_special_enc$'\e\\' ]] \
+    || fail "fish OSC 7 did not percent-encode special path characters: $osc7_special"
   mouse_reset="$(env HOME="$HOME" TERM_PROGRAM=Kaku "$fish_bin" --no-config -c '
     source "$HOME/.config/kaku/fish/kaku.fish" >/dev/null
     __kaku_semantic_precmd
