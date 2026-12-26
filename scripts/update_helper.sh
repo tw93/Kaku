@@ -113,7 +113,7 @@ on_exit() {
   # is usually logout or shutdown, and reopening would fight it.
   if [[ "$rc" != 0 && "$KAKU_STOPPED" == 1 && "$INTERRUPTED" == 0 && -d "$TARGET_APP" ]]; then
     log "update failed, reopening $TARGET_APP"
-    /usr/bin/open "$TARGET_APP" || true
+    /usr/bin/open -n "$TARGET_APP" || /usr/bin/open "$TARGET_APP" || true
   fi
   if [[ "$HOLDS_LOCK" == 1 ]]; then
     /bin/rm -rf "$LOCK_DIR"
@@ -197,8 +197,11 @@ EOF
 # helper was still killed about a second after Kaku quit, while it was halfway
 # through replacing the app, though it already led its own process group: a new
 # group does not leave the app's coalition, and the system may reap an app's
-# subordinate processes (#591). A launchd job belongs to no app. When the gui
-# domain refuses the job (an ssh session, say), keep running inline.
+# subordinate processes (#591). On macOS 27.3, BTM can still attribute the
+# bootstrapped one-shot job to Kaku's coalition and unload it ~1s after Kaku
+# exits (#657), so we also complete the swap and refresh before stopping Kaku
+# and relaunch immediately after exit. When the gui domain refuses the job (an
+# ssh session, say), keep running inline.
 detach_to_launchd() {
   if [[ -n "${KAKU_UPDATE_JOB_LABEL:-}" || "${KAKU_UPDATE_INLINE:-}" == 1 ]]; then
     return 1
@@ -259,57 +262,30 @@ if ! acquire_lock; then
   exit 0
 fi
 
-# Stage the new bundle while Kaku still runs: a failed copy leaves Kaku running
-# and untouched, and the installed app is only missing between two renames
-# instead of for a whole copy (#591).
+# Stage, swap, and refresh shell integration while Kaku still runs:
+# 1. A failed copy or swap leaves the running Kaku untouched (#591).
+# 2. On macOS 27.3, BTM still attributes one-shot launchd jobs to Kaku's
+#    coalition and unloads them ~1s after Kaku exits (#657). Finishing all
+#    filesystem work before stopping Kaku guarantees the new bundle and
+#    update_completed marker are already in place even if BTM reaps the job.
 for stale in "${TARGET_APP}".incoming.*; do
   if [[ -d "$stale" && "$stale" != "$INCOMING_APP" ]]; then
     /bin/rm -rf "$stale"
   fi
 done
+if [[ -d "$TARGET_APP" ]]; then
+  for stale in "${TARGET_APP}".backup.*; do
+    if [[ -d "$stale" && "$stale" != "$BACKUP_APP" ]]; then
+      /bin/rm -rf "$stale"
+    fi
+  done
+fi
 log "stage new app"
 if ! /usr/bin/ditto "$NEW_APP" "$INCOMING_APP"; then
   log "error: failed to stage new app"
   exit 1
 fi
 /usr/bin/xattr -cr "$INCOMING_APP" >/dev/null 2>&1 || true
-
-# pgrep/pkill -f treats the pattern as a regex, but TARGET_GUI/TARGET_CLI may contain
-# regex metacharacters. Match against the full command line via ps and shell pattern
-# literals instead. Use ps -axww so long command lines are not truncated.
-collect_kaku_pids() {
-  ps -axww -o pid= -o args= | while read -r pid args; do
-    [[ -z "$pid" ]] && continue
-    [[ "$pid" == "$$" ]] && continue
-    case "$args" in
-      *"$TARGET_GUI"* | *"$TARGET_CLI"* ) printf '%s\n' "$pid" ;;
-    esac
-  done | sort -u
-}
-
-KAKU_STOPPED=1
-KAKU_PIDS=""
-for _ in $(seq 1 20); do
-  KAKU_PIDS=$(collect_kaku_pids | tr '\n' ' ')
-  if [[ -z "$KAKU_PIDS" ]]; then
-    break
-  fi
-  for pid in $KAKU_PIDS; do
-    if ! kill -TERM "$pid" 2>/dev/null; then
-      log "failed to send TERM to pid $pid"
-    fi
-  done
-  sleep 1
-done
-# Final force-kill if any remain
-KAKU_PIDS=$(collect_kaku_pids | tr '\n' ' ')
-if [[ -n "$KAKU_PIDS" ]]; then
-  for pid in $KAKU_PIDS; do
-    if ! kill -KILL "$pid" 2>/dev/null; then
-      log "failed to send KILL to pid $pid"
-    fi
-  done
-fi
 
 log "swap in new app"
 if [[ -d "$TARGET_APP" ]]; then
@@ -337,37 +313,91 @@ fi
 NEW_VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$TARGET_APP/Contents/Info.plist" 2>/dev/null || echo "")
 if [[ -n "$NEW_VERSION" ]]; then
   DATA_DIR="${XDG_DATA_HOME:-$HOME/Library/Application Support}/kaku"
-  /bin/mkdir -p "$DATA_DIR" 2>/dev/null
-  printf '%s\n' "$NEW_VERSION" > "$DATA_DIR/update_completed"
-  log "wrote update_completed marker: $NEW_VERSION"
+  if /bin/mkdir -p "$DATA_DIR" 2>/dev/null; then
+    printf '%s\n' "$NEW_VERSION" > "$DATA_DIR/update_completed"
+    log "wrote update_completed marker: $NEW_VERSION"
+  fi
 fi
 
-log "relaunch app"
-sleep 1
-
-# Verify the new app exists before attempting to open
+# Verify the new app exists before stopping the running instance
 if [[ ! -d "$TARGET_APP" ]]; then
-  log "error: TARGET_APP does not exist after copy: $TARGET_APP"
+  log "error: TARGET_APP does not exist after swap: $TARGET_APP"
   exit 1
 fi
 
-# Try multiple methods to relaunch the app
+# pgrep/pkill -f treats the pattern as a regex, but TARGET_GUI/TARGET_CLI may contain
+# regex metacharacters. Match against the full command line via ps and shell pattern
+# literals instead. Use ps -axww so long command lines are not truncated.
+collect_kaku_pids() {
+  ps -axww -o pid= -o args= | while read -r pid args; do
+    [[ -z "$pid" ]] && continue
+    [[ "$pid" == "$$" ]] && continue
+    case "$args" in
+      *"$TARGET_GUI"* | *"$TARGET_CLI"* ) printf '%s\n' "$pid" ;;
+    esac
+  done | sort -u
+}
+
+log "stop running app"
+KAKU_STOPPED=1
+KAKU_PIDS=$(collect_kaku_pids | tr '\n' ' ')
+if [[ -n "$KAKU_PIDS" ]]; then
+  # Poll in 50ms steps instead of sleeping a full second so relaunch happens
+  # right after Kaku exits, well before macOS 27's ~1s BTM unload timer (#657).
+  for i in $(seq 0 199); do
+    if (( i % 20 == 0 )); then
+      for pid in $KAKU_PIDS; do
+        if ! kill -TERM "$pid" 2>/dev/null; then
+          log "failed to send TERM to pid $pid"
+        fi
+      done
+    fi
+    sleep 0.05
+    KAKU_PIDS=$(collect_kaku_pids | tr '\n' ' ')
+    if [[ -z "$KAKU_PIDS" ]]; then
+      break
+    fi
+  done
+fi
+# Final force-kill if any remain
+KAKU_PIDS=$(collect_kaku_pids | tr '\n' ' ')
+if [[ -n "$KAKU_PIDS" ]]; then
+  for pid in $KAKU_PIDS; do
+    if ! kill -KILL "$pid" 2>/dev/null; then
+      log "failed to send KILL to pid $pid"
+    fi
+  done
+  sleep 0.05
+fi
+
+log "relaunch app"
+
+# Try multiple methods to relaunch the app without extra pre-launch delay
+# so LaunchServices starts the new instance before macOS 27 BTM can act (#657).
 log "attempting to relaunch: $TARGET_APP"
 
-# Method 1: open command with path (most reliable)
-if /usr/bin/open "$TARGET_APP" 2>>"$LOG_FILE"; then
-  log "relaunch via open path succeeded"
+# Method 1: open -n forces LaunchServices to launch a fresh instance from the
+# newly swapped bundle instead of racing with the exiting instance.
+if /usr/bin/open -n "$TARGET_APP" 2>>"$LOG_FILE"; then
+  log "relaunch via open -n path succeeded"
 else
-  log "open path failed (exit code: $?), trying open -a"
-  sleep 1
-  # Method 2: open by app name
-  if /usr/bin/open -a Kaku 2>>"$LOG_FILE"; then
-    log "relaunch via open -a succeeded"
+  log "open -n path failed (exit code: $?), trying open path"
+  sleep 0.1
+  # Method 2: open command with path
+  if /usr/bin/open "$TARGET_APP" 2>>"$LOG_FILE"; then
+    log "relaunch via open path succeeded"
   else
-    log "open -a failed (exit code: $?), trying osascript"
-    sleep 1
-    # Method 3: AppleScript as last resort
-    /usr/bin/osascript -e 'tell application "Kaku" to activate' 2>>"$LOG_FILE" || log "osascript also failed"
+    log "open path failed (exit code: $?), trying open -a"
+    sleep 0.1
+    # Method 3: open by app name
+    if /usr/bin/open -a Kaku 2>>"$LOG_FILE"; then
+      log "relaunch via open -a succeeded"
+    else
+      log "open -a failed (exit code: $?), trying osascript"
+      sleep 0.1
+      # Method 4: AppleScript as last resort
+      /usr/bin/osascript -e 'tell application "Kaku" to activate' 2>>"$LOG_FILE" || log "osascript also failed"
+    fi
   fi
 fi
 

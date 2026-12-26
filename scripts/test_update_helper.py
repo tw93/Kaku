@@ -18,12 +18,16 @@ ps() {
 }
 kill() {
     if [[ "$1" == -0 ]]; then builtin kill "$@"; return; fi
-    local staged=no
+    local staged=no installed=missing completed=missing
     compgen -G "$FIXTURE_TARGET.incoming.*" >/dev/null && staged=yes
-    printf 'kill %s %s staged=%s\n' "$1" "$2" "$staged" >> "$FIXTURE/calls"
+    [[ -f "$FIXTURE_TARGET/Contents/marker" ]] && installed=$(cat "$FIXTURE_TARGET/Contents/marker")
+    [[ -f "$XDG_DATA_HOME/kaku/update_completed" ]] && completed=$(cat "$XDG_DATA_HOME/kaku/update_completed")
+    printf 'kill %s %s staged=%s installed=%s completed=%s\n' "$1" "$2" "$staged" "$installed" "$completed" >> "$FIXTURE/calls"
     : > "$FIXTURE/running"
 }
-sleep() { :; }
+sleep() {
+    printf 'sleep %s\n' "$*" >> "$FIXTURE/calls"
+}
 '''
 
 FAKE_TOOL = '''#!/bin/bash
@@ -49,7 +53,8 @@ def make_app(path: Path, marker: str, version: str):
 
 class UpdateHelperTests(unittest.TestCase):
     def run_helper(self, *, inline=True, new_app_exists=True, interrupt_mid_swap=False,
-                   lose_staged_copy=False, stale_incoming=False, fail_swap=False,
+                   lose_staged_copy=False, stale_incoming=False, stale_backup=False,
+                   fail_swap=False, fail_after_stop=False, interrupt_after_stop=False,
                    lock_owner=None,
                    bootstrap_rc=0, job_label=None, running=("4242",)):
         tmp = tempfile.TemporaryDirectory()
@@ -66,6 +71,8 @@ class UpdateHelperTests(unittest.TestCase):
             (lock / "pid").write_text(f"{lock_owner}\n")
         if stale_incoming:
             make_app(root / "Applications/Kaku.app.incoming.1.1", "stale", "0.0.1")
+        if stale_backup:
+            make_app(root / "Applications/Kaku.app.backup.1.1", "stale-backup", "0.0.1")
         work = root / "work"
         work.mkdir()
         (root / "running").write_text("".join(f"{p}\n" for p in running))
@@ -97,6 +104,14 @@ class UpdateHelperTests(unittest.TestCase):
             anchor = '/bin/mv "$INCOMING_APP" "$TARGET_APP"\n'
             self.assertEqual(source.count(anchor), 1)
             source = source.replace(anchor, '/bin/rm -rf "$INCOMING_APP"; /bin/mv "$INCOMING_APP" "$TARGET_APP"\n')
+        if fail_after_stop:
+            anchor = 'log "relaunch app"\n'
+            self.assertEqual(source.count(anchor), 1)
+            source = source.replace(anchor, anchor + 'false\n')
+        if interrupt_after_stop:
+            anchor = 'log "relaunch app"\n'
+            self.assertEqual(source.count(anchor), 1)
+            source = source.replace(anchor, anchor + 'builtin kill -TERM $$\n')
         # Mocks go after the shebang and set lines so `ps`/`kill` resolve to them.
         script = root / "updates/apply-staged-1.sh"
         script.parent.mkdir()
@@ -128,15 +143,35 @@ class UpdateHelperTests(unittest.TestCase):
     def leftovers(self, target, kind):
         return list(target.parent.glob(f"Kaku.app.{kind}.*"))
 
-    def test_stages_the_new_app_before_stopping_kaku(self):
+    def test_swaps_and_refreshes_before_stopping_kaku(self):
         proc, root, target, log = self.run_helper()
         self.assertEqual(proc.returncode, 0, log + proc.stderr)
         self.assertEqual(self.marker(target), "new")
-        self.assertIn("kill -TERM 4242 staged=yes", (root / "calls").read_text())
+        calls = (root / "calls").read_text()
+        self.assertIn("kill -TERM 4242 staged=no installed=new completed=0.28.0", calls)
+        self.assertIn(f"open -n {target}", calls)
+        self.assertNotIn("sleep 1\n", calls)
+        self.assertIn("sleep 0.05\n", calls)
         self.assertLess(log.index("stage new app"), log.index("swap in new app"))
+        self.assertLess(log.index("swap in new app"), log.index("refresh shell integration"))
+        self.assertLess(log.index("wrote update_completed marker"), log.index("stop running app"))
+        self.assertLess(log.index("stop running app"), log.index("relaunch app"))
         self.assertEqual(self.leftovers(target, "incoming"), [])
         self.assertEqual(self.leftovers(target, "backup"), [])
         self.assertFalse((root / "Applications/Kaku.app.updating").exists())
+
+    def test_btm_sigterm_after_kaku_quits_keeps_new_app_installed(self):
+        # macOS 27.3 BTM unloads the one-shot launchd job ~1s after Kaku exits (#657).
+        # Even if SIGTERM arrives right after stopping Kaku, the new app and marker
+        # are already installed on disk so reopening Kaku never loops on the update.
+        proc, root, target, log = self.run_helper(interrupt_after_stop=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(self.marker(target), "new")
+        self.assertEqual((root / "data/kaku/update_completed").read_text().strip(), "0.28.0")
+        self.assertEqual(self.leftovers(target, "incoming"), [])
+        self.assertEqual(self.leftovers(target, "backup"), [])
+        self.assertFalse((root / "Applications/Kaku.app.updating").exists())
+        self.assertNotIn("open", (root / "calls").read_text())
 
     def test_a_second_helper_leaves_a_running_update_alone(self):
         proc, root, target, log = self.run_helper(lock_owner=os.getpid())
@@ -169,16 +204,25 @@ class UpdateHelperTests(unittest.TestCase):
         self.assertIn("restored previous app", log)
         self.assertEqual(self.leftovers(target, "backup"), [])
 
-    def test_an_error_after_stopping_kaku_reopens_it(self):
+    def test_a_failed_swap_leaves_kaku_running_and_restores_previous_app(self):
         proc, root, target, log = self.run_helper(fail_swap=True)
         self.assertNotEqual(proc.returncode, 0)
         self.assertEqual(self.marker(target), "old")
-        self.assertIn(f"open {target}", (root / "calls").read_text())
+        calls = (root / "calls").read_text()
+        self.assertNotIn("kill", calls)
+        self.assertNotIn("open", calls)
 
-    def test_removes_staged_copies_left_by_an_earlier_run(self):
-        proc, root, target, log = self.run_helper(stale_incoming=True)
+    def test_an_error_after_stopping_kaku_reopens_it(self):
+        proc, root, target, log = self.run_helper(fail_after_stop=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(self.marker(target), "new")
+        self.assertIn(f"open -n {target}", (root / "calls").read_text())
+
+    def test_removes_staged_copies_and_backups_left_by_an_earlier_run(self):
+        proc, root, target, log = self.run_helper(stale_incoming=True, stale_backup=True)
         self.assertEqual(proc.returncode, 0, log + proc.stderr)
         self.assertEqual(self.leftovers(target, "incoming"), [])
+        self.assertEqual(self.leftovers(target, "backup"), [])
 
     def test_a_failed_copy_leaves_kaku_running_and_installed(self):
         proc, root, target, log = self.run_helper(new_app_exists=False)
