@@ -361,6 +361,23 @@ impl UserData for MuxPane {
             },
         );
 
+        // The last command's own output, with the terminal's knowledge of
+        // where that command started. Returns `(zone, marked)`: `marked` is
+        // false when the shell sends no OSC 133 marks, and `zone` is nil when
+        // the last command printed nothing.
+        methods.add_method("get_last_command_output_zone", |lua, this, _: ()| {
+            let mux = get_mux()?;
+            let pane = this.resolve(&mux)?;
+            match pane
+                .get_last_command_output_zone()
+                .map_err(|e| mlua::Error::external(format!("{:#}", e)))?
+            {
+                None => Ok((Value::Nil, false)),
+                Some(None) => Ok((Value::Nil, true)),
+                Some(Some(zone)) => Ok((to_lua(lua, zone)?, true)),
+            }
+        });
+
         methods.add_method("get_text_from_semantic_zone", |_lua, this, zone: Value| {
             let zone: SemanticZone = from_lua(zone)?;
             this.get_text_from_semantic_zone(zone)

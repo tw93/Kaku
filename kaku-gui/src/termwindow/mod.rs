@@ -501,6 +501,14 @@ fn lookup_ai_toast(event_name: &str) -> Option<&'static str> {
             "kaku-toast-ai-dangerous",
             "Dangerous command loaded. Review it before running",
         ),
+        (
+            "kaku-toast-ai-review",
+            "Suggestion pasted. Review it, then press Enter",
+        ),
+        (
+            "kaku-toast-ai-blocked",
+            "Suggestion blocked. It looks like injected shell code",
+        ),
     ];
     AI_TOAST_MAP
         .iter()

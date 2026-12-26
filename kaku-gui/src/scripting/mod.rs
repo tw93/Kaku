@@ -98,5 +98,19 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
         })?,
     )?;
 
+    // The same judgement Kaku Assistant uses before running a shell command,
+    // so a suggested fix only runs unreviewed when the chat would run it
+    // without asking.
+    window_mod.set(
+        "shell_command_needs_review",
+        lua.create_function(|_, (command, cwd): (String, Option<String>)| {
+            let cwd = cwd.filter(|dir| !dir.is_empty());
+            Ok(crate::ai_chat_engine::approval::shell_command_needs_review(
+                &command,
+                cwd.as_deref().unwrap_or("."),
+            ))
+        })?,
+    )?;
+
     Ok(())
 }

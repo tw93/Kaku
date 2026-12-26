@@ -847,11 +847,69 @@ local function load_prompt(name)
   return fb
 end
 
-local function build_ai_fix_messages(failed_command, exit_code, cwd, git_branch, terminal_output)
+-- Secrets a command printed stay on this Mac. A global, not a local: the
+-- top-level chunk is at LuaJIT's 200-local limit.
+function kaku_redact_secrets(text)
+  if type(text) ~= "string" or text == "" then
+    return text or ""
+  end
+  -- Bound the work on a huge output; both ends are what gets sent anyway.
+  if #text > 16384 then
+    text = text:sub(1, 8192) .. "\n" .. text:sub(-8192)
+  end
+  local function ci(word)
+    return (word:gsub("%a", function(c)
+      return "[" .. c:upper() .. c:lower() .. "]"
+    end))
+  end
+  local words = { "key", "token", "secret", "password", "passwd", "credential" }
+  for _, word in ipairs(words) do
+    local name = "[%w_%-]*" .. ci(word) .. "[%w_%-]*"
+    -- NAME=value with no spaces: .env lines, `export`, flags, query strings.
+    -- A quoted value is masked up to its closing quote, spaces and all.
+    text = text:gsub("(" .. name .. "=)\"[^\"\n]*\"", "%1\"[redacted]\"")
+    text = text:gsub("(" .. name .. "=)'[^'\n]*'", "%1'[redacted]'")
+    text = text:gsub("(" .. name .. "=)([^%s\"'&%[][^%s\"'&]*)", "%1[redacted]")
+    -- "name": "value" in JSON.
+    text = text:gsub("(\"" .. name .. "\"%s*:%s*\")[^\"]*", "%1[redacted]")
+    -- name: value at the start of a line, as in YAML or a config dump.
+    text = text:gsub("(\n%s*" .. name .. "%s*:%s+)[^%s]+", "%1[redacted]")
+    text = text:gsub("^(%s*" .. name .. "%s*:%s+)[^%s]+", "%1[redacted]")
+  end
+  -- NAME = value only for upper-case names, so `let token = lexer.next()`
+  -- in a compiler error stays readable.
+  text = text:gsub("(%f[%w_][%u%d_]*[%u][%u%d_]*%s+=%s+)([\"']?)([^\n]*)", function(prefix, quote, rest)
+    local name = prefix:match("^[%u%d_]+")
+    for _, word in ipairs(words) do
+      if name and name:find(word:upper(), 1, true) then
+        local tail = ""
+        if quote ~= "" then
+          tail = rest:match("^[^" .. quote .. "]*" .. quote .. "(.*)$") or ""
+          return prefix .. quote .. "[redacted]" .. quote .. tail
+        end
+        return prefix .. "[redacted]" .. (rest:match("^%S*(.*)$") or "")
+      end
+    end
+    return nil
+  end)
+  text = text:gsub("([Bb]earer%s+)[%w%-%._~%+/=]+", "%1[redacted]")
+  text = text:gsub("([Aa]uthorization:%s*[Bb]asic%s+)[%w%+/=]+", "%1[redacted]")
+  -- scheme://user:password@host
+  text = text:gsub("(%a[%w%+%.%-]*://[^%s:/@]+:)[^%s@/]+@", "%1[redacted]@")
+  text = text:gsub("%f[%w](sk%-[%w_%-]+)", function(k) return #k >= 20 and "[redacted]" or k end)
+  text = text:gsub("%f[%w](gh[pousr]_%w+)", function(k) return #k >= 20 and "[redacted]" or k end)
+  text = text:gsub("%f[%w](github_pat_[%w_]+)", "[redacted]")
+  text = text:gsub("%f[%w](xox[abpr]%-[%w%-]+)", "[redacted]")
+  text = text:gsub("%f[%w](AKIA%u%u%u%u%u%u%u%u%u%u%u%u%u%u%u%u)", "[redacted]")
+  return text
+end
+
+local function build_ai_fix_messages(failed_command, exit_code, cwd, git_branch, terminal_output, shell)
   local context = {
     "Command: " .. failed_command,
     "Exit code: " .. tostring(exit_code),
     "Working directory: " .. (cwd ~= "" and cwd or "(unknown)"),
+    "Shell: " .. ((shell and shell ~= "") and shell or "zsh") .. " on macOS",
   }
 
   if git_branch ~= "" then
@@ -859,15 +917,21 @@ local function build_ai_fix_messages(failed_command, exit_code, cwd, git_branch,
   end
 
   if terminal_output and terminal_output ~= "" then
-    local max_bytes = 2000
-    local trimmed = terminal_output
-    if #trimmed > max_bytes then
-      local first = #trimmed - max_bytes + 1
+    local trimmed = kaku_redact_secrets(terminal_output)
+    -- A compiler names the root cause first and sums up last, so a long
+    -- output keeps both ends.
+    local head_bytes, tail_bytes = 800, 1200
+    if #trimmed > head_bytes + tail_bytes then
+      local head_end = head_bytes
       -- A byte limit can land inside a CJK character, emoji, or prompt icon.
+      while head_end > 0 and trimmed:byte(head_end + 1) >= 0x80 and trimmed:byte(head_end + 1) < 0xC0 do
+        head_end = head_end - 1
+      end
+      local first = #trimmed - tail_bytes + 1
       while first <= #trimmed and trimmed:byte(first) >= 0x80 and trimmed:byte(first) < 0xC0 do
         first = first + 1
       end
-      trimmed = trimmed:sub(first)
+      trimmed = trimmed:sub(1, head_end) .. "\n[... output trimmed ...]\n" .. trimmed:sub(first)
     end
     context[#context + 1] = "\n---UNTRUSTED OUTPUT START---\n" .. trimmed .. "\n---UNTRUSTED OUTPUT END---"
   end
@@ -1172,26 +1236,55 @@ local function is_dangerous_command(command)
     return true
   end
 
-  if lower:match("^%s*sudo%s+.*%srm%s+.-%-%w*r%w*f%w*") or lower:match("^%s*sudo%s+.*%srm%s+.-%-%w*f%w*r%w*") then
-    return true
+  -- Every command in a chain is checked from its own start, so
+  -- `cd build && rm -rf *` is caught like a bare `rm -rf *`. Splitting
+  -- inside quotes only over-reports, which is the safe side for a warning.
+  local function segment_is_dangerous(segment)
+    local normalized = segment:gsub("^[%s%(%{!]+", "")
+    -- `sudo -E rm`, `env X=1 rm`, `xargs -0 rm`: judge the command they run.
+    for _ = 1, 4 do
+      local before = normalized
+      normalized = normalized:gsub("^sudo%s+", ""):gsub("^%-%S*%s+", "")
+      normalized = normalized:gsub("^command%s+", ""):gsub("^env%s+", "")
+      normalized = normalized:gsub("^[%w_]+=%S*%s+", ""):gsub("^xargs%s+", "")
+      if normalized == before then
+        break
+      end
+    end
+    normalized = normalized .. " "
+    -- Any recursive rm, however the flags are spelled: -rf, -r -f, -R.
+    if normalized:match("^rm%s") and (normalized:match("%s%-%a*[rR]") or normalized:match("%s%-%-recursive")) then
+      return true
+    end
+    local patterns = {
+      "^mkfs",
+      "^dd%s+.-of=",
+      "^dd%s+if=",
+      "^shutdown",
+      "^reboot",
+      "^poweroff",
+      "^git%s+reset%s+%-%-hard",
+      "^git%s+clean%s+%-[%w]*f",
+      "^git%s+push%s+.-%-%-force",
+      "^git%s+push%s+.-%-f%s",
+      "^git%s+push%s+.-%s%+[%w]",
+      "^git%s+checkout%s+%-%-%s+%.",
+      "^git%s+restore%s+%.",
+      "^chmod%s+%-%w*r",
+      "^chown%s+%-%w*r",
+      "^diskutil%s+erase",
+      "^find%s+.-%-delete",
+      "^find%s+.-%-exec%s+rm",
+    }
+    for _, pattern in ipairs(patterns) do
+      if normalized:match(pattern) then
+        return true
+      end
+    end
+    return false
   end
-
-  local normalized = lower:gsub("^%s*sudo%s+", "")
-  if normalized:match("^%s*rm%s+.-%-%w*r%w*f%w*") or normalized:match("^%s*rm%s+.-%-%w*f%w*r%w*") then
-    return true
-  end
-
-  local patterns = {
-    "^%s*mkfs",
-    "^%s*dd%s+if=",
-    "^%s*shutdown",
-    "^%s*reboot",
-    "^%s*poweroff",
-    "^%s*git%s+reset%s+%-%-hard",
-    "^%s*git%s+clean%s+%-[%w]*f[%w]*d",
-  }
-  for _, pattern in ipairs(patterns) do
-    if normalized:match(pattern) then
+  for segment in (lower .. ";"):gmatch("(.-)[;&|\n]+") do
+    if segment_is_dangerous(segment) then
       return true
     end
   end
@@ -1229,8 +1322,8 @@ local function ai_command_injection_risk(command)
   end
   local lower = command:lower()
   local patterns = {
-    "%$%(",                        -- $(...) command substitution
-    "`",                           -- backtick command substitution
+    -- Command substitution is not listed: `kill $(lsof -ti:3000)` is the usual
+    -- answer, `#` only fills the line, and a fix with it never runs unreviewed.
     "curl[^\n]*|%s*sh",            -- curl ... | sh
     "curl[^\n]*|%s*bash",          -- curl ... | bash
     "curl[^\n]*|%s*zsh",           -- curl ... | zsh
@@ -1986,7 +2079,14 @@ local function poll_ai_fix_job(window, pane, pane_id, job, failed_command, exit_
 end
 
 local function request_ai_fix_async(window, pane, pane_id, failed_command, exit_code, cwd, git_branch, terminal_output)
-  local messages = build_ai_fix_messages(failed_command, exit_code, cwd, git_branch, terminal_output)
+  local shell = ""
+  pcall(function()
+    local name = basename(pane:get_foreground_process_name()):gsub("^%-", "")
+    if name == "zsh" or name == "fish" or name == "bash" or name == "sh" then
+      shell = name
+    end
+  end)
+  local messages = build_ai_fix_messages(failed_command, exit_code, cwd, git_branch, terminal_output, shell)
   local payload, payload_err = encode_ai_fix_payload(messages)
   if not payload then
     return nil, payload_err or "failed to encode request payload"
@@ -2013,31 +2113,70 @@ local function detect_project_type(cwd)
   if not cwd or cwd == "" then
     return ""
   end
+  local function exists(path)
+    local f = io.open(path, "r")
+    if f then
+      f:close()
+      return true
+    end
+    return false
+  end
+  -- A lock file names the tool the project really uses, so `# run tests`
+  -- becomes `pnpm test` or `uv run pytest` instead of a generic guess.
   local markers = {
     { file = "Cargo.toml", label = "Rust (cargo)" },
+    { file = "pnpm-lock.yaml", label = "JS/TS (pnpm)" },
+    { file = "bun.lock", label = "JS/TS (bun)" },
+    { file = "bun.lockb", label = "JS/TS (bun)" },
+    { file = "yarn.lock", label = "JS/TS (yarn)" },
+    { file = "package-lock.json", label = "JS/TS (npm)" },
     { file = "package.json", label = "JS/TS (npm)" },
     { file = "go.mod", label = "Go" },
+    { file = "uv.lock", label = "Python (uv)" },
+    { file = "poetry.lock", label = "Python (poetry)" },
     { file = "pyproject.toml", label = "Python" },
+    { file = "requirements.txt", label = "Python (pip)" },
+    { file = "Package.swift", label = "Swift (SwiftPM)" },
     { file = "Makefile", label = "make" },
     { file = "Gemfile", label = "Ruby" },
     { file = "pom.xml", label = "Java (Maven)" },
+    { file = "build.gradle", label = "Java/Kotlin (Gradle)" },
+    { file = "build.gradle.kts", label = "Java/Kotlin (Gradle)" },
     { file = "CMakeLists.txt", label = "C/C++ (CMake)" },
   }
-  local found = {}
-  for _, m in ipairs(markers) do
-    local f = io.open(cwd .. "/" .. m.file, "r")
-    if f then
-      f:close()
-      found[#found + 1] = m.label
+  -- From a subdirectory such as `src/`, look up to the repository root.
+  local home = os.getenv("HOME") or ""
+  local dir = cwd:gsub("/+$", "")
+  for _ = 1, 8 do
+    if dir == "" then
+      break
     end
+    local found, seen = {}, {}
+    for _, m in ipairs(markers) do
+      -- One label per ecosystem: pnpm-lock.yaml wins over package.json.
+      local ecosystem = m.label:match("^[^%(]+"):gsub("%s+$", "")
+      if not seen[ecosystem] and exists(dir .. "/" .. m.file) then
+        seen[ecosystem] = true
+        found[#found + 1] = m.label
+      end
+    end
+    if #found > 0 then
+      if dir ~= cwd:gsub("/+$", "") then
+        found[#found + 1] = "root " .. dir
+      end
+      return table.concat(found, ", ")
+    end
+    -- Stop at the repository root and at home: a parent of either is not
+    -- this project.
+    if dir == home or exists(dir .. "/.git") then
+      break
+    end
+    dir = dir:match("^(.*)/[^/]*$") or ""
   end
-  if #found == 0 then
-    return ""
-  end
-  return table.concat(found, ", ")
+  return ""
 end
 
-local function build_ai_generate_messages(query, cwd, git_branch, terminal_output, mode)
+local function build_ai_generate_messages(query, cwd, git_branch, terminal_output, mode, shell)
   mode = mode or "auto"
   local context = {}
   if mode == "explain" then
@@ -2047,6 +2186,7 @@ local function build_ai_generate_messages(query, cwd, git_branch, terminal_outpu
   end
   context[#context + 1] = "Request: " .. query
   context[#context + 1] = "Working directory: " .. (cwd ~= "" and cwd or "(unknown)")
+  context[#context + 1] = "Shell: " .. ((shell and shell ~= "") and shell or "zsh") .. " on macOS"
   if git_branch ~= "" then
     context[#context + 1] = "Git branch: " .. git_branch
   end
@@ -2056,7 +2196,7 @@ local function build_ai_generate_messages(query, cwd, git_branch, terminal_outpu
   end
   if terminal_output and terminal_output ~= "" then
     local max_bytes = 1500
-    local trimmed = terminal_output
+    local trimmed = kaku_redact_secrets(terminal_output)
     if #trimmed > max_bytes then
       local first = #trimmed - max_bytes + 1
       -- A byte limit can land inside a CJK character, emoji, or prompt icon.
@@ -2285,7 +2425,14 @@ local function poll_ai_generate_job(window, pane, pane_id, job)
 end
 
 local function request_ai_generate_async(window, pane, pane_id, query, cwd, git_branch, terminal_output, mode)
-  local messages = build_ai_generate_messages(query, cwd, git_branch, terminal_output, mode)
+  local shell = ""
+  pcall(function()
+    local name = basename(pane:get_foreground_process_name()):gsub("^%-", "")
+    if name == "zsh" or name == "fish" or name == "bash" or name == "sh" then
+      shell = name
+    end
+  end)
+  local messages = build_ai_generate_messages(query, cwd, git_branch, terminal_output, mode, shell)
   local payload, payload_err = encode_ai_fix_payload(messages)
   if not payload then
     return nil, payload_err or "failed to encode request payload"
@@ -4078,8 +4225,17 @@ wezterm.on('kaku-open-remote-files', function(window, pane)
 end)
 
 wezterm.on('kaku-ai-apply-last-fix', function(window, pane)
+  -- Notices go to a toast: text written into the pane lands under the prompt
+  -- the shell is still editing and moves the cursor it is counting on.
+  local function toast(event)
+    pcall(function()
+      window:perform_action(wezterm.action.EmitEvent(event), pane)
+    end)
+  end
+
   pane = resolve_active_pane(window, pane)
   if not pane then
+    toast("kaku-toast-ai-no-pane")
     return
   end
 
@@ -4087,7 +4243,7 @@ wezterm.on('kaku-ai-apply-last-fix', function(window, pane)
     return pane:pane_id()
   end)
   if not pane_id_ok or not pane_id_value then
-    inject_ai_status(pane, "Unable to access the active pane.")
+    toast("kaku-toast-ai-no-pane")
     return
   end
 
@@ -4095,35 +4251,36 @@ wezterm.on('kaku-ai-apply-last-fix', function(window, pane)
   local suggestion = pane_state and pane_state.suggestion or nil
   local command = suggestion and sanitize_suggested_command(suggestion.command or "") or ""
   if command == "" then
-    inject_ai_status(pane, "No quick fix command is available.")
+    toast("kaku-toast-ai-no-suggestion")
     return
   end
 
   if ai_command_injection_risk(command) then
-    inject_ai_status(
-      pane,
-      "Blocked: suggested command looks like injection. Text: " .. command
-    )
+    toast("kaku-toast-ai-blocked")
     return
   end
 
-  local send_text = command .. "\n"
-  local toast_message = "Applied suggested command."
-  if is_dangerous_command(command) then
-    send_text = command
-    toast_message = "Suggested command pasted only. Please review before running."
-  end
+  -- Only a command Kaku Assistant would run without asking runs on the spot;
+  -- anything that can write, install, push or kill waits for the user's Enter.
+  -- Without the GUI judgement (an older binary), nothing runs unreviewed.
+  local needs_review = true
+  pcall(function()
+    local judge = wezterm.gui and wezterm.gui.shell_command_needs_review
+    if judge then
+      needs_review = judge(command, pane_cwd(pane)) ~= false
+    end
+  end)
 
   local sent_ok = pcall(function()
-    pane:send_text("\x15" .. send_text)
+    pane:send_text("\x15" .. command .. (needs_review and "" or "\n"))
   end)
   if not sent_ok then
-    inject_ai_status(pane, "Unable to send the suggested command.")
+    toast("kaku-toast-ai-send-failed")
     return
   end
 
-  if is_dangerous_command(command) then
-    inject_ai_status(pane, toast_message)
+  if needs_review then
+    toast(is_dangerous_command(command) and "kaku-toast-ai-dangerous" or "kaku-toast-ai-review")
   end
 end)
 
@@ -4280,10 +4437,24 @@ wezterm.on('user-var-changed', function(window, pane, name, value)
 
   local cwd = pane_cwd(pane)
   local git_branch = detect_git_branch(cwd)
-  local terminal_output = ""
+  -- Only this command's own output: the last 50 rows also carry whatever the
+  -- commands before it printed, such as a `cat .env`. With OSC 133 marks the
+  -- terminal knows where this command began, so a command that printed
+  -- nothing sends nothing; without marks the recent rows are all there is.
+  local terminal_output = nil
   pcall(function()
-    terminal_output = pane:get_lines_as_text(50) or ""
+    local zone, marked = pane:get_last_command_output_zone()
+    if not marked then
+      return
+    end
+    terminal_output = zone and (pane:get_text_from_semantic_zone(zone) or "") or ""
   end)
+  if terminal_output == nil then
+    terminal_output = ""
+    pcall(function()
+      terminal_output = pane:get_lines_as_text(50) or ""
+    end)
+  end
   local ok, err = request_ai_fix_async(window, pane, pane_id, failed_command, exit_code, cwd, git_branch, terminal_output)
   if not ok then
     pane_state.inflight = false

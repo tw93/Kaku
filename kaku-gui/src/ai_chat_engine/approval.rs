@@ -208,6 +208,94 @@ fn field_holds_credential(name: &str, value: &str) -> bool {
             .any(|scheme| value.starts_with(scheme))
 }
 
+/// True unless `command`, run from `cwd`, only reads and then exits. Used by
+/// Cmd+Shift+E to decide between running a suggested fix and pasting it.
+///
+/// Stricter than the chat's approval: the chat lets routine builds and tests
+/// such as `make` or `cargo test` run, but they run project code that writes
+/// files, and a fix applied on one key should not; nor should a command that
+/// never exits on its own, such as `yes`, `ping` or `tail -f`.
+pub fn shell_command_needs_review(command: &str, cwd: &str) -> bool {
+    if shell_command_requires_approval_in_cwd(command, cwd) {
+        return true;
+    }
+    let Some(segments) = split_shell_segments(command.trim()) else {
+        return true;
+    };
+    segments.iter().any(|segment| match shlex::split(segment) {
+        Some(words) => runs_project_code_or_waits(&words),
+        None => true,
+    })
+}
+
+fn runs_project_code_or_waits(words: &[String]) -> bool {
+    let mut words = words
+        .iter()
+        .skip_while(|word| word.contains('=') && !word.starts_with('-') && !word.starts_with('='));
+    let Some(program) = words.next() else {
+        return false;
+    };
+    let program = Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(program);
+    let args: Vec<&str> = words.map(String::as_str).collect();
+    const PROJECT_RUNNERS: &[&str] = &[
+        "make",
+        "gmake",
+        "cargo",
+        "npm",
+        "pnpm",
+        "yarn",
+        "bun",
+        "npx",
+        "bunx",
+        "node",
+        "deno",
+        "go",
+        "python",
+        "python3",
+        "pip",
+        "pip3",
+        "uv",
+        "poetry",
+        "ruby",
+        "bundle",
+        "rake",
+        "swift",
+        "xcodebuild",
+        "gradle",
+        "gradlew",
+        "mvn",
+        "just",
+        "ninja",
+        "cmake",
+        "meson",
+        "docker",
+        "kubectl",
+        "terraform",
+    ];
+    const NEVER_EXIT: &[&str] = &[
+        "yes", "top", "htop", "btop", "watch", "less", "more", "most", "man", "vi", "vim", "nvim",
+        "nano", "emacs", "ssh", "mosh", "tmux", "screen",
+    ];
+    if PROJECT_RUNNERS.contains(&program) {
+        // `cargo --version` and the like only print.
+        return !matches!(args.as_slice(), ["--version"] | ["-V"] | ["version"]);
+    }
+    if NEVER_EXIT.contains(&program) {
+        return true;
+    }
+    match program {
+        "ping" => !args.iter().any(|arg| arg.starts_with("-c")),
+        "tail" | "journalctl" | "log" => args.iter().any(|arg| {
+            matches!(*arg, "-f" | "-F" | "--follow" | "stream")
+                || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('f'))
+        }),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 fn shell_command_requires_approval(command: &str) -> bool {
     shell_command_requires_approval_in_cwd(command, ".")
@@ -1152,9 +1240,43 @@ fn has_output_flag(tokens: &[String], flags: &[&str]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        approval_summary, approval_summary_in_cwd, shell_command_requires_approval,
-        shell_command_requires_approval_in_cwd,
+        approval_summary, approval_summary_in_cwd, shell_command_needs_review,
+        shell_command_requires_approval, shell_command_requires_approval_in_cwd,
     };
+
+    /// Cmd+Shift+E runs a suggested fix only when this says no review is
+    /// needed, so a chain hiding a delete or a write must always ask.
+    #[test]
+    fn inline_fixes_run_only_when_the_chat_would_not_ask() {
+        for command in [
+            "git status",
+            "ls -la",
+            "cargo --version",
+            "ping -c 3 example.com",
+        ] {
+            assert!(!shell_command_needs_review(command, "."), "{}", command);
+        }
+        for command in [
+            // The chat runs these on its own, but they run project code.
+            "make",
+            "cargo test",
+            "cargo build --release",
+            "RUST_LOG=debug cargo check",
+            "cd app && npm test",
+            // These never exit on their own.
+            "yes",
+            "ping example.com",
+            "tail -f log.txt",
+            "cd build && rm -rf *",
+            "echo x > notes.txt",
+            "npm install",
+            "git push --force",
+            "kill -9 $(lsof -ti:3000)",
+            "",
+        ] {
+            assert!(shell_command_needs_review(command, "."), "{}", command);
+        }
+    }
 
     #[test]
     fn write_and_execute_forms_require_approval() {

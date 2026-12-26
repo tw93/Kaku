@@ -20,7 +20,7 @@ For custom providers configured directly in Kaku, keep Auth Type set to `api_key
 
 ### Error recovery
 
-When a command exits with a non-zero status, Kaku Assistant automatically sends the failed command, exit code, working directory, and git branch to the LLM and displays a suggested fix inline. Press `Cmd + Shift + E` to paste the suggestion into the terminal. Dangerous commands (e.g. `rm -rf`, `git reset --hard`, or anything that quits or kills apps) are pasted but never auto-executed.
+When a command exits with a non-zero status, Kaku Assistant automatically sends the failed command, exit code, working directory, and git branch to the LLM and displays a suggested fix inline. Press `Cmd + Shift + E` to apply it. A read-only fix such as `git status` runs at once; anything that can change files, build or test, install packages, push, stop apps, or keep running, anywhere in a chain like `cd build && rm -rf *`, is pasted for you to review and run with Enter. Only the failed command's own output is sent, with common keys and tokens masked.
 
 The assistant stays quiet unless it has a concrete, safe command to suggest. It does not trigger on: `Ctrl+C` or signal exits, help flags, bare CLI usage calls, local shell scripts (`bash foo.sh`, `./script.sh`), exit-1 query/diff commands (`grep`, `rg`, `diff`, `test`, `which`), test/build/lint runs (`cargo test`, `pytest`, `npm test`, `tsc`), expected git workflow states (`pull`, `merge`, `rebase`, `commit`), interactive or remote sessions (`ssh`, `vim`, `man`, `fzf`), or non-shell foreground processes (command-not-found and permission-denied exits 126/127 still qualify).
 
