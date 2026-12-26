@@ -970,6 +970,7 @@ mod interaction_tests {
             client,
             cols,
             rows,
+            pane_id: None,
             context,
             cached_display_lines: Vec::new(),
             display_lines_dirty: true,
@@ -1703,5 +1704,91 @@ mod interaction_tests {
             &mut app,
         );
         assert!(app.focused_control == Some(ChatControl::Context));
+    }
+
+    #[test]
+    fn chat_completions_history_retains_compact_tool_summaries_across_turns_and_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        ai_conversations::TEST_DIR.with(|d| *d.borrow_mut() = Some(dir.path().to_path_buf()));
+
+        let mut first = app();
+        first.client = AiClient::new(AssistantConfig {
+            api_key: String::new(),
+            chat_model: "deepseek-chat".into(),
+            chat_model_choices: vec![],
+            base_url: "http://127.0.0.1:1/v1".into(),
+            custom_headers: vec![],
+            provider: "custom".into(),
+            api_mode: crate::ai_client::ApiMode::ChatCompletions,
+            auth_type: "api_key".into(),
+            chat_tools_enabled: true,
+            native_web_search: false,
+            web_search_provider: None,
+            web_search_api_key: None,
+            web_fetch_script: None,
+            fast_model: None,
+            memory_curator_model: None,
+        });
+        first.context.cwd = "/repo-a".into();
+        first.active_id = ai_conversations::open_for_cwd("/repo-a").unwrap().0;
+        first
+            .messages
+            .push(Message::user_text("check version", vec![]));
+        let mut tool = Message::tool_event("fs_read", "Cargo.toml");
+        tool.content = "52 lines".into();
+        tool.complete = true;
+        first.messages.push(tool);
+        first.messages.push(Message::text(
+            Role::Assistant,
+            "The version is 0.34.0.",
+            true,
+            false,
+        ));
+        first.save_history();
+
+        let persisted = first.collect_persisted_messages();
+        assert_eq!(persisted.len(), 2);
+        assert!(persisted[1]
+            .tool_summary
+            .contains("fs_read(Cargo.toml) -> ok: 52 lines"));
+        drop(first);
+
+        // Reopening in /repo-b gets an isolated conversation; reopening in /repo-a
+        // restores /repo-a's conversation and its tool summary.
+        let (other_open, other_msgs) = ai_conversations::open_for_cwd("/repo-b").unwrap();
+        assert!(other_msgs.is_empty());
+        drop(other_open);
+
+        let mut ctx_a = super::markdown_tests::test_context();
+        ctx_a.cwd = "/repo-a".into();
+        let reopened = App::new(
+            ctx_a,
+            "deepseek-chat".into(),
+            vec!["deepseek-chat".into()],
+            None,
+            80,
+            24,
+            AiClient::new(AssistantConfig {
+                api_key: String::new(),
+                chat_model: "deepseek-chat".into(),
+                chat_model_choices: vec![],
+                base_url: "http://127.0.0.1:1/v1".into(),
+                custom_headers: vec![],
+                provider: "custom".into(),
+                api_mode: crate::ai_client::ApiMode::ChatCompletions,
+                auth_type: "api_key".into(),
+                chat_tools_enabled: true,
+                native_web_search: false,
+                web_search_provider: None,
+                web_search_api_key: None,
+                web_fetch_script: None,
+                fast_model: None,
+                memory_curator_model: None,
+            }),
+        );
+        assert_eq!(reopened.messages.len(), 2);
+        assert!(reopened.messages[1]
+            .tool_summary
+            .contains("fs_read(Cargo.toml) -> ok: 52 lines"));
     }
 }

@@ -221,6 +221,8 @@ pub(crate) struct Message {
     pub(crate) content: String,
     pub(crate) reasoning_content: String,
     pub(crate) responses_items: Vec<serde_json::Value>,
+    /// Compact summary of tools executed during this assistant turn.
+    pub(crate) tool_summary: String,
     /// False while the assistant is still streaming.
     pub(crate) complete: bool,
     /// True for UI-only messages (e.g. welcome text) that are not sent to the API.
@@ -246,6 +248,7 @@ impl Message {
             content: content.into(),
             reasoning_content: String::new(),
             responses_items: Vec::new(),
+            tool_summary: String::new(),
             complete,
             is_context,
             tool_name: None,
@@ -263,6 +266,7 @@ impl Message {
             content: content.into(),
             reasoning_content: String::new(),
             responses_items: Vec::new(),
+            tool_summary: String::new(),
             complete: true,
             is_context: false,
             tool_name: None,
@@ -277,6 +281,7 @@ impl Message {
             content: String::new(),
             reasoning_content: String::new(),
             responses_items: Vec::new(),
+            tool_summary: String::new(),
             complete: false,
             is_context: false,
             tool_name: Some(name.into()),

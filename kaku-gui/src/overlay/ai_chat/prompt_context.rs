@@ -48,9 +48,6 @@ pub(crate) fn build_visible_snapshot_message(ctx: &TerminalContext) -> Option<Ap
         .take(20)
         .cloned()
         .collect();
-    if lines.is_empty() {
-        return None;
-    }
     let mut snippet = lines
         .into_iter()
         .map(|line| format!("TERM| {}", line))
@@ -61,7 +58,9 @@ pub(crate) fn build_visible_snapshot_message(ctx: &TerminalContext) -> Option<Ap
         if *code != 0 {
             let nonempty: Vec<&String> = output.iter().filter(|l| !l.trim().is_empty()).collect();
             if !nonempty.is_empty() {
-                snippet.push_str("\n\n");
+                if !snippet.is_empty() {
+                    snippet.push_str("\n\n");
+                }
                 snippet.push_str(&format!("Last command failed with exit code {}.\n", code));
                 snippet.push_str("Command output:\n");
                 for line in nonempty {
@@ -71,6 +70,10 @@ pub(crate) fn build_visible_snapshot_message(ctx: &TerminalContext) -> Option<Ap
                 }
             }
         }
+    }
+
+    if snippet.is_empty() {
+        return None;
     }
 
     Some(ApiMessage::user(format!(
@@ -133,6 +136,15 @@ mod tests {
     fn blank_only_lines_return_none() {
         let ctx = test_ctx(&["", "   ", "\t"], None, None);
         assert!(build_visible_snapshot_message(&ctx).is_none());
+    }
+
+    #[test]
+    fn failed_command_output_survives_when_visible_lines_are_blank() {
+        let ctx = test_ctx(&["", "  "], Some(1), Some(&["error: failed to compile"]));
+        let msg = build_visible_snapshot_message(&ctx).expect("should emit failed output");
+        let body = content(&msg);
+        assert!(body.contains("Last command failed with exit code 1."));
+        assert!(body.contains("OUT| error: failed to compile"));
     }
 
     #[test]

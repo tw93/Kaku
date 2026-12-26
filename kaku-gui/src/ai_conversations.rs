@@ -40,6 +40,10 @@ pub struct PersistedMessage {
     /// encrypted reasoning, function calls, and their outputs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub responses_items: Vec<serde_json::Value>,
+    /// Compact summary of tools executed during this assistant turn so
+    /// ChatCompletions providers retain cross-turn tool memory after reload.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tool_summary: String,
     #[serde(default)]
     pub attachments: Vec<PersistedAttachment>,
     /// Sequential index of the user/assistant exchange pair this message belongs to.
@@ -504,6 +508,17 @@ pub fn open_for_cwd(cwd: &str) -> Result<(OpenConversation, Vec<PersistedMessage
             None => Ok((open_new()?, vec![])),
         };
     }
+    for meta in load_index().iter().filter(|meta| meta.message_count == 0) {
+        if map.values().any(|mapped_id| mapped_id == &meta.id) {
+            continue;
+        }
+        if let Some(open) = OpenConversation::claim(&meta.id) {
+            if switch_active(&meta.id).is_ok_and(|messages| messages.is_empty()) {
+                write_cwd_index(cwd, &open)?;
+                return Ok((open, vec![]));
+            }
+        }
+    }
     let open = open_new()?;
     write_cwd_index(cwd, &open)?;
     Ok((open, vec![]))
@@ -598,6 +613,7 @@ mod tests {
             content: content.into(),
             reasoning_content: String::new(),
             responses_items: vec![],
+            tool_summary: String::new(),
             attachments: vec![],
             round_id: 0,
         }
@@ -793,6 +809,7 @@ mod tests {
             content: "<think>\nkeep\n</think>\n\nliteral".to_string(),
             reasoning_content: String::new(),
             responses_items: vec![],
+            tool_summary: String::new(),
             attachments: vec![],
             round_id: 0,
         };
@@ -824,6 +841,7 @@ mod tests {
             content: "<think>\nduplicate\n</think>\n\nVisible".to_string(),
             reasoning_content: "hidden".to_string(),
             responses_items: vec![],
+            tool_summary: String::new(),
             attachments: vec![],
             round_id: 0,
         };
@@ -842,6 +860,7 @@ mod tests {
                 content: "question".to_string(),
                 reasoning_content: String::new(),
                 responses_items: vec![],
+                tool_summary: String::new(),
                 attachments: vec![PersistedAttachment {
                     kind: "cwd".to_string(),
                     label: "@cwd".to_string(),
@@ -873,6 +892,7 @@ mod tests {
                 content: "answer".to_string(),
                 reasoning_content: String::new(),
                 responses_items: vec![reasoning.clone()],
+                tool_summary: String::new(),
                 attachments: vec![],
                 round_id: 0,
             }],

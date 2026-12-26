@@ -77,7 +77,7 @@ use wezterm_term::color::ColorPalette;
 use wezterm_term::{Alert, Progress, StableRowIndex, TerminalConfiguration, TerminalSize};
 use wezterm_toast_notification::ToastNotification;
 
-mod ai_chat;
+pub(crate) mod ai_chat;
 pub mod background;
 pub mod box_model;
 pub mod charselect;

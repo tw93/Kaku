@@ -192,6 +192,7 @@ pub fn ai_chat_overlay(
         rows,
         client,
     );
+    app.pane_id = Some(pane_id);
     // Cmd+L, a closed tab and a quit end the loop with an error from a pane
     // that is gone, so the turn is stopped and saved here, not on one key.
     let result = chat_loop(pane_id, &mut term, &mut app, &palette_rx);

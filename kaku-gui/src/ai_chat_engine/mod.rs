@@ -1021,6 +1021,7 @@ impl Engine {
             content: user_input.clone(),
             reasoning_content: String::new(),
             responses_items: vec![],
+            tool_summary: String::new(),
             attachments: vec![],
             round_id,
         });
@@ -1071,12 +1072,28 @@ impl Engine {
         reasoning_content: String,
         responses_items: Vec<serde_json::Value>,
     ) {
+        self.record_assistant_with_full_state(
+            content,
+            reasoning_content,
+            responses_items,
+            String::new(),
+        );
+    }
+
+    pub fn record_assistant_with_full_state(
+        &mut self,
+        content: String,
+        reasoning_content: String,
+        responses_items: Vec<serde_json::Value>,
+        tool_summary: String,
+    ) {
         let round_id = self.last_round_id();
         self.messages.push(PersistedMessage {
             role: "assistant".to_string(),
             content,
             reasoning_content,
             responses_items,
+            tool_summary,
             attachments: vec![],
             round_id,
         });
@@ -1152,13 +1169,19 @@ impl Engine {
                                 .cloned()
                                 .map(ApiMessage::responses_output_item),
                         );
-                    } else if should_roundtrip_reasoning_content(&self.model) {
-                        out.push(ApiMessage::assistant_with_reasoning(
-                            &msg.content,
-                            &msg.reasoning_content,
-                        ));
                     } else {
-                        out.push(ApiMessage::assistant(&msg.content));
+                        let body = format_assistant_content_with_tool_summary(
+                            &msg.content,
+                            &msg.tool_summary,
+                        );
+                        if should_roundtrip_reasoning_content(&self.model) {
+                            out.push(ApiMessage::assistant_with_reasoning(
+                                body,
+                                &msg.reasoning_content,
+                            ));
+                        } else {
+                            out.push(ApiMessage::assistant(body));
+                        }
                     }
                 }
                 _ => {}
@@ -1177,6 +1200,20 @@ impl Engine {
             .filter(|m| m.role == "user")
             .count()
             .saturating_sub(1) as u32
+    }
+}
+
+/// Attach a compact tool execution summary to historical assistant turns when
+/// replaying conversation history over `ChatCompletions`, where raw tool-call
+/// items are not re-sent across user turns.
+pub fn format_assistant_content_with_tool_summary(content: &str, tool_summary: &str) -> String {
+    let summary = tool_summary.trim();
+    if summary.is_empty() {
+        content.to_string()
+    } else if content.is_empty() {
+        format!("[Tools executed in this turn: {summary}]")
+    } else {
+        format!("[Tools executed in this turn: {summary}]\n{content}")
     }
 }
 
@@ -1476,6 +1513,7 @@ mod tests {
             content: "hello".to_string(),
             reasoning_content: String::new(),
             responses_items: vec![],
+            tool_summary: String::new(),
             attachments: vec![],
             round_id: 0,
         });
@@ -1499,6 +1537,7 @@ mod tests {
             content: "hello".to_string(),
             reasoning_content: String::new(),
             responses_items: vec![],
+            tool_summary: String::new(),
             attachments: vec![],
             round_id: 0,
         });
@@ -1523,6 +1562,7 @@ mod tests {
             content: "inspect".to_string(),
             reasoning_content: String::new(),
             responses_items: vec![],
+            tool_summary: String::new(),
             attachments: vec![],
             round_id: 0,
         });

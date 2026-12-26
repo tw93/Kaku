@@ -758,6 +758,8 @@ pub(crate) struct App {
     pub(crate) client: AiClient,
     pub(crate) cols: usize,
     pub(crate) rows: usize,
+    /// Live terminal pane backing this overlay (`None` in unit tests).
+    pub(crate) pane_id: Option<mux::pane::PaneId>,
     /// Context to include in the first system message.
     pub(crate) context: TerminalContext,
     /// Cached result of display_lines(). Rebuilt only when dirty.
@@ -877,9 +879,15 @@ impl App {
             model_fetch_rx.is_none(),
         );
 
-        // Ensure there is an active conversation and load its messages.
-        // If that fails, try to create a fresh one so the session can still be persisted.
-        let (active_id, history) = ai_conversations::open_active()
+        // Scope the conversation to the local directory when available (matching
+        // `k`), falling back to the global active conversation for remote or
+        // unknown directories.
+        let opened = if !context.cwd.is_empty() && context.remote_host.is_none() {
+            ai_conversations::open_for_cwd(&context.cwd)
+        } else {
+            ai_conversations::open_active()
+        };
+        let (active_id, history) = opened
             .or_else(|e| {
                 log::warn!("Failed to load active conversation ({e}), creating new one");
                 ai_conversations::open_new().map(|id| (id, vec![]))
@@ -907,6 +915,7 @@ impl App {
                     let mut msg = Message::text(Role::Assistant, p.content, true, false);
                     msg.reasoning_content = p.reasoning_content;
                     msg.responses_items = p.responses_items;
+                    msg.tool_summary = p.tool_summary;
                     msg
                 }
             })
@@ -963,6 +972,7 @@ impl App {
             client,
             cols,
             rows,
+            pane_id: None,
             context,
             cached_display_lines: Vec::new(),
             display_lines_dirty: true,
@@ -1708,6 +1718,7 @@ impl App {
 
         let waza_invocation = waza::parse_invocation(&raw_input);
         let active_waza_skill = waza_invocation.map(|invocation| invocation.skill);
+        self.refresh_live_context();
         let input_for_message = match waza_invocation {
             Some(invocation) => match waza::request_text(invocation) {
                 Ok(text) => text,
@@ -1791,6 +1802,51 @@ impl App {
         });
     }
 
+    fn refresh_live_context(&mut self) {
+        let Some(pane_id) = self.pane_id else {
+            return;
+        };
+        let colors = self.context.colors.clone();
+        let selected = self.context.selected_text.clone();
+        let refreshed = smol::block_on(promise::spawn::spawn_into_main_thread(async move {
+            crate::termwindow::ai_chat::snapshot_pane_context_by_id(pane_id, colors, selected)
+        }));
+        if let Some(fresh) = refreshed {
+            self.context = fresh;
+        }
+    }
+
+    fn collect_messages_with_tool_summaries(&self) -> Vec<(&Message, String)> {
+        let mut out = Vec::new();
+        let mut pending_tools: Vec<&Message> = Vec::new();
+        for msg in &self.messages {
+            if msg.is_tool() {
+                if msg.complete {
+                    pending_tools.push(msg);
+                }
+                continue;
+            }
+            if msg.is_context {
+                continue;
+            }
+            match msg.role {
+                Role::User => {
+                    pending_tools.clear();
+                    out.push((msg, String::new()));
+                }
+                Role::Assistant => {
+                    let summary = if !pending_tools.is_empty() {
+                        summarize_tool_events(&std::mem::take(&mut pending_tools))
+                    } else {
+                        msg.tool_summary.clone()
+                    };
+                    out.push((msg, summary));
+                }
+            }
+        }
+        out
+    }
+
     fn build_api_messages(
         &self,
         active_waza_skill: Option<&'static waza::Skill>,
@@ -1805,14 +1861,10 @@ impl App {
             out.push(m);
         }
 
-        // Only text messages (no tool events) count toward history.
-        let real: Vec<&Message> = self
-            .messages
-            .iter()
-            .filter(|m| !m.is_context && !m.is_tool())
-            .collect();
+        // Pair text messages with compact summaries of any tools run in that turn.
+        let real = self.collect_messages_with_tool_summaries();
         let skip = real.len().saturating_sub(MAX_HISTORY_PAIRS * 2);
-        for msg in real.into_iter().skip(skip) {
+        for (msg, tool_summary) in real.into_iter().skip(skip) {
             match msg.role {
                 Role::User => out.push(ApiMessage::user(format_user_message(
                     &msg.content,
@@ -1828,13 +1880,20 @@ impl App {
                                 .cloned()
                                 .map(ApiMessage::responses_output_item),
                         );
-                    } else if should_roundtrip_reasoning_content(&self.current_model()) {
-                        out.push(ApiMessage::assistant_with_reasoning(
-                            msg.content.clone(),
-                            &msg.reasoning_content,
-                        ));
                     } else {
-                        out.push(ApiMessage::assistant(msg.content.clone()));
+                        let body =
+                            crate::ai_chat_engine::format_assistant_content_with_tool_summary(
+                                &msg.content,
+                                &tool_summary,
+                            );
+                        if should_roundtrip_reasoning_content(&self.current_model()) {
+                            out.push(ApiMessage::assistant_with_reasoning(
+                                body,
+                                &msg.reasoning_content,
+                            ));
+                        } else {
+                            out.push(ApiMessage::assistant(body));
+                        }
                     }
                 }
                 _ => {}
@@ -2148,10 +2207,10 @@ impl App {
     pub(crate) fn collect_persisted_messages(&self) -> Vec<ai_conversations::PersistedMessage> {
         let mut round_id: u32 = 0;
         let mut last_role = "";
-        self.messages
-            .iter()
-            .filter(|m| !m.is_context && !m.is_tool() && m.complete)
-            .map(|m| {
+        self.collect_messages_with_tool_summaries()
+            .into_iter()
+            .filter(|(m, _)| m.complete)
+            .map(|(m, tool_summary)| {
                 let role_str = match m.role {
                     Role::User => "user",
                     Role::Assistant => "assistant",
@@ -2165,6 +2224,7 @@ impl App {
                     content: m.content.clone(),
                     reasoning_content: m.reasoning_content.clone(),
                     responses_items: m.responses_items.clone(),
+                    tool_summary,
                     attachments: m
                         .attachments
                         .iter()
@@ -2212,7 +2272,12 @@ impl App {
             }
         });
         match ai_conversations::open_new() {
-            Ok(new_id) => self.active_id = new_id,
+            Ok(new_id) => {
+                if !self.context.cwd.is_empty() && self.context.remote_host.is_none() {
+                    let _ = ai_conversations::write_cwd_index(&self.context.cwd, &new_id);
+                }
+                self.active_id = new_id;
+            }
             Err(e) => log::warn!("Failed to start new active conversation: {e}"),
         }
         self.messages.clear();
@@ -2433,6 +2498,7 @@ impl App {
             self.push_info("Wait for the current response to finish.");
             return;
         }
+        self.refresh_live_context();
         // Mark the user btw message as context so it's excluded from persistence
         // and future API history.
         self.messages.push(Message::text(
@@ -2545,6 +2611,9 @@ impl App {
         // Switch active to the selected conversation.
         match ai_conversations::switch_active(&meta.id) {
             Ok(loaded) => {
+                if !self.context.cwd.is_empty() && self.context.remote_host.is_none() {
+                    let _ = ai_conversations::write_cwd_index(&self.context.cwd, &opened);
+                }
                 self.active_id = opened;
                 self.restore_draft();
                 self.messages.clear();
@@ -2567,6 +2636,7 @@ impl App {
                             let mut msg = Message::text(Role::Assistant, p.content, true, false);
                             msg.reasoning_content = p.reasoning_content;
                             msg.responses_items = p.responses_items;
+                            msg.tool_summary = p.tool_summary;
                             msg
                         }
                     })
@@ -2586,6 +2656,48 @@ impl App {
         self.scroll_offset = 0;
         self.display_lines_dirty = true;
     }
+}
+
+fn summarize_tool_events(tools: &[&Message]) -> String {
+    const MAX_SUMMARY_CHARS: usize = 600;
+    const MAX_ITEM_PREVIEW_CHARS: usize = 80;
+    if tools.is_empty() {
+        return String::new();
+    }
+    let mut parts = Vec::new();
+    let mut total_chars = 0usize;
+    for t in tools.iter().take(8) {
+        let name = t.tool_name.as_deref().unwrap_or("tool");
+        let args: String = t
+            .tool_args
+            .as_deref()
+            .unwrap_or("")
+            .replace(['\r', '\n'], " ")
+            .chars()
+            .take(60)
+            .collect();
+        let status = if t.tool_failed { "err" } else { "ok" };
+        let preview: String = t
+            .content
+            .replace(['\r', '\n'], " ")
+            .trim()
+            .chars()
+            .take(MAX_ITEM_PREVIEW_CHARS)
+            .collect();
+        let entry = if preview.is_empty() {
+            format!("{name}({args}) -> {status}")
+        } else {
+            format!("{name}({args}) -> {status}: {preview}")
+        };
+        let entry_chars = entry.chars().count();
+        if !parts.is_empty() && total_chars + 2 + entry_chars > MAX_SUMMARY_CHARS {
+            parts.push("...".to_string());
+            break;
+        }
+        total_chars += entry_chars + 2;
+        parts.push(entry);
+    }
+    parts.join("; ")
 }
 
 #[cfg(test)]
