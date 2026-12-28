@@ -887,6 +887,22 @@ fn shift_enter_uses_newline_fallback(
         && modify_other_keys.unwrap_or(0) < 2
 }
 
+fn should_send_shift_enter_newline(
+    key: &::termwiz::input::KeyCode,
+    modifiers: Modifiers,
+    is_down: bool,
+    encoding: termwiz::input::KeyboardEncoding,
+    modify_other_keys: Option<i64>,
+) -> bool {
+    is_down
+        && matches!(
+            key,
+            ::termwiz::input::KeyCode::Enter | ::termwiz::input::KeyCode::Char('\r')
+        )
+        && modifiers.remove_positional_mods() == Modifiers::SHIFT
+        && shift_enter_uses_newline_fallback(encoding, modify_other_keys)
+}
+
 /// The tab and pane index to jump to: the first pane that wants
 /// attention in tab order after `active_tab`, wrapping around and ending
 /// with the active tab's own other panes.
@@ -7210,14 +7226,13 @@ impl TermWindow {
             pane.writer()
                 .write_all(encoded.as_bytes())
                 .context("sending encoded terminal input")
-        } else if is_down
-            && key == ::termwiz::input::KeyCode::Char('\r')
-            && modifiers == Modifiers::SHIFT
-            && shift_enter_uses_newline_fallback(
-                pane.get_keyboard_encoding(),
-                pane.modify_other_keys(),
-            )
-        {
+        } else if should_send_shift_enter_newline(
+            &key,
+            modifiers,
+            is_down,
+            pane.get_keyboard_encoding(),
+            pane.modify_other_keys(),
+        ) {
             pane.writer()
                 .write_all(b"\n")
                 .context("sending shift-enter newline")
@@ -8394,6 +8409,65 @@ assert(overrides.window_padding.top == 0 and overrides.hide_tab_bar_if_only_one_
         assert!(!super::shift_enter_uses_newline_fallback(
             KeyboardEncoding::Kitty(KittyKeyboardFlags::DISAMBIGUATE_ESCAPE_CODES),
             None
+        ));
+    }
+
+    #[test]
+    fn shift_enter_fallback_matches_enter_and_positional_shift_mods() {
+        use ::termwiz::input::{KeyCode, KeyboardEncoding};
+        use ::window::Modifiers;
+
+        let left_shift = Modifiers::SHIFT | Modifiers::LEFT_SHIFT;
+        let right_shift = Modifiers::SHIFT | Modifiers::RIGHT_SHIFT;
+
+        assert!(super::should_send_shift_enter_newline(
+            &KeyCode::Enter,
+            left_shift,
+            true,
+            KeyboardEncoding::Xterm,
+            None,
+        ));
+        assert!(super::should_send_shift_enter_newline(
+            &KeyCode::Enter,
+            right_shift,
+            true,
+            KeyboardEncoding::Xterm,
+            Some(1),
+        ));
+        assert!(super::should_send_shift_enter_newline(
+            &KeyCode::Char('\r'),
+            Modifiers::SHIFT,
+            true,
+            KeyboardEncoding::Xterm,
+            None,
+        ));
+        assert!(!super::should_send_shift_enter_newline(
+            &KeyCode::Enter,
+            left_shift,
+            false,
+            KeyboardEncoding::Xterm,
+            None,
+        ));
+        assert!(!super::should_send_shift_enter_newline(
+            &KeyCode::Enter,
+            Modifiers::NONE,
+            true,
+            KeyboardEncoding::Xterm,
+            None,
+        ));
+        assert!(!super::should_send_shift_enter_newline(
+            &KeyCode::Enter,
+            left_shift | Modifiers::CTRL,
+            true,
+            KeyboardEncoding::Xterm,
+            None,
+        ));
+        assert!(!super::should_send_shift_enter_newline(
+            &KeyCode::Enter,
+            left_shift,
+            true,
+            KeyboardEncoding::Xterm,
+            Some(2),
         ));
     }
 

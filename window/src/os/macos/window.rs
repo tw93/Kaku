@@ -7660,6 +7660,32 @@ mod tests {
             "ime_text must stay intact across interpretKeyEvents so hasMarkedText remains true"
         );
     }
+
+    #[test]
+    fn insert_newline_preserves_hardware_key_down_modifiers_and_raw_event() {
+        // Hardware Enter / Shift+Enter reaches do_command_by_selector while
+        // key_common holds inner.key_is_down = Some(_). Synthesizing an
+        // unmodified Char('\r') with raw: None there stripped SHIFT and broke
+        // Kitty, modifyOtherKeys, and Shift+Enter newline fallback (#658).
+        let source = include_str!("window.rs");
+        let selector = production_method(source, "extern \"C\" fn do_command_by_selector(");
+        assert!(
+            selector.contains("if selector == \"insertNewline:\" && inner.key_is_down.is_none()"),
+            "do_command_by_selector must only synthesize insertNewline: outside hardware key_common dispatch"
+        );
+        let key_common = production_method(source, "fn key_common(");
+        let interpret = key_common
+            .find("interpretKeyEvents:")
+            .expect("interpretKeyEvents call");
+        let after_interpret = &key_common[interpret..];
+        let match_ime = after_interpret
+            .find("match inner.ime_state")
+            .expect("match inner.ime_state");
+        assert!(
+            after_interpret[..match_ime].contains("inner.key_is_down.take()"),
+            "key_common must clear inner.key_is_down after interpretKeyEvents so later dictation insertNewline: still works"
+        );
+    }
 }
 
 /// We register our own subclass of NSWindow so that we can override
@@ -7925,9 +7951,11 @@ impl WindowView {
         if let Some(myself) = Self::get_this(this) {
             let mut inner = myself.inner.borrow_mut();
 
-            if selector == "insertNewline:" {
-                // Handle newline from IME/dictation by dispatching Enter key event.
-                // Use ImeDisposition::Acted to prevent duplicate dispatch in key_down_event.
+            if selector == "insertNewline:" && inner.key_is_down.is_none() {
+                // Handle newline from IME/dictation outside a hardware keyDown
+                // dispatch. Physical Enter / Shift+Enter runs through
+                // key_common with inner.key_is_down = Some(_) and must fall
+                // through via Continue so modifiers and raw key info survive.
                 let event = KeyEvent {
                     key: KeyCode::Char('\r'),
                     modifiers: Modifiers::NONE,
@@ -9110,6 +9138,7 @@ impl WindowView {
 
                 if let Some(myself) = Self::get_this(this) {
                     let mut inner = myself.inner.borrow_mut();
+                    inner.key_is_down.take();
                     log::trace!(
                         "IME state: {:?}, last_event: {:?}",
                         inner.ime_state,
