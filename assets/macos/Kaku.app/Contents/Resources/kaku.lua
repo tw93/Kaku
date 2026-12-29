@@ -769,7 +769,8 @@ local function ai_debug_log(message)
   if not file then
     return
   end
-  file:write(now .. " " .. tostring(message) .. "\n")
+  -- Messages carry typed commands and child stderr.
+  file:write(now .. " " .. kaku_redact_secrets(tostring(message)) .. "\n")
   file:close()
   os.execute(string.format("chmod 600 %q", debug_path))
 end
@@ -847,7 +848,7 @@ local function load_prompt(name)
   return fb
 end
 
--- Secrets a command printed stay on this Mac. A global, not a local: the
+-- Secrets in a command or its output stay on this Mac. A global, not a local: the
 -- top-level chunk is at LuaJIT's 200-local limit.
 function kaku_redact_secrets(text)
   if type(text) ~= "string" or text == "" then
@@ -862,9 +863,27 @@ function kaku_redact_secrets(text)
       return "[" .. c:upper() .. c:lower() .. "]"
     end))
   end
-  local words = { "key", "token", "secret", "password", "passwd", "credential" }
+  -- Mask the value after `prefix`, quoted or bare; `-p80:80` is a port.
+  local function mask(prefix)
+    text = text:gsub("(" .. prefix .. ")\"[^\"\n]*\"", "%1\"[redacted]\"")
+    text = text:gsub("(" .. prefix .. ")'[^'\n]*'", "%1'[redacted]'")
+    text = text:gsub("(" .. prefix .. ")([^%s\"'%[<>|;&%-][^%s\"'|;&]*)", function(head, value)
+      return not value:match("^%d+:%d+$") and head .. "[redacted]" or nil
+    end)
+  end
+  -- curl -H "X-Api-Key: value"
+  local function mask_header(name)
+    for _, quote in ipairs({ "\"", "'" }) do
+      text = text:gsub(
+        "(%s%-[%a%-]*[Hh][eadr]*[ =]*" .. quote .. name .. ":%s*)[^" .. quote .. "\n]+",
+        "%1[redacted]"
+      )
+    end
+  end
+  local words = { "key", "token", "secret", "password", "passwd", "passphrase", "credential" }
   for _, word in ipairs(words) do
-    local name = "[%w_%-]*" .. ci(word) .. "[%w_%-]*"
+    -- The frontier keeps a long unbroken word from being rescanned per byte.
+    local name = "%f[%w_%-][%w_%-]*" .. ci(word) .. "[%w_%-]*"
     -- NAME=value with no spaces: .env lines, `export`, flags, query strings.
     -- A quoted value is masked up to its closing quote, spaces and all.
     text = text:gsub("(" .. name .. "=)\"[^\"\n]*\"", "%1\"[redacted]\"")
@@ -872,6 +891,9 @@ function kaku_redact_secrets(text)
     text = text:gsub("(" .. name .. "=)([^%s\"'&%[][^%s\"'&]*)", "%1[redacted]")
     -- "name": "value" in JSON.
     text = text:gsub("(\"" .. name .. "\"%s*:%s*\")[^\"]*", "%1[redacted]")
+    -- The same JSON escaped inside a double-quoted shell argument.
+    text = text:gsub("(" .. name .. "\\\"%s*:%s*\\\")[^\"\\]*", "%1[redacted]")
+    mask_header(name)
     -- name: value at the start of a line, as in YAML or a config dump.
     text = text:gsub("(\n%s*" .. name .. "%s*:%s+)[^%s]+", "%1[redacted]")
     text = text:gsub("^(%s*" .. name .. "%s*:%s+)[^%s]+", "%1[redacted]")
@@ -892,10 +914,38 @@ function kaku_redact_secrets(text)
     end
     return nil
   end)
+  -- --token value. A bare `--key` is usually a sort field or a file.
+  for _, flag in ipairs({
+    "token", "secret", "password", "passwd", "passphrase", "api%-?key", "access%-key", "secret%-key",
+  }) do
+    mask("%s%-[%w_%-]*" .. ci(flag) .. "[ \t]+")
+  end
+  mask("_PASS=")
+  mask("_PWD=")
+  -- Tools whose short flag takes the password.
+  for _, flag in ipairs({
+    "mysql%a*%f[%s][^\n|]-%s%-p",
+    "mariadb[%a%-]*%f[%s][^\n|]-%s%-p",
+    "sshpass%s+%-p[ \t]*",
+    "redis%-cli%f[%s][^\n|]-%s%-a[ \t]*",
+    "docker login%f[%s][^\n|]-%s%-p[ \t]*",
+  }) do
+    mask("%f[%w]" .. flag)
+  end
+  -- curl -u user:password
+  for _, flag in ipairs({ "%-%a*u[ \t]*", "%-%-[%a%-]*user[ =]+" }) do
+    local prefix = "(%f[%w]curl%f[%s][^\n]-%s" .. flag
+    text = text:gsub(prefix .. "\"[^\":\n]*:)[^\"\n]+", "%1[redacted]")
+    text = text:gsub(prefix .. "'[^':\n]*:)[^'\n]+", "%1[redacted]")
+    text = text:gsub(prefix .. "[^%s\"':]*:)[^%s\"']+", "%1[redacted]")
+  end
+  mask_header(ci("cookie"))
   text = text:gsub("([Bb]earer%s+)[%w%-%._~%+/=]+", "%1[redacted]")
-  text = text:gsub("([Aa]uthorization:%s*[Bb]asic%s+)[%w%+/=]+", "%1[redacted]")
-  -- scheme://user:password@host
-  text = text:gsub("(%a[%w%+%.%-]*://[^%s:/@]+:)[^%s@/]+@", "%1[redacted]@")
+  text = text:gsub("(" .. ci("authorization") .. ":%s*[%w%-]+[ \t]+)[^%s\"']+", "%1[redacted]")
+  text = text:gsub("(" .. ci("authorization") .. ":%s*)[^%s\"'%[]+([\"'])", "%1[redacted]%2")
+  -- scheme://user:password@host, where the user may be empty (redis) and the
+  -- password may hold an @.
+  text = text:gsub("(%a[%w%+%.%-]*://[^%s:/@]*:)[^%s/\"]+@", "%1[redacted]@")
   text = text:gsub("%f[%w](sk%-[%w_%-]+)", function(k) return #k >= 20 and "[redacted]" or k end)
   text = text:gsub("%f[%w](gh[pousr]_%w+)", function(k) return #k >= 20 and "[redacted]" or k end)
   text = text:gsub("%f[%w](github_pat_[%w_]+)", "[redacted]")
@@ -906,7 +956,7 @@ end
 
 local function build_ai_fix_messages(failed_command, exit_code, cwd, git_branch, terminal_output, shell)
   local context = {
-    "Command: " .. failed_command,
+    "Command: " .. kaku_redact_secrets(failed_command),
     "Exit code: " .. tostring(exit_code),
     "Working directory: " .. (cwd ~= "" and cwd or "(unknown)"),
     "Shell: " .. ((shell and shell ~= "") and shell or "zsh") .. " on macOS",

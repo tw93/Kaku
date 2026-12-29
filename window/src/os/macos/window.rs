@@ -1825,6 +1825,7 @@ impl Window {
                 vscroll_remainder: 0.,
                 last_wheel: Instant::now(),
                 key_is_down: None,
+                in_key_event: false,
                 dead_pending: None,
                 fullscreen: None,
                 fullscreen_screens: Vec::new(),
@@ -4082,6 +4083,9 @@ struct Inner {
     /// We use this to avoid double-emitting events when
     /// procesing key-up events.
     key_is_down: Option<bool>,
+    /// True while key_common runs interpretKeyEvents: for a physical key.
+    /// Unlike `key_is_down`, insertText: does not consume it.
+    in_key_event: bool,
 
     /// First in a dead-key sequence
     dead_pending: Option<DeadKeyState>,
@@ -4226,6 +4230,11 @@ fn is_dead_key_placeholder_text(s: &str) -> bool {
     // Treat the string as a dead-key placeholder if it's non-empty and
     // consists entirely of Unicode noncharacters.
     !s.is_empty() && s.chars().all(is_unicode_noncharacter)
+}
+
+/// `insertNewline:` is a key of its own only when it comes from dictation.
+fn should_synthesize_newline(selector: &str, in_key_event: bool) -> bool {
+    selector == "insertNewline:" && !in_key_event
 }
 
 impl Keyboard {
@@ -7664,13 +7673,13 @@ mod tests {
     #[test]
     fn insert_newline_preserves_hardware_key_down_modifiers_and_raw_event() {
         // Hardware Enter / Shift+Enter reaches do_command_by_selector while
-        // key_common holds inner.key_is_down = Some(_). Synthesizing an
+        // key_common holds inner.in_key_event. Synthesizing an
         // unmodified Char('\r') with raw: None there stripped SHIFT and broke
         // Kitty, modifyOtherKeys, and Shift+Enter newline fallback (#658).
         let source = include_str!("window.rs");
         let selector = production_method(source, "extern \"C\" fn do_command_by_selector(");
         assert!(
-            selector.contains("if selector == \"insertNewline:\" && inner.key_is_down.is_none()"),
+            selector.contains("if should_synthesize_newline(&selector, inner.in_key_event)"),
             "do_command_by_selector must only synthesize insertNewline: outside hardware key_common dispatch"
         );
         let key_common = production_method(source, "fn key_common(");
@@ -7682,9 +7691,35 @@ mod tests {
             .find("match inner.ime_state")
             .expect("match inner.ime_state");
         assert!(
-            after_interpret[..match_ime].contains("inner.key_is_down.take()"),
-            "key_common must clear inner.key_is_down after interpretKeyEvents so later dictation insertNewline: still works"
+            after_interpret[..match_ime].contains("inner.in_key_event = false"),
+            "key_common must clear inner.in_key_event after interpretKeyEvents so later dictation insertNewline: still works"
         );
+    }
+
+    #[test]
+    fn newline_after_an_ime_commit_keeps_the_physical_key() {
+        // A Hangul IME commits the syllable through insertText: and then sends
+        // insertNewline: for the same Shift+Enter. The commit consumed
+        // key_is_down, so the newline looked like dictation and sent plain CR.
+        assert!(!should_synthesize_newline("insertNewline:", true));
+        assert!(should_synthesize_newline("insertNewline:", false));
+        assert!(!should_synthesize_newline("cancelOperation:", false));
+
+        let source = include_str!("window.rs");
+        let key_common = production_method(source, "fn key_common(");
+        let set = key_common.find("inner.in_key_event = true").unwrap();
+        assert!(set < key_common.find("interpretKeyEvents:").unwrap());
+        for callback in [
+            "extern \"C\" fn insert_text_replacement_range(",
+            "extern \"C\" fn set_marked_text_selected_range_replacement_range(",
+            "extern \"C\" fn unmark_text(",
+        ] {
+            assert!(
+                !production_method(source, callback).contains("in_key_event"),
+                "{} must not end the physical key event",
+                callback
+            );
+        }
     }
 }
 
@@ -7951,11 +7986,11 @@ impl WindowView {
         if let Some(myself) = Self::get_this(this) {
             let mut inner = myself.inner.borrow_mut();
 
-            if selector == "insertNewline:" && inner.key_is_down.is_none() {
+            if should_synthesize_newline(&selector, inner.in_key_event) {
                 // Handle newline from IME/dictation outside a hardware keyDown
-                // dispatch. Physical Enter / Shift+Enter runs through
-                // key_common with inner.key_is_down = Some(_) and must fall
-                // through via Continue so modifiers and raw key info survive.
+                // dispatch. Physical Enter / Shift+Enter must fall through via
+                // Continue so modifiers and raw key info survive, also when
+                // the IME committed text earlier in the same key press.
                 let event = KeyEvent {
                     key: KeyCode::Char('\r'),
                     modifiers: Modifiers::NONE,
@@ -9129,6 +9164,7 @@ impl WindowView {
             if let Some(myself) = Self::get_this(this) {
                 let mut inner = myself.inner.borrow_mut();
                 inner.key_is_down.replace(key_is_down);
+                inner.in_key_event = true;
                 inner.ime_state = ImeDisposition::None;
             }
 
@@ -9139,6 +9175,7 @@ impl WindowView {
                 if let Some(myself) = Self::get_this(this) {
                     let mut inner = myself.inner.borrow_mut();
                     inner.key_is_down.take();
+                    inner.in_key_event = false;
                     log::trace!(
                         "IME state: {:?}, last_event: {:?}",
                         inner.ime_state,

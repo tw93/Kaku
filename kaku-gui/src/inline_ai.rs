@@ -471,6 +471,110 @@ mod tests {
         assert!(long.len() < 2400);
     }
 
+    const SECRET_COMMANDS: &[&str] = &[
+        "gh api --token hunter2 user",
+        "vault login -token \"hunter2\"",
+        "deploy --password=hunter2 now",
+        "deploy --api-key hunter2 --secret 'hunter2 two'",
+        "API_KEY=hunter2 make",
+        "DB_PASS=hunter2 make",
+        "curl -H \"Authorization: Bearer hunter2\" https://x.io",
+        "curl -H 'authorization: token hunter2' https://x.io",
+        "curl -H 'Authorization: hunter2' https://x.io",
+        "curl -sSH 'X-Api-Key: hunter2' https://x.io",
+        "curl --header=\"PRIVATE-TOKEN: hunter2\" https://x.io",
+        "curl -H 'Cookie: a=\"hunter2\"; b=hunter2' https://x.io",
+        "curl -su user:hunter2 https://x.io",
+        "curl --user \"user:hunter2 two\" https://x.io",
+        "curl -d \"{\\\"password\\\":\\\"hunter2\\\"}\" https://x.io",
+        "git clone https://user:hunter2@host/repo",
+        "psql postgres://user:p@hunter2@host/db",
+        "redis-cli -u redis://:hunter2@host:6379",
+        "redis-cli -h host -a hunter2 ping",
+        "mysql -phunter2 db",
+        "mysqldump -u root -p'hunter2 two' db",
+        "mariadb -uroot -p\"hunter2\" db",
+        "sshpass -p hunter2 ssh host",
+        "docker login -u me -p hunter2 ghcr.io",
+    ];
+
+    /// Only the output was masked, so a secret typed on the failed command's
+    /// own line went to the model.
+    #[test]
+    fn fix_requests_hide_secrets_in_the_command() {
+        use config::lua::mlua::{Function, Lua, Table};
+        let script = format!(
+            "load_prompt = function() return 'system' end\n{}\nreturn build_ai_fix_messages",
+            bundled_lua_section(
+                "function kaku_redact_secrets",
+                "\nlocal function encode_ai_fix_payload"
+            ),
+        );
+        let lua = Lua::new();
+        let build: Function = lua.load(&script).eval().unwrap();
+        // Every message, with the command echoed in the output as well.
+        let payload = |command: &str| -> String {
+            let messages: Table = build
+                .call((command, 1, "/repo", "main", format!("+ {command}"), "zsh"))
+                .unwrap();
+            messages
+                .sequence_values::<Table>()
+                .map(|message| message.unwrap().get::<_, String>("content").unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        for command in SECRET_COMMANDS {
+            let sent = payload(command);
+            assert!(!sent.contains("hunter2"), "{}", sent);
+            let program = command.split([' ', '=']).next().unwrap();
+            assert!(sent.contains(&format!("Command: {program}")), "{}", sent);
+        }
+        for command in [
+            "docker run --name mysql -p3306:3306 mysql",
+            "docker run -u 1000:1000 -p 80:80 image",
+            "docker login --password-stdin ghcr.io",
+            "gh auth login --with-token < token.txt",
+            "git clone git@github.com:tw93/Kaku.git",
+            "git clone ssh://git@host:22/repo",
+            "git commit -m \"token: fix lexer\"",
+            "kubectl get secret my-secret -o yaml",
+            "mysql -u root -p mydb",
+            "sort --key 2 -t : file",
+            "ssh -p 2222 git@host",
+        ] {
+            assert!(payload(command).contains(&format!("Command: {command}\n")));
+        }
+    }
+
+    #[test]
+    fn debug_log_hides_secrets_in_the_command() {
+        use config::lua::mlua::{Function, Lua};
+        let dir = tempfile::tempdir().unwrap();
+        let script = format!(
+            "kaku_state_dir, ai_fix_debug_enabled = {:?}, true\n{}\n{}\nreturn ai_debug_log",
+            dir.path().to_str().unwrap(),
+            bundled_lua_section(
+                "function kaku_redact_secrets",
+                "\nlocal function build_ai_fix_messages"
+            ),
+            bundled_lua_section(
+                "local function ai_debug_log(message)",
+                "\nlocal function refresh_ai_fix_settings"
+            ),
+        );
+        let lua = Lua::new();
+        let log: Function = lua.load(&script).eval().unwrap();
+        for command in SECRET_COMMANDS {
+            for prefix in ["name=kaku_last_cmd value=", "failed_command="] {
+                log.call::<_, ()>(format!("user-var-changed {prefix}{command}"))
+                    .unwrap();
+            }
+        }
+        let written = std::fs::read_to_string(dir.path().join("ai_debug.log")).unwrap();
+        assert_eq!(written.lines().count(), SECRET_COMMANDS.len() * 2);
+        assert!(!written.contains("hunter2"), "{}", written);
+    }
+
     /// `#` named only the files in the current directory, so from `src/` a
     /// Rust or pnpm project read as nothing and the model guessed `npm`.
     #[test]
