@@ -6,6 +6,7 @@
 //! copied, and everything that lands in the zip goes through `redact` first.
 //! A collector that fails leaves a line in `README.txt` instead of a file.
 
+use crate::redact::redact_secrets;
 use regex::Regex;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
@@ -385,39 +386,6 @@ static MAC_ADDRESS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\b").unwrap());
 static SERIAL_NUMBER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?im)(serial[ _-]?(?:number)?[^:=\n]*[:=]\s*)\S+").unwrap());
-// The name may be a Lua `["NAME"]` index or a JSON key, whose quotes are
-// backslash-escaped when a log line embeds the JSON.
-const ASSIGN: &str = r#"\\?["']?\s*\]?\s*[:=]\s*"#;
-const SECRET_NAME: &str = r"(?:(?i:(?:(?:api|access|private)[_-]?key|token|secret|password|passwd)[A-Za-z0-9_]*)|[A-Z0-9]_KEY)";
-static SECRET_GROUP: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!(r"{SECRET_NAME}{ASSIGN}[\[{{]")).unwrap());
-// A value that starts as an expression is hidden to the end of the line, since
-// a literal can follow anywhere in it.
-static SECRET_ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
-    let value = r#"(?:(\\")(?:[^"\\\n]|\\[^"\n])+(?:\\")?|(")(?:[^"\\\n]|\\.)+"?(?:\s*\.\..*)?|(')(?:[^'\\\n]|\\.)+'?(?:\s*\.\..*)?|\[\[(?s:.*?)\]\]|\{[^}\n]*\}?|["'][ \t]*["']?[ \t]*\.\..*|\(.*|[A-Za-z_][^\n'"(]*['"(].*|[^'"\s,}]+)"#;
-    Regex::new(&format!("({SECRET_NAME}{ASSIGN}){value}")).unwrap()
-});
-// A lower-case `*_key` is often an ordinary setting, so only a long quoted
-// value without spaces counts.
-static LONG_KEY_VALUE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(
-        r#"([A-Za-z0-9][_-]key{ASSIGN})(?:(\\?["'])[^"'\s\\]{{16,}}|[A-Za-z0-9+/=_-]{{20,}})"#
-    ))
-    .unwrap()
-});
-static AUTHORIZATION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(
-        r#"((?i:authorization){ASSIGN})(?:(\\?["'](?:[A-Za-z]+\s+)?)[^"'\\\n]+|((?:[A-Za-z]+[ \t]+)?)[^"'\\\s].*)"#
-    ))
-    .unwrap()
-});
-static URL_USERINFO: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"\b([A-Za-z][A-Za-z0-9+.-]*://)[^/?#\s'"]+@"#).unwrap());
-static TOKEN_LITERAL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abprs]-[A-Za-z0-9-]{10,})|(?i:bearer\s+)[A-Za-z0-9._-]{16,}")
-        .unwrap()
-});
-
 // `debug_key_events` logs every key, so a bundle would carry whatever was
 // typed, a password at a sudo prompt included. Printable characters, the
 // physical keys behind them and composed text are hidden. Keys held with Ctrl
@@ -476,59 +444,6 @@ fn redact_typed_input(text: &str) -> String {
         .collect()
 }
 
-/// Hide a table or list assigned to a secret name, up to its closing bracket
-/// even when that is lines below. An unclosed one is hidden to the line's end.
-fn redact_secret_groups(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut at = 0;
-    while let Some(found) = SECRET_GROUP.find_at(text, at) {
-        let open = found.end() - 1;
-        if text[open..].starts_with("[[") {
-            out.push_str(&text[at..found.end() + 1]);
-            at = found.end() + 1;
-            continue;
-        }
-        let line_end = text[open..].find('\n').map_or(text.len(), |n| open + n);
-        out.push_str(&text[at..open]);
-        out.push_str("<redacted>");
-        at = closing_bracket(&text[open..]).map_or(line_end, |len| open + len);
-    }
-    out.push_str(&text[at..]);
-    out
-}
-
-/// Length of the bracketed group `text` starts with.
-fn closing_bracket(text: &str) -> Option<usize> {
-    const MAX_GROUP: usize = 64 * 1024;
-    let mut depth = 0usize;
-    let mut quote = None;
-    let mut chars = text.char_indices();
-    while let Some((at, c)) = chars.next() {
-        if at > MAX_GROUP {
-            return None;
-        }
-        match (quote, c) {
-            (_, '\\') => {
-                chars.next();
-            }
-            // Strings end with their line, so an apostrophe in a comment does not hide the rest.
-            (Some(_), '\n') => quote = None,
-            (Some(open), c) if c == open => quote = None,
-            (Some(_), _) => {}
-            (None, '\'' | '"') => quote = Some(c),
-            (None, '{' | '[') => depth += 1,
-            (None, '}' | ']') => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(at + c.len_utf8());
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
 impl Redactor {
     fn for_this_machine() -> Self {
         Self {
@@ -552,31 +467,7 @@ impl Redactor {
         }
         out = MAC_ADDRESS.replace_all(&out, "<mac>").into_owned();
         out = SERIAL_NUMBER.replace_all(&out, "${1}<serial>").into_owned();
-        out = redact_secret_groups(&out);
-        out = SECRET_ASSIGNMENT
-            .replace_all(&out, "${1}${2}${3}${4}<redacted>${2}${3}${4}")
-            .into_owned();
-        out = LONG_KEY_VALUE
-            .replace_all(&out, |caps: &regex::Captures| {
-                // A long bare word in one case without a digit is a setting's name.
-                let quoted = caps.get(2).map(|quote| quote.as_str());
-                let value = &caps[0][caps[1].len()..];
-                let has = |kind: fn(&char) -> bool| value.chars().any(|c| kind(&c));
-                let random = has(char::is_ascii_digit)
-                    || (has(char::is_ascii_uppercase) && has(char::is_ascii_lowercase));
-                if quoted.is_none() && !random {
-                    return caps[0].to_string();
-                }
-                format!("{}{}<redacted>", &caps[1], quoted.unwrap_or(""))
-            })
-            .into_owned();
-        out = AUTHORIZATION
-            .replace_all(&out, "${1}${2}${3}<redacted>")
-            .into_owned();
-        out = URL_USERINFO
-            .replace_all(&out, "${1}<redacted>@")
-            .into_owned();
-        TOKEN_LITERAL.replace_all(&out, "<redacted>").into_owned()
+        redact_secrets(&out)
     }
 }
 

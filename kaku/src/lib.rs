@@ -35,6 +35,7 @@ mod diagnostics;
 mod doctor;
 mod init;
 mod kaku_theme;
+pub mod redact;
 mod reset;
 mod shell;
 mod tui_core;

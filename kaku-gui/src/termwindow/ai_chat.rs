@@ -1,6 +1,7 @@
 use super::TermWindow;
 use crate::overlay::start_overlay_pane;
-use mux::pane::{CachePolicy, Pane};
+use kaku::redact::redact_terminal_text;
+use mux::pane::{CachePolicy, LogicalLine, Pane};
 use std::ops::Range;
 use std::sync::Arc;
 use termwiz::surface::Line;
@@ -52,7 +53,7 @@ fn build_terminal_context(
     pane: &Arc<dyn Pane>,
 ) -> crate::overlay::ai_chat::TerminalContext {
     let colors = chat_palette(term.palette());
-    let selected_text = term.selection_text(pane);
+    let selected_text = redact_terminal_text(&term.selection_text(pane));
     snapshot_pane_context(pane, colors, selected_text)
 }
 
@@ -87,8 +88,7 @@ fn snapshot_pane_context(
         .saturating_sub(VISIBLE_CONTEXT_ROWS)
         .max(dims.scrollback_top);
     let visible_lines = if visible_bottom > visible_top {
-        let (_, lines) = pane.get_lines(visible_top..visible_bottom);
-        line_texts(&lines)
+        screen_texts(&pane.get_logical_lines(visible_top..visible_bottom))
     } else {
         Vec::new()
     };
@@ -98,8 +98,9 @@ fn snapshot_pane_context(
         .saturating_sub(TAB_SNAPSHOT_ROWS)
         .max(dims.scrollback_top);
     let tab_snapshot = if command_bottom > tab_top {
-        let (_, tab_lines) = pane.get_lines(tab_top..command_bottom);
-        tab_snapshot_text(&tab_lines)
+        tab_snapshot_text(&screen_texts(
+            &pane.get_logical_lines(tab_top..command_bottom),
+        ))
     } else {
         String::new()
     };
@@ -115,7 +116,7 @@ fn snapshot_pane_context(
         last_exit_code,
         pane.get_last_command_output_start(),
         command_bottom,
-        |range| pane.get_lines(range).1,
+        |range| screen_texts(&pane.get_logical_lines(range)),
     );
 
     crate::overlay::ai_chat::TerminalContext {
@@ -176,8 +177,18 @@ fn split_cwd_url(url: &url::Url, local_host: Option<&str>) -> (String, Option<St
     (path, Some(host.to_string()))
 }
 
-fn line_texts(lines: &[Line]) -> Vec<String> {
-    lines.iter().map(|line| line.as_str().to_string()).collect()
+/// The text of each line with its secrets hidden, before any of it can reach a
+/// model. Takes logical lines: a key wrapped over two rows is no key in either.
+fn screen_texts(lines: &[LogicalLine]) -> Vec<String> {
+    let text = lines
+        .iter()
+        .map(|line| line.logical.as_str().into_owned())
+        .collect::<Vec<_>>()
+        .join("\n");
+    redact_terminal_text(&text)
+        .split('\n')
+        .map(str::to_string)
+        .collect()
 }
 
 fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
@@ -191,10 +202,10 @@ fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-fn tab_snapshot_text(lines: &[Line]) -> String {
+fn tab_snapshot_text(lines: &[String]) -> String {
     let end = lines
         .iter()
-        .rposition(|line| !line.as_str().trim().is_empty())
+        .rposition(|line| !line.trim().is_empty())
         .map_or(0, |idx| idx + 1);
     let lines = &lines[..end];
     if lines.is_empty() {
@@ -204,12 +215,11 @@ fn tab_snapshot_text(lines: &[Line]) -> String {
     let mut collected: Vec<String> = Vec::new();
     let mut used_bytes = 0usize;
 
-    for line in lines.iter().rev() {
-        let text = line.as_str();
+    for text in lines.iter().rev() {
         let sep = usize::from(!collected.is_empty());
         if used_bytes + sep + text.len() > TAB_SNAPSHOT_BYTE_LIMIT {
             if collected.is_empty() {
-                let sliced = truncate_utf8_prefix(&text, TAB_SNAPSHOT_BYTE_LIMIT);
+                let sliced = truncate_utf8_prefix(text, TAB_SNAPSHOT_BYTE_LIMIT);
                 if !sliced.is_empty() {
                     collected.push(sliced.to_string());
                 }
@@ -217,7 +227,7 @@ fn tab_snapshot_text(lines: &[Line]) -> String {
             break;
         }
         used_bytes += sep + text.len();
-        collected.push(text.into_owned());
+        collected.push(text.clone());
     }
 
     collected.reverse();
@@ -251,15 +261,15 @@ fn collect_failed_command_output(
     last_exit_code: Option<i32>,
     output_start: Option<StableRowIndex>,
     bottom: StableRowIndex,
-    mut fetch: impl FnMut(Range<StableRowIndex>) -> Vec<Line>,
+    mut fetch: impl FnMut(Range<StableRowIndex>) -> Vec<String>,
 ) -> Option<Vec<String>> {
     let (head_range, tail_range) =
         failed_command_output_ranges(last_exit_code, output_start, bottom)?;
-    let mut out = line_texts(&fetch(head_range.clone()));
+    let mut out = fetch(head_range.clone());
     if let Some(tail) = tail_range {
         let omitted = tail.start - head_range.end;
         out.push(format!("... ({omitted} lines omitted) ..."));
-        out.extend(line_texts(&fetch(tail)));
+        out.extend(fetch(tail));
     }
     Some(out)
 }
@@ -294,16 +304,16 @@ mod tests {
     #[test]
     fn tab_snapshot_keeps_newest_lines_and_slices_oversized_single_line() {
         let huge = format!("{}中文", "a".repeat(TAB_SNAPSHOT_BYTE_LIMIT));
-        let lines = vec![line("older"), line(&huge)];
+        let lines = vec!["older".to_string(), huge.to_string()];
         let snap = tab_snapshot_text(&lines);
         assert!(snap.len() <= TAB_SNAPSHOT_BYTE_LIMIT);
         assert!(!snap.is_empty());
 
         let many = vec![
-            line(&"old".repeat(5000)),
-            line("recent command"),
-            line("error: latest failure"),
-            line("   "),
+            "old".repeat(5000).to_string(),
+            "recent command".to_string(),
+            "error: latest failure".to_string(),
+            "   ".to_string(),
         ];
         assert_eq!(
             tab_snapshot_text(&many),
@@ -313,9 +323,33 @@ mod tests {
 
     #[test]
     fn tab_snapshot_joins_lines_until_limit() {
-        let lines = vec![line("one"), line("two")];
+        let lines = vec!["one".to_string(), "two".to_string()];
 
         assert_eq!(tab_snapshot_text(&lines), "one\ntwo");
+    }
+
+    /// The chat sent the screen as it was, so a key printed by `cat .env`
+    /// reached the model, and masking row by row would miss a wrapped one.
+    #[test]
+    fn screen_text_hides_secrets_across_wrapped_rows() {
+        let mut key = line("OPENAI_API_KEY=sk-proj-abcdefghijkl");
+        key.set_last_cell_was_wrapped(true, SEQ_ZERO);
+        let rest = line("mnopqrstuvwx");
+        let mut logical = key.clone();
+        logical.append_line(rest.clone(), SEQ_ZERO);
+        let texts = screen_texts(&[
+            LogicalLine {
+                physical_lines: vec![key, rest],
+                logical,
+                first_row: 0,
+            },
+            LogicalLine {
+                physical_lines: vec![line("error: boom")],
+                logical: line("error: boom"),
+                first_row: 2,
+            },
+        ]);
+        assert_eq!(texts, ["OPENAI_API_KEY=<redacted>", "error: boom"]);
     }
 
     #[test]
@@ -351,7 +385,7 @@ mod tests {
             Some((10..40, None))
         );
         let collected = collect_failed_command_output(Some(1), Some(0), 100, |range| {
-            range.map(|i| line(&format!("L{i}"))).collect()
+            range.map(|i| format!("L{i}")).collect()
         })
         .unwrap();
         assert_eq!(collected.first().map(String::as_str), Some("L0"));
