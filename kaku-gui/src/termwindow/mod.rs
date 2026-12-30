@@ -1163,8 +1163,8 @@ pub struct TermWindow {
     os_parameters: Option<parameters::Parameters>,
     /// When we most recently received keyboard focus
     pub focused: Option<Instant>,
-    /// Image pastes over ssh still running; the slow-paste toast is cleared
-    /// when the last one finishes.
+    /// Image pastes and dropped-file uploads over ssh still running; the
+    /// slow-upload toast is cleared when the last one finishes.
     pub(crate) ssh_pastes_in_flight: usize,
     fonts: Rc<FontConfiguration>,
     /// Window dimensions and dpi
@@ -2443,20 +2443,29 @@ impl TermWindow {
                 Ok(true)
             }
             WindowEvent::DroppedFile(paths) => {
+                if paths.is_empty() {
+                    return Ok(true);
+                }
                 let pane = match self.get_active_pane_or_overlay() {
                     Some(pane) => pane,
                     None => return Ok(true),
                 };
-                let paths = paths
-                    .iter()
-                    .map(|path| {
-                        self.config
-                            .quote_dropped_files
-                            .escape(&path.to_string_lossy())
+                if let Some(ssh) = pane
+                    .get_foreground_process_info(CachePolicy::FetchImmediate)
+                    .and_then(|p| {
+                        crate::ssh_image_paste::SshTarget::from_process(
+                            &p.executable,
+                            &p.argv,
+                            p.pid,
+                            &p.cwd,
+                        )
                     })
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    + " ";
+                {
+                    self.drop_files_over_ssh(&pane, ssh, paths);
+                    return Ok(true);
+                }
+                let paths =
+                    clipboard::format_local_dropped_paths(&paths, self.config.quote_dropped_files);
                 let result = pane.send_paste(&paths);
                 self.finish_terminal_input(&pane, result)?;
                 Ok(true)

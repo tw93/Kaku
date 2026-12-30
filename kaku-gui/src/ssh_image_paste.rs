@@ -1,11 +1,14 @@
-//! Pasting a clipboard image while `ssh` is the pane's foreground job (#634).
+//! Pasting clipboard images and dropping files while `ssh` is the pane's
+//! foreground job (#634).
 //!
 //! A TUI on the remote host (Claude Code, Codex) reads images from the remote
 //! clipboard, which an SSH session does not have, so the Ctrl+V that local
-//! image paste forwards finds nothing there. Instead the image is copied to
-//! the remote host with `scp`, reusing the connection options the running
-//! `ssh` was started with, and its remote path is pasted like typed text.
-//! cmux does the same for SSH sessions it detects.
+//! image paste forwards finds nothing there. Likewise, dragging local files
+//! into an SSH pane would otherwise paste macOS paths that do not exist on the
+//! remote host. Instead the files are copied to `/tmp` on the remote host with
+//! `scp` (which uses SFTP by default on OpenSSH 9+), reusing the connection
+//! options the running `ssh` was started with, and their remote paths are
+//! pasted like typed text. cmux does the same for SSH sessions it detects.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -14,6 +17,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(30);
+/// Dropped files can be larger than clipboard screenshots, so allow a longer
+/// transfer window per item while still bounding a stalled connection.
+const FILE_UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 /// `ssh -G` only reads configuration; it never connects.
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(5);
 /// An upload still running after this long gets a toast, so a slow host or a
@@ -26,6 +32,20 @@ pub const LATE_FALLBACK: Duration = Duration::from_secs(3);
 /// How long the slow-paste toast stays up at most: the configuration check
 /// and the upload both time out within it, and the result clears it sooner.
 pub const SLOW_TOAST_MS: u64 = (CONFIG_TIMEOUT.as_secs() + UPLOAD_TIMEOUT.as_secs() + 5) * 1000;
+/// Cap the sanitized filename segment so `/tmp/kaku-drop-<stamp>-<name>` stays
+/// well under Linux's 255-byte `NAME_MAX`.
+const MAX_REMOTE_FILENAME_BYTES: usize = 128;
+
+/// How long the slow-drop toast stays up at most for `file_count` items; the
+/// upload result clears it sooner.
+pub fn slow_file_toast_ms(file_count: usize) -> u64 {
+    let count = (file_count as u64).max(1);
+    CONFIG_TIMEOUT
+        .as_secs()
+        .saturating_add(FILE_UPLOAD_TIMEOUT.as_secs().saturating_mul(count))
+        .saturating_add(5)
+        .saturating_mul(1000)
+}
 
 /// How to reach the host a running `ssh` is connected to, as `scp` arguments.
 #[derive(Debug, PartialEq, Eq)]
@@ -220,11 +240,36 @@ impl SshTarget {
     /// The `scp` arguments that copy `local` to `remote_path`. The local file
     /// is 0600 and `-p` keeps that mode on the remote copy.
     pub fn scp_args(&self, local: &Path, remote_path: &str) -> Vec<String> {
+        self.scp_args_with_recursive(local, remote_path, false)
+    }
+
+    /// The `scp` arguments for copying a dropped file or directory to
+    /// `remote_path` (`-r` when `recursive` is true).
+    pub fn scp_args_for_drop(
+        &self,
+        local: &Path,
+        remote_path: &str,
+        recursive: bool,
+    ) -> Vec<String> {
+        self.scp_args_with_recursive(local, remote_path, recursive)
+    }
+
+    fn scp_args_with_recursive(
+        &self,
+        local: &Path,
+        remote_path: &str,
+        recursive: bool,
+    ) -> Vec<String> {
         // No -q: it also silences ssh's diagnostics, the reason the toast shows.
-        let mut args: Vec<String> = ["-p", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+        let mut args = vec!["-p".to_string()];
+        if recursive {
+            args.push("-r".to_string());
+        }
+        args.extend(
+            ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+                .iter()
+                .map(|s| s.to_string()),
+        );
         args.extend(self.options.iter().cloned());
         args.push("--".into());
         args.push(local.to_string_lossy().into_owned());
@@ -235,7 +280,7 @@ impl SshTarget {
     /// True when ssh_config gives this session a `RemoteCommand` or a
     /// non-shell session type, which the command line does not show: the
     /// host then runs something else first (`tmux attach`, a further `ssh`),
-    /// so the image may not land where the TUI reads it. Blocks while
+    /// so the file may not land where the remote session reads it. Blocks while
     /// `ssh -G` reads the configuration.
     pub fn configured_remote_command(&self, on_slow: impl FnOnce()) -> bool {
         let mut args = vec!["-G".to_string()];
@@ -268,6 +313,129 @@ impl SshTarget {
         )?;
         Ok(remote_path)
     }
+
+    /// Copies dropped local files or directories to `/tmp` on the remote host
+    /// and returns their remote paths in order. Blocks until all transfers
+    /// finish or a transfer fails/times out; `on_slow` runs when the batch
+    /// exceeds `SLOW_UPLOAD_NOTICE`.
+    pub fn upload_files(
+        &self,
+        locals: &[PathBuf],
+        on_slow: impl Fn(),
+    ) -> anyhow::Result<Vec<String>> {
+        if locals.is_empty() {
+            return Ok(Vec::new());
+        }
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let batch_started = Instant::now();
+        let mut uploaded = Vec::with_capacity(locals.len());
+        for (idx, local) in locals.iter().enumerate() {
+            let meta = std::fs::metadata(local)
+                .map_err(|err| anyhow::anyhow!("{}: {err}", local.display()))?;
+            let is_dir = meta.is_dir();
+            let remote_path = remote_drop_path(local, is_dir, stamp, idx, locals.len());
+            run_with_timeout_since(
+                &self.scp,
+                &self.scp_args_for_drop(local, &remote_path, is_dir),
+                &self.cwd,
+                FILE_UPLOAD_TIMEOUT,
+                batch_started,
+                &on_slow,
+            )?;
+            uploaded.push(remote_path);
+        }
+        Ok(uploaded)
+    }
+}
+
+/// Builds a collision-free `/tmp/...` destination for a dropped file or
+/// directory while preserving its readable name and extension.
+fn remote_drop_path(local: &Path, is_dir: bool, stamp: u128, index: usize, total: usize) -> String {
+    let raw_name = local.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let safe_name = sanitize_remote_filename(raw_name, is_dir);
+    if total > 1 {
+        format!("/tmp/kaku-drop-{stamp}-{index}-{safe_name}")
+    } else {
+        format!("/tmp/kaku-drop-{stamp}-{safe_name}")
+    }
+}
+
+/// Keeps alphanumeric characters (including Unicode), `.`, `-`, and `_`,
+/// replacing whitespace and shell metacharacters with `_` so the destination
+/// is safe even under legacy `scp` and clean when pasted into a remote shell.
+fn sanitize_remote_filename(raw: &str, is_dir: bool) -> String {
+    let fallback = if is_dir { "dir" } else { "file" };
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut prev_underscore = false;
+    for ch in raw.chars() {
+        if ch.is_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+            if ch == '_' {
+                if !prev_underscore {
+                    cleaned.push('_');
+                    prev_underscore = true;
+                }
+            } else {
+                cleaned.push(ch);
+                prev_underscore = false;
+            }
+        } else if !prev_underscore {
+            cleaned.push('_');
+            prev_underscore = true;
+        }
+    }
+    let cleaned = cleaned.trim_matches('_');
+    if cleaned.is_empty() || cleaned.chars().all(|c| c == '.' || c == '-') {
+        return fallback.to_string();
+    }
+
+    let cleaned = match cleaned.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => {
+            let trimmed_stem = stem.trim_end_matches('_');
+            if trimmed_stem.is_empty() {
+                format!(".{ext}")
+            } else {
+                format!("{trimmed_stem}.{ext}")
+            }
+        }
+        _ => cleaned.to_string(),
+    };
+
+    truncate_filename_bytes(&cleaned, MAX_REMOTE_FILENAME_BYTES, fallback)
+}
+
+fn truncate_filename_bytes(name: &str, max_bytes: usize, fallback: &str) -> String {
+    if name.len() <= max_bytes {
+        return name.to_string();
+    }
+    if let Some((stem, ext)) = name.rsplit_once('.') {
+        if !stem.is_empty() && !ext.is_empty() && ext.len() <= 16 && ext.len() + 2 <= max_bytes {
+            let budget = max_bytes - 1 - ext.len();
+            let prefix = take_utf8_prefix(stem, budget).trim_end_matches('_');
+            if !prefix.is_empty() {
+                return format!("{prefix}.{ext}");
+            }
+        }
+    }
+    let prefix = take_utf8_prefix(name, max_bytes).trim_end_matches('_');
+    if prefix.is_empty() {
+        fallback.to_string()
+    } else {
+        prefix.to_string()
+    }
+}
+
+fn take_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 /// `[user@]host[:port]` from an ssh destination, which is either
@@ -420,6 +588,17 @@ fn run_with_timeout(
     timeout: Duration,
     on_slow: impl FnOnce(),
 ) -> anyhow::Result<String> {
+    run_with_timeout_since(program, args, cwd, timeout, Instant::now(), on_slow)
+}
+
+fn run_with_timeout_since(
+    program: &Path,
+    args: &[String],
+    cwd: &Path,
+    timeout: Duration,
+    notice_since: Instant,
+    on_slow: impl FnOnce(),
+) -> anyhow::Result<String> {
     let mut command = Command::new(program);
     if cwd.is_dir() {
         command.current_dir(cwd);
@@ -449,8 +628,7 @@ fn run_with_timeout(
                 .unwrap_or_else(|| format!("{} exited with {status}", program.display()));
             anyhow::bail!("{reason}");
         }
-        let elapsed = started.elapsed();
-        if elapsed > timeout {
+        if started.elapsed() > timeout {
             // Killing scp alone left its ssh (waiting on a key touch, say)
             // running as an orphan that held the pipes open.
             if let Ok(group) = <libc::pid_t as std::convert::TryFrom<u32>>::try_from(child.id()) {
@@ -464,7 +642,7 @@ fn run_with_timeout(
             child.wait().ok();
             anyhow::bail!("timed out after {}s", timeout.as_secs());
         }
-        if elapsed > SLOW_UPLOAD_NOTICE {
+        if notice_since.elapsed() > SLOW_UPLOAD_NOTICE {
             if let Some(notice) = on_slow.take() {
                 notice();
             }
@@ -835,5 +1013,221 @@ mod tests {
         let slow = std::cell::Cell::new(0);
         assert!(!t.configured_remote_command(|| slow.set(slow.get() + 1)));
         assert_eq!(slow.get(), 1);
+    }
+
+    #[test]
+    fn sanitize_remote_filename_keeps_safe_names_and_strips_metacharacters() {
+        assert_eq!(sanitize_remote_filename("report.pdf", false), "report.pdf");
+        assert_eq!(
+            sanitize_remote_filename("my report (1).pdf", false),
+            "my_report_1.pdf"
+        );
+        assert_eq!(
+            sanitize_remote_filename("archive.tar.gz", false),
+            "archive.tar.gz"
+        );
+        assert_eq!(
+            sanitize_remote_filename("测试 报告.pdf", false),
+            "测试_报告.pdf"
+        );
+        assert_eq!(sanitize_remote_filename(".env", false), ".env");
+        assert_eq!(sanitize_remote_filename("...", false), "file");
+        assert_eq!(sanitize_remote_filename("$$$", true), "dir");
+        assert_eq!(sanitize_remote_filename("", false), "file");
+
+        let injected = sanitize_remote_filename("$(whoami); rm -rf /.txt", false);
+        assert!(
+            injected
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_')),
+            "unsafe chars remained in {:?}",
+            injected
+        );
+        assert!(injected.ends_with(".txt"), "{:?}", injected);
+
+        // Long UTF-8 filename stays within MAX_REMOTE_FILENAME_BYTES and keeps its extension.
+        let long_cjk = format!("{}.png", "日志".repeat(40));
+        let truncated = sanitize_remote_filename(&long_cjk, false);
+        assert!(truncated.len() <= MAX_REMOTE_FILENAME_BYTES);
+        assert!(truncated.ends_with(".png"), "{:?}", truncated);
+    }
+
+    #[test]
+    fn remote_drop_path_disambiguates_multiple_files() {
+        let a = Path::new("/tmp/a/notes.txt");
+        let b = Path::new("/tmp/b/notes.txt");
+        assert_eq!(
+            remote_drop_path(a, false, 42, 0, 1),
+            "/tmp/kaku-drop-42-notes.txt"
+        );
+        let p0 = remote_drop_path(a, false, 42, 0, 2);
+        let p1 = remote_drop_path(b, false, 42, 1, 2);
+        assert_eq!(p0, "/tmp/kaku-drop-42-0-notes.txt");
+        assert_eq!(p1, "/tmp/kaku-drop-42-1-notes.txt");
+        assert_ne!(p0, p1);
+    }
+
+    #[test]
+    fn scp_args_for_drop_adds_recursive_flag_for_directories() {
+        let t = target(&["-p", "2222", "me@host"]).unwrap();
+        assert_eq!(
+            t.scp_args_for_drop(Path::new("/local/a.txt"), "/tmp/kaku-drop-1-a.txt", false),
+            [
+                "-p",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=10",
+                "-P",
+                "2222",
+                "--",
+                "/local/a.txt",
+                "me@host:/tmp/kaku-drop-1-a.txt",
+            ]
+        );
+        assert_eq!(
+            t.scp_args_for_drop(Path::new("/local/dir"), "/tmp/kaku-drop-1-dir", true),
+            [
+                "-p",
+                "-r",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=10",
+                "-P",
+                "2222",
+                "--",
+                "/local/dir",
+                "me@host:/tmp/kaku-drop-1-dir",
+            ]
+        );
+    }
+
+    #[test]
+    fn upload_files_copies_single_multiple_and_directory_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_a = dir.path().join("src_a");
+        let src_b = dir.path().join("src_b");
+        let sub_dir = dir.path().join("bundle");
+        std::fs::create_dir_all(&src_a).unwrap();
+        std::fs::create_dir_all(&src_b).unwrap();
+        std::fs::create_dir_all(&sub_dir).unwrap();
+
+        let file_a = src_a.join("my report (1).txt");
+        let file_b = src_b.join("my report (1).txt");
+        let nested = sub_dir.join("hello.txt");
+        std::fs::write(&file_a, b"alpha").unwrap();
+        std::fs::write(&file_b, b"beta").unwrap();
+        std::fs::write(&nested, b"inside-dir").unwrap();
+
+        let fake_scp = dir.path().join("scp");
+        // Stand-in scp supporting `-r` and copying to `<dir>/<remote path>`.
+        std::fs::write(
+            &fake_scp,
+            format!(
+                "#!/bin/sh\n\
+                 rec=0\n\
+                 for arg; do [ \"$arg\" = \"-r\" ] && rec=1; done\n\
+                 for last; do :; done\n\
+                 src=\"$(eval echo \\\"\\${{$(($#-1))}}\\\")\"\n\
+                 dst='{root}'\"${{last#*:}}\"\n\
+                 mkdir -p \"$(dirname \"$dst\")\"\n\
+                 if [ \"$rec\" = \"1\" ]; then cp -R \"$src\" \"$dst\"; else cp \"$src\" \"$dst\"; fi\n",
+                root = dir.path().display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &fake_scp,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+
+        let mut t = target(&["me@host"]).unwrap();
+        t.scp = fake_scp.clone();
+        t.cwd = dir.path().to_path_buf();
+
+        // Single file upload keeps its sanitized filename under /tmp.
+        let single = t
+            .upload_files(std::slice::from_ref(&file_a), || {
+                panic!("quick upload needs no notice")
+            })
+            .unwrap();
+        assert_eq!(single.len(), 1);
+        assert!(single[0].starts_with("/tmp/kaku-drop-"));
+        assert!(single[0].ends_with("-my_report_1.txt"), "{}", single[0]);
+        assert_eq!(
+            std::fs::read(dir.path().join(single[0].trim_start_matches('/'))).unwrap(),
+            b"alpha"
+        );
+
+        // Multiple items (including duplicate basenames and a directory) get unique remote paths.
+        let batch = t
+            .upload_files(&[file_a.clone(), file_b.clone(), sub_dir.clone()], || {})
+            .unwrap();
+        assert_eq!(batch.len(), 3);
+        assert_ne!(batch[0], batch[1]);
+        assert_eq!(
+            std::fs::read(dir.path().join(batch[0].trim_start_matches('/'))).unwrap(),
+            b"alpha"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join(batch[1].trim_start_matches('/'))).unwrap(),
+            b"beta"
+        );
+        assert_eq!(
+            std::fs::read(
+                dir.path()
+                    .join(batch[2].trim_start_matches('/'))
+                    .join("hello.txt")
+            )
+            .unwrap(),
+            b"inside-dir"
+        );
+
+        // Missing local path fails before invoking scp.
+        let missing = dir.path().join("does-not-exist.txt");
+        let err = t.upload_files(&[missing], || {}).unwrap_err();
+        assert!(err.to_string().contains("does-not-exist.txt"), "{:#}", err);
+
+        // A failing upload returns the scp stderr reason and stops the batch.
+        let count_file = dir.path().join("calls");
+        std::fs::write(
+            &fake_scp,
+            format!(
+                "#!/bin/sh\n\
+                 echo x >> '{calls}'\n\
+                 echo 'me@host: Permission denied (publickey).' >&2\n\
+                 echo 'scp: Connection closed' >&2\n\
+                 exit 1\n",
+                calls = count_file.display()
+            ),
+        )
+        .unwrap();
+        let err = t
+            .upload_files(&[file_a.clone(), file_b.clone()], || {})
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "me@host: Permission denied (publickey).");
+        assert_eq!(
+            std::fs::read_to_string(&count_file)
+                .unwrap()
+                .lines()
+                .count(),
+            1,
+            "batch should stop after the first failed transfer"
+        );
+
+        // Cumulative slow multi-file upload triggers the slow notice.
+        std::fs::write(&fake_scp, "#!/bin/sh\nsleep 0.7\nexit 0\n").unwrap();
+        let notices = std::sync::atomic::AtomicUsize::new(0);
+        t.upload_files(&[file_a, file_b], || {
+            notices.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        })
+        .unwrap();
+        assert!(
+            notices.load(std::sync::atomic::Ordering::Relaxed) >= 1,
+            "expected slow upload notice across cumulative batch"
+        );
     }
 }

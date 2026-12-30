@@ -1,4 +1,4 @@
-use crate::ssh_image_paste::{SshTarget, LATE_FALLBACK, SLOW_TOAST_MS};
+use crate::ssh_image_paste::{slow_file_toast_ms, SshTarget, LATE_FALLBACK, SLOW_TOAST_MS};
 use crate::termwindow::TermWindowNotif;
 use crate::TermWindow;
 use config::keyassignment::{ClipboardCopyDestination, ClipboardPasteSource};
@@ -303,9 +303,10 @@ impl TermWindow {
             window.notify(TermWindowNotif::Apply(Box::new(move |myself| {
                 let pane_id = pane.pane_id();
                 myself.ssh_pastes_in_flight = myself.ssh_pastes_in_flight.saturating_sub(1);
-                let uploading = myself.toast.as_ref().map_or(false, |(_, message, _)| {
-                    message.starts_with(SSH_UPLOAD_TOAST)
-                });
+                let uploading = myself
+                    .toast
+                    .as_ref()
+                    .map_or(false, |(_, message, _)| is_ssh_upload_toast(message));
                 if uploading && myself.ssh_pastes_in_flight == 0 {
                     myself.toast = None;
                     if let Some(window) = myself.window.as_ref() {
@@ -344,11 +345,116 @@ impl TermWindow {
             })));
         });
     }
+
+    /// Uploads dropped local files or directories to `/tmp` on the host the
+    /// pane's `ssh` is connected to, then pastes the escaped remote paths
+    /// after the cursor. If `ssh_config` runs a `RemoteCommand`, falls back to
+    /// pasting the local paths like a normal drop. On transfer failure, shows
+    /// a toast with the error instead of pasting unreachable local paths.
+    pub(super) fn drop_files_over_ssh(
+        &mut self,
+        pane: &Arc<dyn Pane>,
+        ssh: SshTarget,
+        paths: Vec<PathBuf>,
+    ) {
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        let pane = pane.clone();
+        let file_count = paths.len();
+        let single_name = if file_count == 1 {
+            paths[0]
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+        } else {
+            None
+        };
+        let toast_ms = slow_file_toast_ms(file_count);
+        self.ssh_pastes_in_flight += 1;
+        crate::thread_util::spawn_with_pool(move || {
+            let noticed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let notify_slow = || {
+                let window = window.clone();
+                let host = ssh.host.clone();
+                let noticed = noticed.clone();
+                move || {
+                    if noticed.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    let host = host.clone();
+                    window.notify(TermWindowNotif::Apply(Box::new(move |myself| {
+                        myself.show_toast_internal(
+                            format!("{SSH_DROP_UPLOAD_TOAST} {host}…"),
+                            Duration::from_millis(toast_ms),
+                        );
+                    })));
+                }
+            };
+            let outcome = if ssh.configured_remote_command(notify_slow()) {
+                SshDropOutcome::LocalFallback(paths)
+            } else {
+                match ssh.upload_files(&paths, notify_slow()) {
+                    Ok(remote_paths) => SshDropOutcome::RemotePaths(remote_paths),
+                    Err(err) => SshDropOutcome::Failed(err),
+                }
+            };
+            window.notify(TermWindowNotif::Apply(Box::new(move |myself| {
+                let pane_id = pane.pane_id();
+                myself.ssh_pastes_in_flight = myself.ssh_pastes_in_flight.saturating_sub(1);
+                let uploading = myself
+                    .toast
+                    .as_ref()
+                    .map_or(false, |(_, message, _)| is_ssh_upload_toast(message));
+                if uploading && myself.ssh_pastes_in_flight == 0 {
+                    myself.toast = None;
+                    if let Some(window) = myself.window.as_ref() {
+                        window.invalidate();
+                    }
+                }
+                let same_session = pane
+                    .get_foreground_process_info(CachePolicy::FetchImmediate)
+                    .map_or(false, |p| p.pid == ssh.pid);
+                if !same_session {
+                    log::warn!(
+                        "file drop upload to {} finished after its ssh session left pane {pane_id}",
+                        ssh.host
+                    );
+                    return;
+                }
+                let quoting = myself.config.quote_dropped_files;
+                let written: anyhow::Result<()> = match outcome {
+                    SshDropOutcome::RemotePaths(remote_paths) => {
+                        let pasted = format_remote_dropped_paths(&remote_paths, quoting);
+                        pane.send_paste(&pasted)
+                    }
+                    SshDropOutcome::LocalFallback(local_paths) => {
+                        let pasted = format_local_dropped_paths(&local_paths, quoting);
+                        pane.send_paste(&pasted)
+                    }
+                    SshDropOutcome::Failed(err) => {
+                        log::warn!("file drop upload over ssh to {} failed: {err:#}", ssh.host);
+                        let label = single_name.as_deref().unwrap_or("files");
+                        myself.show_toast(format!("Couldn't copy {label} to {}: {err}", ssh.host));
+                        Ok(())
+                    }
+                };
+                if let Err(err) = myself.finish_terminal_input(&pane, written) {
+                    log::warn!("failed to paste dropped file path into pane {pane_id}: {err:#}");
+                }
+            })));
+        });
+    }
 }
 
 /// The start of the toast shown while a slow image upload runs; the result
 /// clears it.
 const SSH_UPLOAD_TOAST: &str = "Copying the image to";
+/// The start of the toast shown while a slow file-drop upload runs.
+const SSH_DROP_UPLOAD_TOAST: &str = "Uploading to";
+
+fn is_ssh_upload_toast(message: &str) -> bool {
+    message.starts_with(SSH_UPLOAD_TOAST) || message.starts_with(SSH_DROP_UPLOAD_TOAST)
+}
 
 enum SshPasteOutcome {
     /// The image is on the remote host at this path.
@@ -360,6 +466,38 @@ enum SshPasteOutcome {
         /// The failure took longer than `LATE_FALLBACK`.
         late: bool,
     },
+}
+
+enum SshDropOutcome {
+    /// Files were copied to `/tmp` on the remote host.
+    RemotePaths(Vec<String>),
+    /// `ssh_config` runs a `RemoteCommand`, so preserve local drop behavior.
+    LocalFallback(Vec<PathBuf>),
+    Failed(anyhow::Error),
+}
+
+pub(super) fn format_local_dropped_paths(
+    paths: &[PathBuf],
+    quote_dropped_files: config::DroppedFileQuoting,
+) -> String {
+    paths
+        .iter()
+        .map(|path| quote_dropped_files.escape(&path.to_string_lossy()))
+        .collect::<Vec<_>>()
+        .join(" ")
+        + " "
+}
+
+pub(super) fn format_remote_dropped_paths(
+    paths: &[String],
+    quote_dropped_files: config::DroppedFileQuoting,
+) -> String {
+    paths
+        .iter()
+        .map(|path| quote_dropped_files.escape(path))
+        .collect::<Vec<_>>()
+        .join(" ")
+        + " "
 }
 
 fn local_image_paste_uses_ctrl_v(agent: Option<&str>) -> bool {
@@ -452,7 +590,10 @@ fn strip_common_leading_whitespace(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_ai_progress_toast, local_image_paste_uses_ctrl_v};
+    use super::{
+        format_remote_dropped_paths, is_ai_progress_toast, is_ssh_upload_toast,
+        local_image_paste_uses_ctrl_v,
+    };
 
     #[test]
     fn only_ai_progress_toasts_are_clearable() {
@@ -470,5 +611,31 @@ mod tests {
         assert!(!local_image_paste_uses_ctrl_v(Some("opencode")));
         assert!(!local_image_paste_uses_ctrl_v(Some("aider")));
         assert!(!local_image_paste_uses_ctrl_v(None));
+    }
+
+    #[test]
+    fn ssh_upload_toast_matches_image_and_file_drop_notices() {
+        assert!(is_ssh_upload_toast("Copying the image to devbox…"));
+        assert!(is_ssh_upload_toast("Uploading to devbox…"));
+        assert!(!is_ssh_upload_toast(
+            "Couldn't copy file to devbox: timeout"
+        ));
+        assert!(!is_ssh_upload_toast("Copied"));
+    }
+
+    #[test]
+    fn format_remote_dropped_paths_quotes_and_trails_with_space() {
+        let paths = vec![
+            "/tmp/kaku-drop-1-a.txt".to_string(),
+            "/tmp/kaku-drop-1-b.txt".to_string(),
+        ];
+        assert_eq!(
+            format_remote_dropped_paths(&paths, config::DroppedFileQuoting::SpacesOnly),
+            "/tmp/kaku-drop-1-a.txt /tmp/kaku-drop-1-b.txt "
+        );
+        assert_eq!(
+            format_remote_dropped_paths(&paths, config::DroppedFileQuoting::Posix),
+            "/tmp/kaku-drop-1-a.txt /tmp/kaku-drop-1-b.txt "
+        );
     }
 }
