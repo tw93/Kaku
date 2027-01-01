@@ -35,6 +35,20 @@ pub const SLOW_TOAST_MS: u64 = (CONFIG_TIMEOUT.as_secs() + UPLOAD_TIMEOUT.as_sec
 /// Cap the sanitized filename segment so `/tmp/kaku-drop-<stamp>-<name>` stays
 /// well under Linux's 255-byte `NAME_MAX`.
 const MAX_REMOTE_FILENAME_BYTES: usize = 128;
+/// Maximum size of a single dropped file uploaded over ssh (50 MiB).
+pub const MAX_DROP_FILE_BYTES: u64 = 50 * 1024 * 1024;
+/// Maximum combined size of a dropped-file batch uploaded over ssh (50 MiB).
+pub const MAX_DROP_TOTAL_BYTES: u64 = 50 * 1024 * 1024;
+
+/// Result of uploading a batch of dropped files over ssh.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DropUploadResult {
+    /// Remote `/tmp/...` paths for the regular files that were copied.
+    pub remote_paths: Vec<String>,
+    /// Number of dropped items skipped because they were directories,
+    /// symlinks, or other non-regular files.
+    pub skipped_non_regular: usize,
+}
 
 /// How long the slow-drop toast stays up at most for `file_count` items; the
 /// upload result clears it sooner.
@@ -240,36 +254,11 @@ impl SshTarget {
     /// The `scp` arguments that copy `local` to `remote_path`. The local file
     /// is 0600 and `-p` keeps that mode on the remote copy.
     pub fn scp_args(&self, local: &Path, remote_path: &str) -> Vec<String> {
-        self.scp_args_with_recursive(local, remote_path, false)
-    }
-
-    /// The `scp` arguments for copying a dropped file or directory to
-    /// `remote_path` (`-r` when `recursive` is true).
-    pub fn scp_args_for_drop(
-        &self,
-        local: &Path,
-        remote_path: &str,
-        recursive: bool,
-    ) -> Vec<String> {
-        self.scp_args_with_recursive(local, remote_path, recursive)
-    }
-
-    fn scp_args_with_recursive(
-        &self,
-        local: &Path,
-        remote_path: &str,
-        recursive: bool,
-    ) -> Vec<String> {
         // No -q: it also silences ssh's diagnostics, the reason the toast shows.
-        let mut args = vec!["-p".to_string()];
-        if recursive {
-            args.push("-r".to_string());
-        }
-        args.extend(
-            ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
-                .iter()
-                .map(|s| s.to_string()),
-        );
+        let mut args: Vec<String> = ["-p", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         args.extend(self.options.iter().cloned());
         args.push("--".into());
         args.push(local.to_string_lossy().into_owned());
@@ -314,48 +303,266 @@ impl SshTarget {
         Ok(remote_path)
     }
 
-    /// Copies dropped local files or directories to `/tmp` on the remote host
-    /// and returns their remote paths in order. Blocks until all transfers
-    /// finish or a transfer fails/times out; `on_slow` runs when the batch
-    /// exceeds `SLOW_UPLOAD_NOTICE`.
+    /// Copies dropped local regular files to `/tmp` on the remote host as
+    /// `0600` files and returns their remote paths in order.
+    ///
+    /// Directories, symlinks, and other non-regular files are skipped without
+    /// invoking `scp`. Drops exceeding the per-file or total size cap
+    /// (`MAX_DROP_FILE_BYTES` / `MAX_DROP_TOTAL_BYTES`) are rejected before
+    /// starting `scp`. Each regular file is staged locally as `0600` (opened
+    /// with `O_NOFOLLOW`) so `scp -p` creates owner-only remote copies in
+    /// world-readable `/tmp` without altering the source file's permissions.
     pub fn upload_files(
         &self,
         locals: &[PathBuf],
         on_slow: impl Fn(),
-    ) -> anyhow::Result<Vec<String>> {
+    ) -> anyhow::Result<DropUploadResult> {
+        self.upload_files_with_limits(locals, MAX_DROP_FILE_BYTES, MAX_DROP_TOTAL_BYTES, on_slow)
+    }
+
+    fn upload_files_with_limits(
+        &self,
+        locals: &[PathBuf],
+        max_file_bytes: u64,
+        max_total_bytes: u64,
+        on_slow: impl Fn(),
+    ) -> anyhow::Result<DropUploadResult> {
         if locals.is_empty() {
-            return Ok(Vec::new());
+            return Ok(DropUploadResult {
+                remote_paths: Vec::new(),
+                skipped_non_regular: 0,
+            });
         }
+
+        // Validate every dropped item up front before staging or starting scp.
+        let mut regular_files = Vec::with_capacity(locals.len());
+        let mut skipped_non_regular = 0usize;
+        let mut total_bytes = 0u64;
+        for local in locals {
+            let meta = std::fs::symlink_metadata(local)
+                .map_err(|err| anyhow::anyhow!("{}: {err}", local.display()))?;
+            if !meta.file_type().is_file() {
+                skipped_non_regular += 1;
+                continue;
+            }
+            let size = meta.len();
+            if size > max_file_bytes {
+                anyhow::bail!(
+                    "{}",
+                    format_file_too_large_error(local, locals.len(), size, max_file_bytes)
+                );
+            }
+            total_bytes = total_bytes.saturating_add(size);
+            if total_bytes > max_total_bytes {
+                anyhow::bail!(
+                    "total size {} exceeds the {} limit",
+                    format_over_limit(total_bytes, max_total_bytes),
+                    format_byte_limit(max_total_bytes)
+                );
+            }
+            regular_files.push(local);
+        }
+
+        if regular_files.is_empty() {
+            anyhow::bail!("only regular files are supported (folders and symlinks are skipped)");
+        }
+
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or_default();
+        let staging_dir = StagingDir::create(stamp)?;
         let batch_started = Instant::now();
-        let mut uploaded = Vec::with_capacity(locals.len());
-        for (idx, local) in locals.iter().enumerate() {
-            let meta = std::fs::metadata(local)
-                .map_err(|err| anyhow::anyhow!("{}: {err}", local.display()))?;
-            let is_dir = meta.is_dir();
-            let remote_path = remote_drop_path(local, is_dir, stamp, idx, locals.len());
-            run_with_timeout_since(
+        let mut uploaded = Vec::with_capacity(regular_files.len());
+        let mut staged_total = 0u64;
+        for (idx, local) in regular_files.iter().enumerate() {
+            let remaining = max_total_bytes.saturating_sub(staged_total);
+            let allowed = max_file_bytes.min(remaining);
+            let (staged_path, copied) = stage_regular_file(
+                local,
+                staging_dir.path(),
+                idx,
+                allowed,
+                locals.len(),
+                max_file_bytes,
+                max_total_bytes,
+                staged_total,
+            )?;
+            staged_total = staged_total.saturating_add(copied);
+
+            let remote_path = remote_drop_path(local, stamp, idx, regular_files.len());
+            let upload_res = run_with_timeout_since(
                 &self.scp,
-                &self.scp_args_for_drop(local, &remote_path, is_dir),
+                &self.scp_args(&staged_path, &remote_path),
                 &self.cwd,
                 FILE_UPLOAD_TIMEOUT,
                 batch_started,
                 &on_slow,
-            )?;
+            );
+            let _ = std::fs::remove_file(&staged_path);
+            upload_res?;
             uploaded.push(remote_path);
         }
-        Ok(uploaded)
+
+        Ok(DropUploadResult {
+            remote_paths: uploaded,
+            skipped_non_regular,
+        })
     }
 }
 
-/// Builds a collision-free `/tmp/...` destination for a dropped file or
-/// directory while preserving its readable name and extension.
-fn remote_drop_path(local: &Path, is_dir: bool, stamp: u128, index: usize, total: usize) -> String {
+/// Exclusively created `0700` local directory for staging `0600` copies before
+/// `scp -p`, removed automatically when the upload batch returns.
+struct StagingDir(PathBuf);
+
+impl StagingDir {
+    fn create(stamp: u128) -> anyhow::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        for _ in 0..16 {
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = base.join(format!("kaku-ssh-drop-{pid}-{stamp}-{seq}"));
+            match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(anyhow::anyhow!(
+                        "create staging directory {}: {err}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        anyhow::bail!("could not create unique staging directory");
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Stages `local` into a `0600` file inside `staging_dir` so `scp -p` writes
+/// an owner-only file in remote `/tmp`. Uses `O_NOFOLLOW` and `fstat` to avoid
+/// symlink TOCTOU races and bounds the copy to enforce the size cap even if
+/// the source file grows while being read.
+#[allow(clippy::too_many_arguments)]
+fn stage_regular_file(
+    local: &Path,
+    staging_dir: &Path,
+    index: usize,
+    allowed_bytes: u64,
+    total_files: usize,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+    staged_so_far: u64,
+) -> anyhow::Result<(PathBuf, u64)> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let mut src = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(local)
+        .map_err(|err| anyhow::anyhow!("{}: {err}", local.display()))?;
+    let meta = src
+        .metadata()
+        .map_err(|err| anyhow::anyhow!("{}: {err}", local.display()))?;
+    if !meta.file_type().is_file() {
+        anyhow::bail!("{} is not a regular file", local.display());
+    }
+    if meta.len() > allowed_bytes {
+        if meta.len() > max_file_bytes {
+            anyhow::bail!(
+                "{}",
+                format_file_too_large_error(local, total_files, meta.len(), max_file_bytes)
+            );
+        }
+        let projected = staged_so_far.saturating_add(meta.len());
+        anyhow::bail!(
+            "total size {} exceeds the {} limit",
+            format_over_limit(projected, max_total_bytes),
+            format_byte_limit(max_total_bytes)
+        );
+    }
+
+    let staged_path = staging_dir.join(format!("item-{index}"));
+    let mut dst = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&staged_path)?;
+    dst.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+
+    let mut limited = (&mut src).take(allowed_bytes.saturating_add(1));
+    let copied = std::io::copy(&mut limited, &mut dst)?;
+    if copied > allowed_bytes {
+        let _ = std::fs::remove_file(&staged_path);
+        if copied > max_file_bytes {
+            anyhow::bail!(
+                "{}",
+                format_file_too_large_error(local, total_files, copied, max_file_bytes)
+            );
+        }
+        let projected = staged_so_far.saturating_add(copied);
+        anyhow::bail!(
+            "total size {} exceeds the {} limit",
+            format_over_limit(projected, max_total_bytes),
+            format_byte_limit(max_total_bytes)
+        );
+    }
+
+    Ok((staged_path, copied))
+}
+
+fn format_file_too_large_error(local: &Path, total_files: usize, size: u64, limit: u64) -> String {
+    let over = format_over_limit(size, limit);
+    let cap = format_byte_limit(limit);
+    if total_files > 1 {
+        let name = local
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| local.display().to_string());
+        format!("{name} exceeds the {cap} limit ({over})")
+    } else {
+        format!("exceeds the {cap} limit ({over})")
+    }
+}
+
+fn format_byte_limit(limit: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    if limit >= MIB && limit % MIB == 0 {
+        format!("{} MB", limit / MIB)
+    } else if limit >= MIB {
+        format!("{:.1} MB", limit as f64 / MIB as f64)
+    } else {
+        format!("{limit} bytes")
+    }
+}
+
+fn format_over_limit(bytes: u64, limit: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    if limit >= MIB {
+        // Round up to 0.1 MB so `limit + 1 byte` never displays as equal to `limit`.
+        let tenths = ((bytes as f64) / (MIB as f64) * 10.0).ceil();
+        format!("{:.1} MB", tenths / 10.0)
+    } else {
+        format!("{bytes} bytes")
+    }
+}
+
+/// Builds a collision-free `/tmp/...` destination for a dropped regular file
+/// while preserving its readable name and extension.
+fn remote_drop_path(local: &Path, stamp: u128, index: usize, total: usize) -> String {
     let raw_name = local.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let safe_name = sanitize_remote_filename(raw_name, is_dir);
+    let safe_name = sanitize_remote_filename(raw_name);
     if total > 1 {
         format!("/tmp/kaku-drop-{stamp}-{index}-{safe_name}")
     } else {
@@ -366,8 +573,8 @@ fn remote_drop_path(local: &Path, is_dir: bool, stamp: u128, index: usize, total
 /// Keeps alphanumeric characters (including Unicode), `.`, `-`, and `_`,
 /// replacing whitespace and shell metacharacters with `_` so the destination
 /// is safe even under legacy `scp` and clean when pasted into a remote shell.
-fn sanitize_remote_filename(raw: &str, is_dir: bool) -> String {
-    let fallback = if is_dir { "dir" } else { "file" };
+fn sanitize_remote_filename(raw: &str) -> String {
+    const FALLBACK: &str = "file";
     let mut cleaned = String::with_capacity(raw.len());
     let mut prev_underscore = false;
     for ch in raw.chars() {
@@ -388,7 +595,7 @@ fn sanitize_remote_filename(raw: &str, is_dir: bool) -> String {
     }
     let cleaned = cleaned.trim_matches('_');
     if cleaned.is_empty() || cleaned.chars().all(|c| c == '.' || c == '-') {
-        return fallback.to_string();
+        return FALLBACK.to_string();
     }
 
     let cleaned = match cleaned.rsplit_once('.') {
@@ -403,7 +610,7 @@ fn sanitize_remote_filename(raw: &str, is_dir: bool) -> String {
         _ => cleaned.to_string(),
     };
 
-    truncate_filename_bytes(&cleaned, MAX_REMOTE_FILENAME_BYTES, fallback)
+    truncate_filename_bytes(&cleaned, MAX_REMOTE_FILENAME_BYTES, FALLBACK)
 }
 
 fn truncate_filename_bytes(name: &str, max_bytes: usize, fallback: &str) -> String {
@@ -1017,25 +1224,19 @@ mod tests {
 
     #[test]
     fn sanitize_remote_filename_keeps_safe_names_and_strips_metacharacters() {
-        assert_eq!(sanitize_remote_filename("report.pdf", false), "report.pdf");
+        assert_eq!(sanitize_remote_filename("report.pdf"), "report.pdf");
         assert_eq!(
-            sanitize_remote_filename("my report (1).pdf", false),
+            sanitize_remote_filename("my report (1).pdf"),
             "my_report_1.pdf"
         );
-        assert_eq!(
-            sanitize_remote_filename("archive.tar.gz", false),
-            "archive.tar.gz"
-        );
-        assert_eq!(
-            sanitize_remote_filename("测试 报告.pdf", false),
-            "测试_报告.pdf"
-        );
-        assert_eq!(sanitize_remote_filename(".env", false), ".env");
-        assert_eq!(sanitize_remote_filename("...", false), "file");
-        assert_eq!(sanitize_remote_filename("$$$", true), "dir");
-        assert_eq!(sanitize_remote_filename("", false), "file");
+        assert_eq!(sanitize_remote_filename("archive.tar.gz"), "archive.tar.gz");
+        assert_eq!(sanitize_remote_filename("测试 报告.pdf"), "测试_报告.pdf");
+        assert_eq!(sanitize_remote_filename(".env"), ".env");
+        assert_eq!(sanitize_remote_filename("..."), "file");
+        assert_eq!(sanitize_remote_filename("$$$"), "file");
+        assert_eq!(sanitize_remote_filename(""), "file");
 
-        let injected = sanitize_remote_filename("$(whoami); rm -rf /.txt", false);
+        let injected = sanitize_remote_filename("$(whoami); rm -rf /.txt");
         assert!(
             injected
                 .chars()
@@ -1047,7 +1248,7 @@ mod tests {
 
         // Long UTF-8 filename stays within MAX_REMOTE_FILENAME_BYTES and keeps its extension.
         let long_cjk = format!("{}.png", "日志".repeat(40));
-        let truncated = sanitize_remote_filename(&long_cjk, false);
+        let truncated = sanitize_remote_filename(&long_cjk);
         assert!(truncated.len() <= MAX_REMOTE_FILENAME_BYTES);
         assert!(truncated.ends_with(".png"), "{:?}", truncated);
     }
@@ -1056,55 +1257,29 @@ mod tests {
     fn remote_drop_path_disambiguates_multiple_files() {
         let a = Path::new("/tmp/a/notes.txt");
         let b = Path::new("/tmp/b/notes.txt");
-        assert_eq!(
-            remote_drop_path(a, false, 42, 0, 1),
-            "/tmp/kaku-drop-42-notes.txt"
-        );
-        let p0 = remote_drop_path(a, false, 42, 0, 2);
-        let p1 = remote_drop_path(b, false, 42, 1, 2);
+        assert_eq!(remote_drop_path(a, 42, 0, 1), "/tmp/kaku-drop-42-notes.txt");
+        let p0 = remote_drop_path(a, 42, 0, 2);
+        let p1 = remote_drop_path(b, 42, 1, 2);
         assert_eq!(p0, "/tmp/kaku-drop-42-0-notes.txt");
         assert_eq!(p1, "/tmp/kaku-drop-42-1-notes.txt");
         assert_ne!(p0, p1);
     }
 
     #[test]
-    fn scp_args_for_drop_adds_recursive_flag_for_directories() {
-        let t = target(&["-p", "2222", "me@host"]).unwrap();
+    fn size_limit_formatting_rounds_up_above_cap() {
+        assert_eq!(format_byte_limit(MAX_DROP_FILE_BYTES), "50 MB");
         assert_eq!(
-            t.scp_args_for_drop(Path::new("/local/a.txt"), "/tmp/kaku-drop-1-a.txt", false),
-            [
-                "-p",
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=10",
-                "-P",
-                "2222",
-                "--",
-                "/local/a.txt",
-                "me@host:/tmp/kaku-drop-1-a.txt",
-            ]
+            format_over_limit(MAX_DROP_FILE_BYTES + 1, MAX_DROP_FILE_BYTES),
+            "50.1 MB"
         );
-        assert_eq!(
-            t.scp_args_for_drop(Path::new("/local/dir"), "/tmp/kaku-drop-1-dir", true),
-            [
-                "-p",
-                "-r",
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=10",
-                "-P",
-                "2222",
-                "--",
-                "/local/dir",
-                "me@host:/tmp/kaku-drop-1-dir",
-            ]
-        );
+        assert_eq!(format_byte_limit(100), "100 bytes");
+        assert_eq!(format_over_limit(101, 100), "101 bytes");
     }
 
     #[test]
-    fn upload_files_copies_single_multiple_and_directory_items() {
+    fn upload_files_enforces_regular_files_0600_mode_and_size_caps() {
+        use std::os::unix::fs::PermissionsExt;
+
         let dir = tempfile::tempdir().unwrap();
         let src_a = dir.path().join("src_a");
         let src_b = dir.path().join("src_b");
@@ -1115,80 +1290,145 @@ mod tests {
 
         let file_a = src_a.join("my report (1).txt");
         let file_b = src_b.join("my report (1).txt");
-        let nested = sub_dir.join("hello.txt");
         std::fs::write(&file_a, b"alpha").unwrap();
         std::fs::write(&file_b, b"beta").unwrap();
-        std::fs::write(&nested, b"inside-dir").unwrap();
+        // World-readable source modes must become 0600 when staged for scp -p,
+        // without altering the original local files.
+        std::fs::set_permissions(&file_a, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&file_b, std::fs::Permissions::from_mode(0o755)).unwrap();
 
+        let symlink_to_file = dir.path().join("link.txt");
+        std::os::unix::fs::symlink(&file_a, &symlink_to_file).unwrap();
+
+        let call_log = dir.path().join("scp-calls");
         let fake_scp = dir.path().join("scp");
-        // Stand-in scp supporting `-r` and copying to `<dir>/<remote path>`.
+        // Stand-in scp that rejects `-r`, asserts the staged source file is 0600,
+        // and copies with `-p` to `<dir>/<remote path>`.
         std::fs::write(
             &fake_scp,
             format!(
                 "#!/bin/sh\n\
-                 rec=0\n\
-                 for arg; do [ \"$arg\" = \"-r\" ] && rec=1; done\n\
+                 echo call >> '{calls}'\n\
+                 for arg; do\n\
+                   if [ \"$arg\" = \"-r\" ]; then\n\
+                     echo 'unexpected -r flag' >&2\n\
+                     exit 2\n\
+                   fi\n\
+                 done\n\
                  for last; do :; done\n\
                  src=\"$(eval echo \\\"\\${{$(($#-1))}}\\\")\"\n\
+                 mode=\"$(stat -f %Lp \"$src\")\"\n\
+                 if [ \"$mode\" != \"600\" ]; then\n\
+                   echo \"expected 600 staged mode, got $mode\" >&2\n\
+                   exit 3\n\
+                 fi\n\
                  dst='{root}'\"${{last#*:}}\"\n\
                  mkdir -p \"$(dirname \"$dst\")\"\n\
-                 if [ \"$rec\" = \"1\" ]; then cp -R \"$src\" \"$dst\"; else cp \"$src\" \"$dst\"; fi\n",
+                 cp -p \"$src\" \"$dst\"\n",
+                calls = call_log.display(),
                 root = dir.path().display()
             ),
         )
         .unwrap();
-        std::fs::set_permissions(
-            &fake_scp,
-            std::os::unix::fs::PermissionsExt::from_mode(0o755),
-        )
-        .unwrap();
+        std::fs::set_permissions(&fake_scp, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let mut t = target(&["me@host"]).unwrap();
         t.scp = fake_scp.clone();
         t.cwd = dir.path().to_path_buf();
 
-        // Single file upload keeps its sanitized filename under /tmp.
+        // Single regular file uploads as 0600 without changing local permissions.
         let single = t
             .upload_files(std::slice::from_ref(&file_a), || {
                 panic!("quick upload needs no notice")
             })
             .unwrap();
-        assert_eq!(single.len(), 1);
-        assert!(single[0].starts_with("/tmp/kaku-drop-"));
-        assert!(single[0].ends_with("-my_report_1.txt"), "{}", single[0]);
+        assert_eq!(single.skipped_non_regular, 0);
+        assert_eq!(single.remote_paths.len(), 1);
+        assert!(single.remote_paths[0].starts_with("/tmp/kaku-drop-"));
+        assert!(
+            single.remote_paths[0].ends_with("-my_report_1.txt"),
+            "{}",
+            single.remote_paths[0]
+        );
+        let copied_a = dir
+            .path()
+            .join(single.remote_paths[0].trim_start_matches('/'));
+        assert_eq!(std::fs::read(&copied_a).unwrap(), b"alpha");
         assert_eq!(
-            std::fs::read(dir.path().join(single[0].trim_start_matches('/'))).unwrap(),
-            b"alpha"
+            std::fs::metadata(&copied_a).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&file_a).unwrap().permissions().mode() & 0o777,
+            0o644
         );
 
-        // Multiple items (including duplicate basenames and a directory) get unique remote paths.
-        let batch = t
-            .upload_files(&[file_a.clone(), file_b.clone(), sub_dir.clone()], || {})
-            .unwrap();
-        assert_eq!(batch.len(), 3);
-        assert_ne!(batch[0], batch[1]);
-        assert_eq!(
-            std::fs::read(dir.path().join(batch[0].trim_start_matches('/'))).unwrap(),
-            b"alpha"
-        );
-        assert_eq!(
-            std::fs::read(dir.path().join(batch[1].trim_start_matches('/'))).unwrap(),
-            b"beta"
-        );
-        assert_eq!(
-            std::fs::read(
-                dir.path()
-                    .join(batch[2].trim_start_matches('/'))
-                    .join("hello.txt")
+        // Mixed drop skips directories and symlinks and uploads only the regular files.
+        let mixed = t
+            .upload_files(
+                &[
+                    file_a.clone(),
+                    sub_dir.clone(),
+                    symlink_to_file.clone(),
+                    file_b.clone(),
+                ],
+                || {},
             )
-            .unwrap(),
-            b"inside-dir"
+            .unwrap();
+        assert_eq!(mixed.skipped_non_regular, 2);
+        assert_eq!(mixed.remote_paths.len(), 2);
+        assert_ne!(mixed.remote_paths[0], mixed.remote_paths[1]);
+        let copied_b = dir
+            .path()
+            .join(mixed.remote_paths[1].trim_start_matches('/'));
+        assert_eq!(std::fs::read(&copied_b).unwrap(), b"beta");
+        assert_eq!(
+            std::fs::metadata(&copied_b).unwrap().permissions().mode() & 0o777,
+            0o600
         );
+
+        // Directories or symlinks alone are rejected without invoking scp.
+        let _ = std::fs::remove_file(&call_log);
+        let err = t
+            .upload_files(&[sub_dir.clone(), symlink_to_file.clone()], || {})
+            .unwrap_err();
+        assert!(err.to_string().contains("only regular files"), "{:#}", err);
+        assert!(
+            !call_log.exists(),
+            "scp must not run for directories/symlinks"
+        );
+
+        // Per-file and total size limits reject before invoking scp.
+        let err = t
+            .upload_files_with_limits(std::slice::from_ref(&file_a), 4, 100, || {})
+            .unwrap_err();
+        assert!(err.to_string().contains("4 bytes"), "{:#}", err);
+        assert!(
+            !call_log.exists(),
+            "scp must not run when per-file cap is exceeded"
+        );
+
+        let err = t
+            .upload_files_with_limits(&[file_a.clone(), file_b.clone()], 5, 8, || {})
+            .unwrap_err();
+        assert!(err.to_string().contains("total size"), "{:#}", err);
+        assert!(
+            !call_log.exists(),
+            "scp must not run when total cap is exceeded"
+        );
+
+        // Exact boundary (5 + 4 == 9) succeeds.
+        let exact = t
+            .upload_files_with_limits(&[file_a.clone(), file_b.clone()], 5, 9, || {})
+            .unwrap();
+        assert_eq!(exact.remote_paths.len(), 2);
 
         // Missing local path fails before invoking scp.
+        let _ = std::fs::remove_file(&call_log);
         let missing = dir.path().join("does-not-exist.txt");
         let err = t.upload_files(&[missing], || {}).unwrap_err();
         assert!(err.to_string().contains("does-not-exist.txt"), "{:#}", err);
+        assert!(!call_log.exists());
 
         // A failing upload returns the scp stderr reason and stops the batch.
         let count_file = dir.path().join("calls");

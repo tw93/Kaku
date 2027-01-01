@@ -1,4 +1,6 @@
-use crate::ssh_image_paste::{slow_file_toast_ms, SshTarget, LATE_FALLBACK, SLOW_TOAST_MS};
+use crate::ssh_image_paste::{
+    slow_file_toast_ms, DropUploadResult, SshTarget, LATE_FALLBACK, SLOW_TOAST_MS,
+};
 use crate::termwindow::TermWindowNotif;
 use crate::TermWindow;
 use config::keyassignment::{ClipboardCopyDestination, ClipboardPasteSource};
@@ -346,11 +348,13 @@ impl TermWindow {
         });
     }
 
-    /// Uploads dropped local files or directories to `/tmp` on the host the
-    /// pane's `ssh` is connected to, then pastes the escaped remote paths
-    /// after the cursor. If `ssh_config` runs a `RemoteCommand`, falls back to
-    /// pasting the local paths like a normal drop. On transfer failure, shows
-    /// a toast with the error instead of pasting unreachable local paths.
+    /// Uploads dropped local regular files to `/tmp` on the host the pane's
+    /// `ssh` is connected to (staged as `0600` and subject to size caps), then
+    /// pastes the escaped remote paths after the cursor. Directories and
+    /// symlinks are skipped. If `ssh_config` runs a `RemoteCommand`, falls back
+    /// to pasting the local paths like a normal drop. On rejection or transfer
+    /// failure, shows a toast with the reason instead of pasting unreachable
+    /// local paths.
     pub(super) fn drop_files_over_ssh(
         &mut self,
         pane: &Arc<dyn Pane>,
@@ -394,7 +398,7 @@ impl TermWindow {
                 SshDropOutcome::LocalFallback(paths)
             } else {
                 match ssh.upload_files(&paths, notify_slow()) {
-                    Ok(remote_paths) => SshDropOutcome::RemotePaths(remote_paths),
+                    Ok(result) => SshDropOutcome::Uploaded(result),
                     Err(err) => SshDropOutcome::Failed(err),
                 }
             };
@@ -423,9 +427,24 @@ impl TermWindow {
                 }
                 let quoting = myself.config.quote_dropped_files;
                 let written: anyhow::Result<()> = match outcome {
-                    SshDropOutcome::RemotePaths(remote_paths) => {
-                        let pasted = format_remote_dropped_paths(&remote_paths, quoting);
-                        pane.send_paste(&pasted)
+                    SshDropOutcome::Uploaded(result) => {
+                        if result.skipped_non_regular > 0 {
+                            let noun = if result.skipped_non_regular == 1 {
+                                "folder or symlink"
+                            } else {
+                                "folders or symlinks"
+                            };
+                            myself.show_toast(format!(
+                                "Skipped {} {noun} (only regular files are copied over ssh)",
+                                result.skipped_non_regular
+                            ));
+                        }
+                        if result.remote_paths.is_empty() {
+                            Ok(())
+                        } else {
+                            let pasted = format_remote_dropped_paths(&result.remote_paths, quoting);
+                            pane.send_paste(&pasted)
+                        }
                     }
                     SshDropOutcome::LocalFallback(local_paths) => {
                         let pasted = format_local_dropped_paths(&local_paths, quoting);
@@ -469,8 +488,8 @@ enum SshPasteOutcome {
 }
 
 enum SshDropOutcome {
-    /// Files were copied to `/tmp` on the remote host.
-    RemotePaths(Vec<String>),
+    /// Regular files were copied to `/tmp` on the remote host as `0600`.
+    Uploaded(DropUploadResult),
     /// `ssh_config` runs a `RemoteCommand`, so preserve local drop behavior.
     LocalFallback(Vec<PathBuf>),
     Failed(anyhow::Error),
