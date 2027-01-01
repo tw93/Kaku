@@ -218,6 +218,7 @@ impl CommandDef {
             // Shell menu
             SpawnWindow,
             SpawnTab(SpawnTabDomain::CurrentPaneDomain),
+            SpawnTab(SpawnTabDomain::DomainName("local".to_string())),
             SplitHorizontal(SpawnCommand::default()),
             SplitVertical(SpawnCommand::default()),
             CloseCurrentTab { confirm: true },
@@ -259,7 +260,6 @@ impl CommandDef {
             ToggleTouchMode,
             // Help menu
             ShowDebugOverlay,
-            OpenUri("https://github.com/tw93/Kaku".to_string()),
             OpenUri("https://github.com/tw93/Kaku/issues/".to_string()),
         ];
 
@@ -535,7 +535,7 @@ impl CommandDef {
                                 domain: SpawnTabDomain::DomainName(name.to_string()),
                                 ..SpawnCommand::default()
                             }),
-                            menubar: if name == "local" { &["Shell"] } else { &[] },
+                            menubar: &[],
                             icon: None,
                         });
                     } else {
@@ -791,10 +791,8 @@ impl CommandDef {
                     _ => 500,
                 },
                 "Help" => match action {
-                    OpenUri(uri) if uri == "https://github.com/tw93/Kaku" => 10,
-                    OpenUri(uri) if uri == "https://github.com/tw93/Kaku/discussions/" => 20,
-                    OpenUri(uri) if uri == "https://github.com/tw93/Kaku/issues/" => 30,
-                    ShowDebugOverlay => 90,
+                    ShowDebugOverlay => 10,
+                    OpenUri(uri) if uri == "https://github.com/tw93/Kaku/issues/" => 20,
                     _ => 500,
                 },
                 _ => 1000,
@@ -1398,10 +1396,10 @@ pub fn derive_command_from_key_assignment(action: &KeyAssignment) -> Option<Comm
         },
         ShowDebugOverlay => CommandDef {
             brief: "Kaku Doctor".into(),
-            doc: "Run kaku doctor in the current pane".into(),
+            doc: "Run kaku doctor in a new local tab".into(),
             keys: vec![(Modifiers::CTRL.union(Modifiers::SHIFT), "l".into())],
             args: &[ArgType::ActiveWindow],
-            menubar: &["Shell"],
+            menubar: &["Help"],
             icon: None,
         },
         InputSelector(_) => CommandDef {
@@ -1561,7 +1559,11 @@ pub fn derive_command_from_key_assignment(action: &KeyAssignment) -> Option<Comm
             icon: None,
         },
         SpawnTab(SpawnTabDomain::DomainName(name)) => CommandDef {
-            brief: format!("New Tab {name}").into(),
+            brief: if name == "local" {
+                "New Local Tab".into()
+            } else {
+                format!("New Tab {name}").into()
+            },
             doc: format!("New tab in {name} domain").into(),
             keys: vec![],
             args: &[ArgType::ActiveWindow],
@@ -2339,14 +2341,6 @@ pub fn derive_command_from_key_assignment(action: &KeyAssignment) -> Option<Comm
             icon: None,
         },
         OpenUri(uri) => match uri.as_ref() {
-            "https://github.com/tw93/Kaku" => CommandDef {
-                brief: "Star on GitHub".into(),
-                doc: "Star Kaku on GitHub".into(),
-                keys: vec![],
-                args: &[],
-                menubar: &["Help"],
-                icon: None,
-            },
             "https://github.com/tw93/Kaku/discussions/" => CommandDef {
                 brief: "Discuss on GitHub".into(),
                 doc: "Visit Kaku's GitHub discussion".into(),
@@ -2813,7 +2807,6 @@ fn compute_default_actions() -> Vec<KeyAssignment> {
         RenameCurrentTab,
         ToggleTouchMode,
         // ----------------- Help
-        OpenUri("https://github.com/tw93/Kaku".to_string()),
         OpenUri("https://github.com/tw93/Kaku/issues/".to_string()),
         ShowDebugOverlay,
         // ----------------- Misc
@@ -2871,7 +2864,7 @@ mod tests {
             ),
             (
                 "New Tab (Domain X)",
-                "menubar: if name == \"local\" { &[\"Shell\"] } else { &[] },",
+                "domain: SpawnTabDomain::DomainName(name.to_string()),\n                                ..SpawnCommand::default()\n                            }),\n                            menubar: &[],",
             ),
             (
                 "Switch to workspace",
@@ -2884,6 +2877,25 @@ mod tests {
                 what
             );
         }
+    }
+
+    #[test]
+    fn shell_keeps_the_current_domain_and_doctor_lives_in_help() {
+        use config::keyassignment::SpawnTabDomain;
+        let config = ConfigHandle::default_config();
+        let commands = CommandDef::actions_for_palette_and_menubar(&config);
+        assert!(commands
+            .iter()
+            .any(|cmd| cmd.action == KeyAssignment::ShowDebugOverlay && cmd.menubar == ["Help"]));
+        assert!(commands.iter().any(|cmd| cmd.action
+            == KeyAssignment::SpawnTab(SpawnTabDomain::CurrentPaneDomain)
+            && cmd.menubar == ["Shell"]));
+        assert!(!commands.iter().any(|cmd| matches!(&cmd.action, KeyAssignment::OpenUri(url) if url == "https://github.com/tw93/Kaku")
+            && !cmd.menubar.is_empty()));
+        let local = KeyAssignment::SpawnTab(SpawnTabDomain::DomainName("local".to_string()));
+        assert!(CommandDef::actions_for_palette_only(&config)
+            .iter()
+            .any(|cmd| cmd.action == local && cmd.menubar.is_empty()));
     }
 
     #[test]
