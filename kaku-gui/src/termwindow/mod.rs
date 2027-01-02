@@ -160,10 +160,17 @@ const CONSECUTIVE_TIMEOUTS_BEFORE_RECONFIGURE: u32 = 3;
 const WEBGPU_SURFACE_RECOVERY_SELF_INVALIDATE_LIMIT: u32 = 120;
 
 #[derive(Clone, Debug)]
-struct FileLinkTarget {
-    path: PathBuf,
-    line: Option<usize>,
-    col: Option<usize>,
+pub(super) struct FileLinkTarget {
+    pub(super) path: PathBuf,
+    pub(super) line: Option<usize>,
+    pub(super) col: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RemoteFileTarget {
+    pub(super) remote_path: String,
+    pub(super) line: Option<usize>,
+    pub(super) col: Option<usize>,
 }
 
 fn decode_hex_event_payload(payload: &str) -> Option<String> {
@@ -1163,9 +1170,15 @@ pub struct TermWindow {
     os_parameters: Option<parameters::Parameters>,
     /// When we most recently received keyboard focus
     pub focused: Option<Instant>,
-    /// Image pastes and dropped-file uploads over ssh still running; the
-    /// slow-upload toast is cleared when the last one finishes.
+    /// Image pastes, dropped-file uploads, and remote-file downloads over ssh
+    /// still running; the slow-transfer toast is cleared when the last one finishes.
     pub(crate) ssh_pastes_in_flight: usize,
+    /// In-flight remote file link downloads keyed by `(ssh_pid, remote_path)` so
+    /// rapid duplicate clicks on the same link do not spawn parallel transfers.
+    pub(crate) ssh_remote_opens_in_flight: std::collections::HashSet<(u32, String)>,
+    /// Monotonic counter for Quick Look preview requests so a slow earlier image
+    /// download finishing late never overwrites a newer preview.
+    pub(crate) ssh_preview_generation: u64,
     fonts: Rc<FontConfiguration>,
     /// Window dimensions and dpi
     pub dimensions: Dimensions,
@@ -1947,6 +1960,8 @@ impl TermWindow {
             palette: None,
             focused: None,
             ssh_pastes_in_flight: 0,
+            ssh_remote_opens_in_flight: std::collections::HashSet::new(),
+            ssh_preview_generation: 0,
             mux_window_id,
             mux_window_id_for_subscriptions: Arc::new(Mutex::new(mux_window_id)),
             mux_subscription_dead: Arc::new(AtomicBool::new(false)),
@@ -5980,6 +5995,28 @@ impl TermWindow {
             } else {
                 None
             };
+            let remote_open = if is_file_uri {
+                pane.get_foreground_process_info(CachePolicy::FetchImmediate)
+                    .and_then(|p| {
+                        crate::ssh_image_paste::SshTarget::from_process(
+                            &p.executable,
+                            &p.argv,
+                            p.pid,
+                            &p.cwd,
+                        )
+                    })
+                    .and_then(|ssh| {
+                        let remote_cwd = Self::remote_cwd_for_pane(pane);
+                        Self::resolve_remote_file_uri(
+                            &uri,
+                            is_explicit_file_link,
+                            remote_cwd.as_deref(),
+                        )
+                        .map(|target| (ssh, target))
+                    })
+            } else {
+                None
+            };
             let file_link_editor = self.config.file_link_editor.clone();
 
             let window = GuiWin::new(self);
@@ -5991,6 +6028,7 @@ impl TermWindow {
                 pane: MuxPane,
                 link: String,
                 resolved_target: Option<FileLinkTarget>,
+                remote_open: Option<(crate::ssh_image_paste::SshTarget, RemoteFileTarget)>,
                 explicit_file_link: bool,
                 file_link_editor: Option<String>,
             ) -> anyhow::Result<()> {
@@ -6008,6 +6046,18 @@ impl TermWindow {
                     None => true,
                 };
                 if default_click {
+                    if let Some((ssh, remote_target)) = remote_open {
+                        gui_window.notify(TermWindowNotif::Apply(Box::new(move |tw| {
+                            tw.open_remote_file_over_ssh(
+                                ssh,
+                                remote_target,
+                                explicit_file_link,
+                                file_link_editor,
+                                resolved_target,
+                            );
+                        })));
+                        return Ok(());
+                    }
                     if let Some(target) = resolved_target {
                         if target.path.exists() {
                             log::info!(
@@ -6072,12 +6122,51 @@ impl TermWindow {
                     pane,
                     uri,
                     resolved_target,
+                    remote_open,
                     is_explicit_file_link,
                     file_link_editor,
                 )
             }))
             .detach();
         }
+    }
+
+    pub(super) fn open_local_file_target(
+        &mut self,
+        target: FileLinkTarget,
+        explicit_file_link: bool,
+        file_link_editor: Option<String>,
+    ) {
+        if let Some(argv) = file_link_editor
+            .as_deref()
+            .filter(|_| target.path.is_file())
+            .and_then(|raw| TermWindow::terminal_editor_command(raw, &target))
+        {
+            let cwd = target.path.parent().map(Path::to_path_buf);
+            self.spawn_command(
+                &SpawnCommand {
+                    args: Some(argv),
+                    cwd,
+                    ..Default::default()
+                },
+                SpawnWhere::NewTab,
+            );
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        let use_default_app = target.path.is_file()
+            && crate::macos::file_link::should_open_with_default_app(&target.path);
+
+        crate::thread_util::spawn_with_pool(move || {
+            if let Err(err) = TermWindow::open_file_link_target(
+                &target,
+                explicit_file_link,
+                use_default_app,
+                file_link_editor.as_deref(),
+            ) {
+                log::warn!("Failed to open file link target {:?}: {err:#}", target.path);
+            }
+        });
     }
 
     /// When the hovered token is one fragment of a link that a TUI wrapped
@@ -6230,6 +6319,33 @@ impl TermWindow {
         if !Self::rule_link_needs_existing_target(link) {
             return true;
         }
+        let is_home_rel = link.uri().starts_with("file://~/");
+        if is_home_rel || Self::looks_like_remote_relative_file(link.uri()) {
+            // Fast path: reject non-ssh foreground processes using the cached
+            // leader name before walking the process tree (#583).
+            let leader_is_ssh = pane
+                .get_foreground_process_name(CachePolicy::AllowStale)
+                .as_deref()
+                .and_then(|name| Path::new(name).file_name())
+                .is_some_and(|name| name == "ssh");
+            if leader_is_ssh
+                && pane
+                    .get_foreground_process_info(CachePolicy::AllowStale)
+                    .and_then(|p| {
+                        crate::ssh_image_paste::SshTarget::from_process(
+                            &p.executable,
+                            &p.argv,
+                            p.pid,
+                            &p.cwd,
+                        )
+                    })
+                    .is_some()
+            {
+                if is_home_rel || Self::remote_cwd_for_pane(pane).is_some() {
+                    return true;
+                }
+            }
+        }
         Self::resolve_file_uri_with(
             link.uri(),
             dirs_next::home_dir(),
@@ -6240,6 +6356,139 @@ impl TermWindow {
             crate::fs_probe::exists,
         )
         .is_some_and(|target| crate::fs_probe::exists(&target.path))
+    }
+
+    /// Returns the percent-decoded remote working directory when OSC 7 reported
+    /// a non-local hostname on `pane`.
+    fn remote_cwd_for_pane(pane: &Arc<dyn Pane>) -> Option<String> {
+        let url = pane.get_current_working_dir(CachePolicy::AllowStale)?;
+        if url.scheme() != "file" {
+            return None;
+        }
+        let local_host = crate::local_hostname::current();
+        if crate::local_hostname::is_local_file_host(url.host_str(), local_host.as_deref()) {
+            return None;
+        }
+        Self::decode_file_url_path(url.path()).filter(|p| p.starts_with('/'))
+    }
+
+    fn decode_file_url_path(encoded_path: &str) -> Option<String> {
+        if !encoded_path.starts_with('/') {
+            return None;
+        }
+        url::Url::parse(&format!("file://{encoded_path}"))
+            .ok()
+            .and_then(|u| u.to_file_path().ok())
+            .map(|p| p.to_string_lossy().into_owned())
+            .or_else(|| Some(encoded_path.to_string()))
+    }
+
+    /// Heuristic for showing a relative path on hover inside an ssh pane when
+    /// remote CWD is known: accepts explicit `./` or `../` prefixes or paths
+    /// with a file extension (so fractions like `3/4` and `and/or` stay plain).
+    fn looks_like_remote_relative_file(uri: &str) -> bool {
+        let Some(raw) = uri.strip_prefix("file://") else {
+            return false;
+        };
+        let (base, _, _) = Self::parse_file_location(raw);
+        if base.starts_with("./") || base.starts_with("../") {
+            return true;
+        }
+        Path::new(&base)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| !ext.is_empty() && ext.chars().all(|c| c.is_ascii_alphanumeric()))
+    }
+
+    /// Resolves a `file://` URI into a remote POSIX path plus optional
+    /// `:line:col` for fetching over ssh.
+    pub(super) fn resolve_remote_file_uri(
+        uri: &str,
+        explicit_link: bool,
+        remote_cwd: Option<&str>,
+    ) -> Option<RemoteFileTarget> {
+        let rest = uri.strip_prefix("file://")?;
+        if rest.is_empty() {
+            return None;
+        }
+
+        // `file:///abs/path` (implicit rule or explicit OSC 8 without host).
+        if rest.starts_with('/') {
+            let decoded = url::Url::parse(uri)
+                .ok()
+                .and_then(|u| u.to_file_path().ok())
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| rest.to_string());
+            let (remote_path, line, col) = Self::parse_file_location(&decoded);
+            if !remote_path.starts_with('/') {
+                return None;
+            }
+            return Some(RemoteFileTarget {
+                remote_path,
+                line,
+                col,
+            });
+        }
+
+        // `file://~/path` (home-relative on the remote host).
+        if rest.starts_with("~/") {
+            let (remote_path, line, col) = Self::parse_file_location(rest);
+            if !remote_path.starts_with("~/") || remote_path.len() <= 2 {
+                return None;
+            }
+            return Some(RemoteFileTarget {
+                remote_path,
+                line,
+                col,
+            });
+        }
+
+        // Explicit OSC 8 link with hostname: `file://remotehost/abs/path`.
+        if explicit_link {
+            if let Ok(parsed) = url::Url::parse(uri) {
+                if parsed
+                    .host_str()
+                    .is_some_and(|h| !h.is_empty() && h != "." && h != ".." && h != "~")
+                {
+                    let decoded = Self::decode_file_url_path(parsed.path())?;
+                    let (remote_path, line, col) = Self::parse_file_location(&decoded);
+                    if remote_path.starts_with('/') {
+                        return Some(RemoteFileTarget {
+                            remote_path,
+                            line,
+                            col,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Relative path resolved against remote OSC 7 CWD.
+        let cwd = remote_cwd.filter(|c| c.starts_with('/'))?;
+        let (rel_path, line, col) = Self::parse_file_location(rest);
+        if rel_path.is_empty() {
+            return None;
+        }
+        let remote_path = Self::join_remote_posix_path(cwd, &rel_path);
+        Some(RemoteFileTarget {
+            remote_path,
+            line,
+            col,
+        })
+    }
+
+    fn join_remote_posix_path(cwd: &str, rel: &str) -> String {
+        let mut parts: Vec<&str> = cwd.split('/').filter(|p| !p.is_empty()).collect();
+        for seg in rel.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                other => parts.push(other),
+            }
+        }
+        format!("/{}", parts.join("/"))
     }
 
     /// `resolve_file_path` without the pane: `~/` resolves against `home`
@@ -7940,6 +8189,98 @@ assert(overrides.window_padding.top == 0 and overrides.hide_tab_bar_if_only_one_
         assert_eq!(path, "/tmp/demo.rs");
         assert_eq!(line, None);
         assert_eq!(col, None);
+    }
+
+    #[test]
+    fn resolve_remote_file_uri_handles_absolute_home_osc8_and_relative() {
+        use super::RemoteFileTarget;
+        assert_eq!(
+            TermWindow::resolve_remote_file_uri("file:///tmp/chart.png", false, None),
+            Some(RemoteFileTarget {
+                remote_path: "/tmp/chart.png".into(),
+                line: None,
+                col: None,
+            })
+        );
+        assert_eq!(
+            TermWindow::resolve_remote_file_uri("file:///srv/app/main.py:42:10", false, None),
+            Some(RemoteFileTarget {
+                remote_path: "/srv/app/main.py".into(),
+                line: Some(42),
+                col: Some(10),
+            })
+        );
+        assert_eq!(
+            TermWindow::resolve_remote_file_uri("file://~/out/plot.png", false, None),
+            Some(RemoteFileTarget {
+                remote_path: "~/out/plot.png".into(),
+                line: None,
+                col: None,
+            })
+        );
+        assert_eq!(
+            TermWindow::resolve_remote_file_uri("file://prod/tmp/my%20chart.png", true, None),
+            Some(RemoteFileTarget {
+                remote_path: "/tmp/my chart.png".into(),
+                line: None,
+                col: None,
+            })
+        );
+        assert_eq!(
+            TermWindow::resolve_remote_file_uri(
+                "file://../out/report.pdf",
+                false,
+                Some("/home/u/proj")
+            ),
+            Some(RemoteFileTarget {
+                remote_path: "/home/u/out/report.pdf".into(),
+                line: None,
+                col: None,
+            })
+        );
+        // Relative path without remote OSC 7 cwd cannot be resolved safely.
+        assert_eq!(
+            TermWindow::resolve_remote_file_uri("file://out/report.pdf", false, None),
+            None
+        );
+
+        // Full-width Chinese colon prefix followed by absolute path matches cleanly.
+        let rules = config::default_hyperlink_rules();
+        let line_text = "  路径：/home/oasis/factory/ctai/term-test.png";
+        let matches = termwiz::hyperlink::Rule::match_hyperlinks(line_text, &rules);
+        assert_eq!(matches.len(), 1, "{:?}", matches);
+        assert_eq!(
+            matches[0].link.uri(),
+            "file:///home/oasis/factory/ctai/term-test.png"
+        );
+        assert_eq!(
+            TermWindow::resolve_remote_file_uri(matches[0].link.uri(), false, None),
+            Some(RemoteFileTarget {
+                remote_path: "/home/oasis/factory/ctai/term-test.png".into(),
+                line: None,
+                col: None,
+            })
+        );
+    }
+
+    #[test]
+    fn looks_like_remote_relative_file_skips_fractions_and_accepts_paths() {
+        assert!(TermWindow::looks_like_remote_relative_file(
+            "file://out/chart.png"
+        ));
+        assert!(TermWindow::looks_like_remote_relative_file(
+            "file://src/main.rs:42:5"
+        ));
+        assert!(TermWindow::looks_like_remote_relative_file(
+            "file://./Makefile"
+        ));
+        assert!(TermWindow::looks_like_remote_relative_file(
+            "file://../README"
+        ));
+        assert!(!TermWindow::looks_like_remote_relative_file("file://3/4"));
+        assert!(!TermWindow::looks_like_remote_relative_file(
+            "file://and/or"
+        ));
     }
 
     #[test]

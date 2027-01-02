@@ -4,6 +4,7 @@ fn main() {
     #[cfg(target_os = "macos")]
     {
         println!("cargo:rustc-link-lib=framework=UniformTypeIdentifiers");
+        println!("cargo:rustc-link-lib=framework=QuickLookUI");
         use anyhow::Context as _;
         let repo_dir = std::env::current_dir()
             .ok()

@@ -39,6 +39,15 @@ const MAX_REMOTE_FILENAME_BYTES: usize = 128;
 pub const MAX_DROP_FILE_BYTES: u64 = 50 * 1024 * 1024;
 /// Maximum combined size of a dropped-file batch uploaded over ssh (50 MiB).
 pub const MAX_DROP_TOTAL_BYTES: u64 = 50 * 1024 * 1024;
+/// Maximum size of a remote file downloaded for local preview/open (50 MiB).
+pub const MAX_DOWNLOAD_FILE_BYTES: u64 = 50 * 1024 * 1024;
+/// Maximum number of downloaded remote items retained per Kaku process.
+const MAX_CACHED_DOWNLOAD_ITEMS: usize = 24;
+/// Maximum number of cached `ssh -G` remote-hop lookups kept in memory.
+const MAX_HOP_CACHE_ENTRIES: usize = 32;
+/// How long the slow-download toast stays up at most; completion clears it sooner.
+pub const SLOW_DOWNLOAD_TOAST_MS: u64 =
+    (CONFIG_TIMEOUT.as_secs() + FILE_UPLOAD_TIMEOUT.as_secs() + 5) * 1000;
 
 /// Result of uploading a batch of dropped files over ssh.
 #[derive(Debug, PartialEq, Eq)]
@@ -213,12 +222,7 @@ impl SshTarget {
             }
         }
 
-        let starts_a_hop = command
-            .iter()
-            .flat_map(|arg| arg.split_whitespace())
-            // Quotes and shell operators around a word: `bash -lc 'ssh inner'`.
-            .map(|word| word.trim_matches(|c: char| "'\"`;&|(){}".contains(c)))
-            .any(|word| HOP_COMMANDS.contains(&word.rsplit('/').next().unwrap_or(word)));
+        let starts_a_hop = command_starts_a_hop(command.iter().map(|s| s.as_str()));
         if starts_a_hop {
             return None;
         }
@@ -266,6 +270,21 @@ impl SshTarget {
         args
     }
 
+    /// The `scp` arguments that fetch `remote_path` to `local_dest`.
+    /// Deliberately omits `-r` (directories are rejected) and `-p` (local file
+    /// permissions are locked down to `0600` after transfer).
+    pub fn scp_download_args(&self, remote_path: &str, local_dest: &Path) -> Vec<String> {
+        let mut args: Vec<String> = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        args.extend(self.options.iter().cloned());
+        args.push("--".into());
+        args.push(format!("{}:{remote_path}", self.destination));
+        args.push(local_dest.to_string_lossy().into_owned());
+        args
+    }
+
     /// True when ssh_config gives this session a `RemoteCommand` or a
     /// non-shell session type, which the command line does not show: the
     /// host then runs something else first (`tmux attach`, a further `ssh`),
@@ -281,6 +300,136 @@ impl SshTarget {
                 false
             }
         }
+    }
+
+    /// True when ssh_config runs a non-shell `SessionType` or a `RemoteCommand`
+    /// that starts another hop (e.g. `ssh`, `docker`, `kubectl`, `sudo`).
+    /// Unlike `configured_remote_command`, a `RemoteCommand` such as `tmux attach`
+    /// on the target host is allowed so remote tmux links still open cleanly.
+    ///
+    /// Results are cached per running `ssh` process (`pid != 0`) so repeated
+    /// Cmd+Clicks in the same session do not spawn `ssh -G` every time.
+    pub fn configured_remote_hop(&self, on_slow: impl FnOnce()) -> bool {
+        type HopCacheKey = (u32, PathBuf, Vec<String>, PathBuf);
+        static HOP_CACHE: std::sync::OnceLock<Mutex<std::collections::HashMap<HopCacheKey, bool>>> =
+            std::sync::OnceLock::new();
+
+        let key = (self.pid != 0).then(|| {
+            (
+                self.pid,
+                self.ssh.clone(),
+                self.args.clone(),
+                self.cwd.clone(),
+            )
+        });
+        if let Some(ref key) = key {
+            if let Ok(cache) = HOP_CACHE
+                .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+                .lock()
+            {
+                if let Some(&cached) = cache.get(key) {
+                    return cached;
+                }
+            }
+        }
+
+        let mut args = vec!["-G".to_string()];
+        args.extend(self.args.iter().cloned());
+        let is_hop = match run_with_timeout(&self.ssh, &args, &self.cwd, CONFIG_TIMEOUT, on_slow) {
+            Ok(config) => config_runs_hop_command(&config),
+            Err(err) => {
+                log::debug!("ssh -G for {} failed: {err:#}", self.host);
+                false
+            }
+        };
+
+        if let Some(key) = key {
+            if let Ok(mut cache) = HOP_CACHE
+                .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+                .lock()
+            {
+                if cache.len() >= MAX_HOP_CACHE_ENTRIES {
+                    cache.clear();
+                }
+                cache.insert(key, is_hop);
+            }
+        }
+        is_hop
+    }
+
+    /// Fetches a single regular file at `remote_path` into a private `0700`
+    /// local temp directory (with mode `0600` and capped at
+    /// `MAX_DOWNLOAD_FILE_BYTES`) and returns the local file path.
+    pub fn download_file(
+        &self,
+        remote_path: &str,
+        on_slow: impl FnOnce(),
+    ) -> anyhow::Result<PathBuf> {
+        self.download_file_with_limit(remote_path, MAX_DOWNLOAD_FILE_BYTES, on_slow)
+    }
+
+    fn download_file_with_limit(
+        &self,
+        remote_path: &str,
+        max_bytes: u64,
+        on_slow: impl FnOnce(),
+    ) -> anyhow::Result<PathBuf> {
+        validate_remote_download_path(remote_path)?;
+        let raw_name = remote_path.rsplit('/').next().unwrap_or("file");
+        let safe_name = sanitize_remote_filename(raw_name);
+        let item_dir = create_remote_download_item_dir()?;
+        let local_dest = item_dir.join(&safe_name);
+
+        let result = run_with_timeout_impl(
+            &self.scp,
+            &self.scp_download_args(remote_path, &local_dest),
+            &self.cwd,
+            FILE_UPLOAD_TIMEOUT,
+            Instant::now(),
+            Some((&local_dest, max_bytes)),
+            on_slow,
+        );
+        if let Err(err) = result {
+            let _ = std::fs::remove_dir_all(&item_dir);
+            return Err(err);
+        }
+
+        let meta = match std::fs::symlink_metadata(&local_dest) {
+            Ok(meta) => meta,
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&item_dir);
+                return Err(anyhow::anyhow!("{}: {err}", local_dest.display()));
+            }
+        };
+        if !meta.file_type().is_file() {
+            let _ = std::fs::remove_dir_all(&item_dir);
+            anyhow::bail!("only regular files can be opened from remote hosts");
+        }
+        if meta.len() > max_bytes {
+            let len = meta.len();
+            let _ = std::fs::remove_dir_all(&item_dir);
+            anyhow::bail!(
+                "exceeds the {} limit ({})",
+                format_byte_limit(max_bytes),
+                format_over_limit(len, max_bytes)
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(err) =
+                std::fs::set_permissions(&local_dest, std::fs::Permissions::from_mode(0o600))
+            {
+                let _ = std::fs::remove_dir_all(&item_dir);
+                return Err(anyhow::anyhow!(
+                    "set 0600 permissions on {}: {err}",
+                    local_dest.display()
+                ));
+            }
+        }
+
+        Ok(local_dest)
     }
 
     /// Copies `local` to the remote temporary directory and returns the
@@ -676,6 +825,148 @@ fn split_destination(dest: &str) -> Option<(Option<String>, String, Option<Strin
     Some((user, host, port))
 }
 
+fn validate_remote_download_path(remote_path: &str) -> anyhow::Result<()> {
+    if remote_path.is_empty()
+        || remote_path.contains('\0')
+        || remote_path.contains('\n')
+        || remote_path.contains('\r')
+    {
+        anyhow::bail!("invalid remote path");
+    }
+    if !remote_path.starts_with('/') && !remote_path.starts_with("~/") {
+        anyhow::bail!("remote path must be absolute or start with ~/");
+    }
+    if remote_path.ends_with('/') {
+        anyhow::bail!("only regular files can be opened from remote hosts");
+    }
+    Ok(())
+}
+
+fn parse_cache_root_pid(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix("kaku-remote-open-")?;
+    let pid_str = rest.split('-').next()?;
+    pid_str.parse::<u32>().ok().filter(|&pid| pid > 0)
+}
+
+fn sweep_stale_download_cache_roots(base: &Path) {
+    let current_pid = std::process::id();
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(pid) = parse_cache_root_pid(name_str) else {
+            continue;
+        };
+        if pid == current_pid {
+            continue;
+        }
+        let Ok(pid_t) = <libc::pid_t as std::convert::TryFrom<u32>>::try_from(pid) else {
+            continue;
+        };
+        // SAFETY: signal 0 only probes whether `pid_t` still exists.
+        let rc = unsafe { libc::kill(pid_t, 0) };
+        if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+fn prune_download_cache_items(root: &Path, max_items: usize) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut items: Vec<(u64, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let seq = name.to_str()?.strip_prefix("item-")?.parse::<u64>().ok()?;
+            Some((seq, entry.path()))
+        })
+        .collect();
+    if items.len() <= max_items {
+        return;
+    }
+    items.sort_by_key(|(seq, _)| *seq);
+    let excess = items.len() - max_items;
+    for (_, path) in items.into_iter().take(excess) {
+        let _ = std::fs::remove_dir_all(path);
+    }
+}
+
+fn remote_download_cache_root() -> anyhow::Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::sync::OnceLock;
+
+    static ROOT: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(root) = ROOT.get() {
+        if root.is_dir() {
+            return Ok(root.clone());
+        }
+    }
+
+    let base = std::env::temp_dir();
+    sweep_stale_download_cache_roots(&base);
+    let pid = std::process::id();
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    for attempt in 0..16u64 {
+        let path = base.join(format!("kaku-remote-open-{pid}-{stamp}-{attempt}"));
+        match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+            Ok(()) => {
+                let _ = ROOT.set(path.clone());
+                return Ok(path);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(anyhow::anyhow!(
+                    "create download cache directory {}: {err}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    anyhow::bail!("could not create remote download cache directory");
+}
+
+fn create_remote_download_item_dir() -> anyhow::Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    let root = remote_download_cache_root()?;
+    for _ in 0..16 {
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = root.join(format!("item-{seq}"));
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {
+                prune_download_cache_items(&root, MAX_CACHED_DOWNLOAD_ITEMS);
+                return Ok(dir);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(anyhow::anyhow!(
+                    "create download item directory {}: {err}",
+                    dir.display()
+                ));
+            }
+        }
+    }
+    anyhow::bail!("could not create unique download item directory");
+}
+
+fn command_starts_a_hop<'a>(args: impl IntoIterator<Item = &'a str>) -> bool {
+    args.into_iter()
+        .flat_map(|arg| arg.split_whitespace())
+        // Quotes and shell operators around a word: `bash -lc 'ssh inner'`.
+        .map(|word| word.trim_matches(|c: char| "'\"`;&|(){}".contains(c)))
+        .any(|word| HOP_COMMANDS.contains(&word.rsplit('/').next().unwrap_or(word)))
+}
+
 /// Whether `ssh -G` output sets a remote command or a non-shell session.
 fn config_runs_a_command(config: &str) -> bool {
     config.lines().any(|line| {
@@ -683,6 +974,25 @@ fn config_runs_a_command(config: &str) -> bool {
         let value = value.trim();
         match key.to_ascii_lowercase().as_str() {
             "remotecommand" => !value.is_empty() && !value.eq_ignore_ascii_case("none"),
+            "sessiontype" => !value.eq_ignore_ascii_case("default"),
+            _ => false,
+        }
+    })
+}
+
+/// Whether `ssh -G` output sets a non-shell session or a `RemoteCommand` that
+/// starts another hop (`ssh`, `docker`, `sudo`, ...). Commands that stay on
+/// the same host (such as `tmux attach`) return `false`.
+fn config_runs_hop_command(config: &str) -> bool {
+    config.lines().any(|line| {
+        let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+        let value = value.trim();
+        match key.to_ascii_lowercase().as_str() {
+            "remotecommand" => {
+                !value.is_empty()
+                    && !value.eq_ignore_ascii_case("none")
+                    && command_starts_a_hop(std::iter::once(value))
+            }
             "sessiontype" => !value.eq_ignore_ascii_case("default"),
             _ => false,
         }
@@ -806,6 +1116,32 @@ fn run_with_timeout_since(
     notice_since: Instant,
     on_slow: impl FnOnce(),
 ) -> anyhow::Result<String> {
+    run_with_timeout_impl(program, args, cwd, timeout, notice_since, None, on_slow)
+}
+
+fn kill_child_process_group(child: &mut std::process::Child) {
+    // Killing scp alone left its ssh (waiting on a key touch, say)
+    // running as an orphan that held the pipes open.
+    if let Ok(group) = <libc::pid_t as std::convert::TryFrom<u32>>::try_from(child.id()) {
+        // SAFETY: `group` is the process group created for this
+        // child above, and the child has not been reaped yet.
+        unsafe {
+            libc::killpg(group, libc::SIGKILL);
+        }
+    }
+    child.kill().ok();
+    child.wait().ok();
+}
+
+fn run_with_timeout_impl(
+    program: &Path,
+    args: &[String],
+    cwd: &Path,
+    timeout: Duration,
+    notice_since: Instant,
+    size_guard: Option<(&Path, u64)>,
+    on_slow: impl FnOnce(),
+) -> anyhow::Result<String> {
     let mut command = Command::new(program);
     if cwd.is_dir() {
         command.current_dir(cwd);
@@ -835,18 +1171,20 @@ fn run_with_timeout_since(
                 .unwrap_or_else(|| format!("{} exited with {status}", program.display()));
             anyhow::bail!("{reason}");
         }
-        if started.elapsed() > timeout {
-            // Killing scp alone left its ssh (waiting on a key touch, say)
-            // running as an orphan that held the pipes open.
-            if let Ok(group) = <libc::pid_t as std::convert::TryFrom<u32>>::try_from(child.id()) {
-                // SAFETY: `group` is the process group created for this
-                // child above, and the child has not been reaped yet.
-                unsafe {
-                    libc::killpg(group, libc::SIGKILL);
+        if let Some((path, max_bytes)) = size_guard {
+            if let Ok(meta) = std::fs::symlink_metadata(path) {
+                if meta.len() > max_bytes {
+                    kill_child_process_group(&mut child);
+                    anyhow::bail!(
+                        "exceeds the {} limit ({})",
+                        format_byte_limit(max_bytes),
+                        format_over_limit(meta.len(), max_bytes)
+                    );
                 }
             }
-            child.kill().ok();
-            child.wait().ok();
+        }
+        if started.elapsed() > timeout {
+            kill_child_process_group(&mut child);
             anyhow::bail!("timed out after {}s", timeout.as_secs());
         }
         if notice_since.elapsed() > SLOW_UPLOAD_NOTICE {
@@ -1469,5 +1807,178 @@ mod tests {
             notices.load(std::sync::atomic::Ordering::Relaxed) >= 1,
             "expected slow upload notice across cumulative batch"
         );
+    }
+
+    #[test]
+    fn remote_hop_config_allows_tmux_and_blocks_further_hops() {
+        assert!(!config_runs_hop_command(
+            "sessiontype default\nremotecommand tmux attach\n"
+        ));
+        assert!(!config_runs_hop_command(
+            "sessiontype default\nremotecommand tmux new -As main\n"
+        ));
+        assert!(!config_runs_hop_command(
+            "sessiontype default\nremotecommand none\n"
+        ));
+        assert!(config_runs_hop_command(
+            "sessiontype default\nremotecommand ssh inner\n"
+        ));
+        assert!(config_runs_hop_command(
+            "sessiontype default\nremotecommand docker exec -it dev bash\n"
+        ));
+        assert!(config_runs_hop_command("sessiontype none\n"));
+        assert!(config_runs_hop_command("sessiontype subsystem\n"));
+    }
+
+    #[test]
+    fn scp_download_args_fetch_single_file_without_recursive_or_preserve_mode() {
+        let t = target(&["-p", "2222", "me@host"]).unwrap();
+        assert_eq!(
+            t.scp_download_args("/tmp/chart.png", Path::new("/local/chart.png")),
+            [
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=10",
+                "-P",
+                "2222",
+                "--",
+                "me@host:/tmp/chart.png",
+                "/local/chart.png",
+            ]
+        );
+    }
+
+    #[test]
+    fn download_file_fetches_as_0600_and_enforces_size_and_path_guards() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let remote_root = dir.path().join("remote");
+        std::fs::create_dir_all(remote_root.join("tmp")).unwrap();
+        let remote_img = remote_root.join("tmp/chart.png");
+        std::fs::write(&remote_img, b"PNGDATA").unwrap();
+        // Even if remote copy had 0755, downloaded local file must be 0600.
+        std::fs::set_permissions(&remote_img, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_scp = dir.path().join("scp");
+        std::fs::write(
+            &fake_scp,
+            format!(
+                "#!/bin/sh\n\
+                 for last; do :; done\n\
+                 src=\"$(eval echo \\\"\\${{$(($#-1))}}\\\")\"\n\
+                 rpath=\"${{src#*:}}\"\n\
+                 cp '{root}'\"$rpath\" \"$last\"\n\
+                 chmod 755 \"$last\"\n",
+                root = remote_root.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_scp, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut t = target(&["me@host"]).unwrap();
+        t.scp = fake_scp.clone();
+        t.cwd = dir.path().to_path_buf();
+
+        let downloaded = t
+            .download_file_with_limit("/tmp/chart.png", 1024, || {
+                panic!("quick download needs no notice")
+            })
+            .unwrap();
+        assert_eq!(downloaded.file_name().unwrap(), "chart.png");
+        assert_eq!(std::fs::read(&downloaded).unwrap(), b"PNGDATA");
+        assert_eq!(
+            std::fs::metadata(&downloaded).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let _ = std::fs::remove_dir_all(downloaded.parent().unwrap());
+
+        // Rejects invalid/relative/directory remote paths before invoking scp.
+        assert!(t
+            .download_file_with_limit("relative/a.png", 1024, || {})
+            .is_err());
+        assert!(t.download_file_with_limit("", 1024, || {}).is_err());
+        assert!(t
+            .download_file_with_limit("/tmp/bad\npath", 1024, || {})
+            .is_err());
+        assert!(t
+            .download_file_with_limit("/tmp/dir/", 1024, || {})
+            .is_err());
+
+        // Rejects files exceeding the byte cap.
+        let err = t
+            .download_file_with_limit("/tmp/chart.png", 4, || {})
+            .unwrap_err();
+        assert!(err.to_string().contains("4 bytes"), "{:#}", err);
+
+        // Surfaces scp stderr errors cleanly.
+        std::fs::write(
+            &fake_scp,
+            "#!/bin/sh\necho 'scp: /tmp/missing.png: No such file or directory' >&2\nexit 1\n",
+        )
+        .unwrap();
+        let err = t
+            .download_file_with_limit("/tmp/missing.png", 1024, || {})
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("No such file or directory"),
+            "{:#}",
+            err
+        );
+    }
+
+    #[test]
+    fn configured_remote_hop_caches_per_ssh_pid() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls");
+        let fake_ssh = dir.path().join("ssh");
+        std::fs::write(
+            &fake_ssh,
+            format!(
+                "#!/bin/sh\necho x >> '{}'\necho 'sessiontype default'\necho 'remotecommand tmux attach'\n",
+                calls.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut t = target(&["me@devbox"]).unwrap();
+        t.ssh = fake_ssh;
+        t.pid = 999_991;
+        t.cwd = dir.path().to_path_buf();
+
+        assert!(!t.configured_remote_hop(|| {}));
+        assert!(!t.configured_remote_hop(|| {}));
+        assert_eq!(
+            std::fs::read_to_string(&calls).unwrap().lines().count(),
+            1,
+            "second lookup for the same ssh pid should hit the cache"
+        );
+    }
+
+    #[test]
+    fn download_cache_prunes_oldest_items_and_parses_owner_pids() {
+        assert_eq!(
+            parse_cache_root_pid("kaku-remote-open-12345-999-0"),
+            Some(12345)
+        );
+        assert_eq!(parse_cache_root_pid("kaku-remote-open-0-999-0"), None);
+        assert_eq!(parse_cache_root_pid("other-dir"), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        for seq in 0..5 {
+            let item = dir.path().join(format!("item-{seq}"));
+            std::fs::create_dir(&item).unwrap();
+            std::fs::write(item.join("a.png"), b"x").unwrap();
+        }
+        prune_download_cache_items(dir.path(), 2);
+        assert!(!dir.path().join("item-0").exists());
+        assert!(!dir.path().join("item-1").exists());
+        assert!(!dir.path().join("item-2").exists());
+        assert!(dir.path().join("item-3").exists());
+        assert!(dir.path().join("item-4").exists());
     }
 }
