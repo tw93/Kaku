@@ -1,7 +1,8 @@
 use crate::ssh_image_paste::{
-    slow_file_toast_ms, DropUploadResult, SshTarget, LATE_FALLBACK, SLOW_TOAST_MS,
+    slow_file_toast_ms, DropUploadResult, SshTarget, LATE_FALLBACK, SLOW_DOWNLOAD_TOAST_MS,
+    SLOW_TOAST_MS,
 };
-use crate::termwindow::TermWindowNotif;
+use crate::termwindow::{FileLinkTarget, RemoteFileTarget, TermWindowNotif};
 use crate::TermWindow;
 use config::keyassignment::{ClipboardCopyDestination, ClipboardPasteSource};
 use mux::pane::{CachePolicy, Pane};
@@ -463,6 +464,186 @@ impl TermWindow {
             })));
         });
     }
+
+    /// Fetches a clicked remote file over ssh into a private local cache:
+    /// previewable images open in macOS Quick Look (`QLPreviewPanel`),
+    /// dangerous/executable extensions are revealed in Finder, and all other
+    /// files open via the normal local editor / default-app pipeline (keeping
+    /// `:line:col`).
+    pub(super) fn open_remote_file_over_ssh(
+        &mut self,
+        ssh: SshTarget,
+        remote: RemoteFileTarget,
+        explicit_file_link: bool,
+        file_link_editor: Option<String>,
+        local_fallback: Option<FileLinkTarget>,
+    ) {
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        let inflight_key = (ssh.pid, remote.remote_path.clone());
+        if !self.ssh_remote_opens_in_flight.insert(inflight_key.clone()) {
+            log::debug!(
+                "ignoring duplicate remote link click for {}:{}",
+                ssh.host,
+                remote.remote_path
+            );
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        let preview_gen = if crate::macos::quicklook::is_previewable_image(std::path::Path::new(
+            &remote.remote_path,
+        )) {
+            self.ssh_preview_generation = self.ssh_preview_generation.wrapping_add(1);
+            Some(self.ssh_preview_generation)
+        } else {
+            None
+        };
+        let file_label = remote
+            .remote_path
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&remote.remote_path)
+            .to_string();
+        log::info!(
+            "Opening remote file link {}:{} (line={:?} col={:?})",
+            ssh.host,
+            remote.remote_path,
+            remote.line,
+            remote.col,
+        );
+        self.ssh_pastes_in_flight += 1;
+        crate::thread_util::spawn_with_pool(move || {
+            let noticed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let notify_slow = || {
+                let window = window.clone();
+                let host = ssh.host.clone();
+                let noticed = noticed.clone();
+                move || {
+                    if noticed.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    let host = host.clone();
+                    window.notify(TermWindowNotif::Apply(Box::new(move |myself| {
+                        myself.show_toast_internal(
+                            format!("{SSH_DOWNLOAD_TOAST} {host}…"),
+                            Duration::from_millis(SLOW_DOWNLOAD_TOAST_MS),
+                        );
+                    })));
+                }
+            };
+            let outcome = if ssh.configured_remote_hop(notify_slow()) {
+                SshRemoteOpenOutcome::LocalFallback
+            } else {
+                match ssh.download_file(&remote.remote_path, notify_slow()) {
+                    Ok(local_path) => SshRemoteOpenOutcome::Downloaded(local_path),
+                    Err(err) => SshRemoteOpenOutcome::Failed(err),
+                }
+            };
+            window.notify(TermWindowNotif::Apply(Box::new(move |myself| {
+                myself.ssh_remote_opens_in_flight.remove(&inflight_key);
+                myself.ssh_pastes_in_flight = myself.ssh_pastes_in_flight.saturating_sub(1);
+                let transferring = myself
+                    .toast
+                    .as_ref()
+                    .map_or(false, |(_, message, _)| is_ssh_upload_toast(message));
+                if transferring && myself.ssh_pastes_in_flight == 0 {
+                    myself.toast = None;
+                    if let Some(window) = myself.window.as_ref() {
+                        window.invalidate();
+                    }
+                }
+                match outcome {
+                    SshRemoteOpenOutcome::Downloaded(local_path) => {
+                        #[cfg(target_os = "macos")]
+                        if crate::macos::quicklook::is_previewable_image(&local_path) {
+                            if let Some(gen) = preview_gen {
+                                if gen != myself.ssh_preview_generation {
+                                    log::debug!(
+                                        "skipping stale remote image preview for {}:{}",
+                                        ssh.host,
+                                        remote.remote_path
+                                    );
+                                    return;
+                                }
+                            }
+                            let title = format!("{}:{}", ssh.host, remote.remote_path);
+                            if let Err(err) =
+                                crate::macos::quicklook::preview_file(&local_path, &title)
+                            {
+                                log::warn!(
+                                    "Quick Look preview failed for {:?}: {err:#}; falling back to default app",
+                                    local_path
+                                );
+                                crate::thread_util::spawn_with_pool(move || {
+                                    if let Err(open_err) =
+                                        crate::macos::file_link::open_with_default_app(&local_path)
+                                    {
+                                        log::warn!(
+                                            "Failed to open downloaded image {:?}: {open_err:#}",
+                                            local_path
+                                        );
+                                    }
+                                });
+                            }
+                            return;
+                        }
+
+                        #[cfg(target_os = "macos")]
+                        if crate::macos::quicklook::should_reveal_only_remote(&local_path) {
+                            myself.show_toast(format!(
+                                "Downloaded {file_label} from {} (revealed in Finder)",
+                                ssh.host
+                            ));
+                            crate::thread_util::spawn_with_pool(move || {
+                                if let Err(err) =
+                                    crate::macos::quicklook::reveal_in_finder(&local_path)
+                                {
+                                    log::warn!(
+                                        "Failed to reveal downloaded file {:?}: {err:#}",
+                                        local_path
+                                    );
+                                }
+                            });
+                            return;
+                        }
+
+                        let target = FileLinkTarget {
+                            path: local_path,
+                            line: remote.line,
+                            col: remote.col,
+                        };
+                        myself.open_local_file_target(
+                            target,
+                            explicit_file_link,
+                            file_link_editor,
+                        );
+                    }
+                    SshRemoteOpenOutcome::LocalFallback => {
+                        if let Some(target) = local_fallback.filter(|t| t.path.exists()) {
+                            myself.open_local_file_target(
+                                target,
+                                explicit_file_link,
+                                file_link_editor,
+                            );
+                        }
+                    }
+                    SshRemoteOpenOutcome::Failed(err) => {
+                        log::warn!(
+                            "remote file fetch {}:{} failed: {err:#}",
+                            ssh.host,
+                            remote.remote_path
+                        );
+                        myself.show_toast(format!(
+                            "Couldn't open {file_label} from {}: {err}",
+                            ssh.host
+                        ));
+                    }
+                }
+            })));
+        });
+    }
 }
 
 /// The start of the toast shown while a slow image upload runs; the result
@@ -470,9 +651,13 @@ impl TermWindow {
 const SSH_UPLOAD_TOAST: &str = "Copying the image to";
 /// The start of the toast shown while a slow file-drop upload runs.
 const SSH_DROP_UPLOAD_TOAST: &str = "Uploading to";
+/// The start of the toast shown while a slow remote file download runs.
+const SSH_DOWNLOAD_TOAST: &str = "Downloading from";
 
 fn is_ssh_upload_toast(message: &str) -> bool {
-    message.starts_with(SSH_UPLOAD_TOAST) || message.starts_with(SSH_DROP_UPLOAD_TOAST)
+    message.starts_with(SSH_UPLOAD_TOAST)
+        || message.starts_with(SSH_DROP_UPLOAD_TOAST)
+        || message.starts_with(SSH_DOWNLOAD_TOAST)
 }
 
 enum SshPasteOutcome {
@@ -492,6 +677,12 @@ enum SshDropOutcome {
     Uploaded(DropUploadResult),
     /// `ssh_config` runs a `RemoteCommand`, so preserve local drop behavior.
     LocalFallback(Vec<PathBuf>),
+    Failed(anyhow::Error),
+}
+
+enum SshRemoteOpenOutcome {
+    Downloaded(PathBuf),
+    LocalFallback,
     Failed(anyhow::Error),
 }
 
@@ -636,6 +827,7 @@ mod tests {
     fn ssh_upload_toast_matches_image_and_file_drop_notices() {
         assert!(is_ssh_upload_toast("Copying the image to devbox…"));
         assert!(is_ssh_upload_toast("Uploading to devbox…"));
+        assert!(is_ssh_upload_toast("Downloading from devbox…"));
         assert!(!is_ssh_upload_toast(
             "Couldn't copy file to devbox: timeout"
         ));
